@@ -1,8 +1,11 @@
-import { validSteps, suggestions, initialTeams } from './data.js';
+import { validSteps, suggestions } from './data.js';
 import type { Step } from './data.js';
 import type { CreatedProject, ResolvedThumbnail, Suggestion, Team } from './types.js';
 import { goto } from '$app/navigation';
 import { resolve } from '$app/paths';
+import { createRtiApiClient } from '$lib/api/rti';
+
+let initGeneration = 0;
 
 export interface WizardToast {
   id: number;
@@ -20,6 +23,7 @@ export const state = $state({
   projectName: '',
   description: '',
   teams: [] as Team[],
+  teamsLoading: false,
   selectedTeamIds: [] as string[],
   ownerTeamId: null as string | null,
   thumbnailMode: 'auto' as 'upload' | 'auto',
@@ -33,13 +37,10 @@ export const state = $state({
   createdProject: null as CreatedProject | null,
 });
 
-export function initWizard(search: URLSearchParams): void {
+export async function initWizard(search: URLSearchParams): Promise<void> {
+  const generation = ++initGeneration;
   const isDemo = ['1', 'true', 'yes', 'on'].includes((search.get('demo') || '').toLowerCase());
-  const startWithNoTeams = (search.get('teams') || '').toLowerCase() === 'empty';
   const requestedStep = (search.get('step') || 'basics').toLowerCase();
-
-  const teams = startWithNoTeams ? [] : initialTeams.map((team) => ({ ...team }));
-  const demoSelected = startWithNoTeams ? [] : teams.map((team) => team.id);
 
   state.step = (validSteps as readonly string[]).includes(requestedStep) ? (requestedStep as Step) : 'basics';
   state.maxReached = Math.max(0, (validSteps as readonly string[]).indexOf(requestedStep));
@@ -47,9 +48,10 @@ export function initWizard(search: URLSearchParams): void {
   state.description = isDemo
     ? 'A sci-fi thriller set in a world where humanity fights to survive beneath a dying sun.'
     : '';
-  state.teams = teams;
-  state.selectedTeamIds = isDemo ? demoSelected : [];
-  state.ownerTeamId = isDemo && demoSelected.length ? demoSelected[0] : null;
+  state.teams = [];
+  state.teamsLoading = true;
+  state.selectedTeamIds = [];
+  state.ownerTeamId = null;
   state.thumbnailMode = isDemo ? 'upload' : 'auto';
   state.selectedSuggestion = isDemo ? 0 : null;
   state.uploadedDataUrl = null;
@@ -59,6 +61,31 @@ export function initWizard(search: URLSearchParams): void {
   state.newTeamDescription = '';
   state.newTeamIcon = 'star';
   state.createdProject = null;
+
+  try {
+    const teams = await createRtiApiClient().listTeams();
+    if (generation !== initGeneration) return;
+    state.teams = teams.map((team, index) => ({
+      id: team.id,
+      name: team.name,
+      description: team.description || 'Project collaborator',
+      icon: ['aperture', 'spark', 'diamond', 'star'][index % 4],
+    }));
+    if (isDemo) {
+      state.ownerTeamId = state.teams[0]?.id || null;
+      state.selectedTeamIds = state.ownerTeamId ? [state.ownerTeamId] : [];
+    }
+  } catch (error) {
+    if (generation === initGeneration) {
+      showToast(
+        'Teams could not be loaded',
+        error instanceof Error ? error.message : 'Failed to load teams from RTI.',
+        'error',
+      );
+    }
+  } finally {
+    if (generation === initGeneration) state.teamsLoading = false;
+  }
 }
 
 export function basicsValid(): boolean {
@@ -100,67 +127,7 @@ export function resolvedThumbnail(): ResolvedThumbnail {
     }
   }
   const generated = autoThumbnail();
-  return { ...generated, label: 'Generated from project details', kind: 'Automatic' };
-}
-
-export function dashboardImagePath(thumb: ResolvedThumbnail): string {
-  if (thumb.src.startsWith('data:')) return thumb.src;
-  const file = thumb.src.split('/').pop() || '';
-  const mapped: Record<string, string> = {
-    'realms-collide.png': 'hero-realms.png',
-    'realms-collide.webp': 'hero-realms.png',
-    'scifi-city.png': 'scifi-city.png',
-    'scifi-city.webp': 'scifi-city.png',
-    'fantasy-dragon.png': 'fantasy-dragon.png',
-    'fantasy-dragon.webp': 'fantasy-dragon.png',
-    'adventure-beast.png': 'adventure-beast.png',
-    'adventure-beast.webp': 'adventure-beast.png',
-  };
-  return `/assets/${mapped[file] || 'hero-realms.png'}`;
-}
-
-export function saveProjectForDashboard(): CreatedProject {
-  const thumb = resolvedThumbnail();
-  const selectedTeams = state.teams.filter((team) => state.selectedTeamIds.includes(team.id));
-  const project: CreatedProject = {
-    id: `project-${Date.now().toString(36)}`,
-    title: state.projectName.trim() || 'Untitled project',
-    description: state.description.trim(),
-    type: 'Project',
-    updated: 'Created just now',
-    meta: `${selectedTeams.length} team${selectedTeams.length === 1 ? '' : 's'}`,
-    progress: 0,
-    image: dashboardImagePath(thumb),
-    position: thumb.position || '50% 50%',
-    teamIds: [...state.selectedTeamIds],
-    ownerTeamId: state.ownerTeamId,
-    createdAt: new Date().toISOString(),
-  };
-  let projects: CreatedProject[] = [];
-  try {
-    const parsed = JSON.parse(localStorage.getItem('rti.projects') || '[]');
-    if (Array.isArray(parsed)) projects = parsed;
-    localStorage.setItem('rti.projects', JSON.stringify([project, ...projects].slice(0, 12)));
-  } catch {
-    project.image = '/assets/hero-realms.png';
-    try {
-      localStorage.setItem('rti.projects', JSON.stringify([project]));
-    } catch {
-      /* ignore storage failures */
-    }
-  }
-  state.createdProject = project;
-  return project;
-}
-
-export function slugify(value: string): string {
-  return (
-    String(value)
-      .toLowerCase()
-      .trim()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/(^-|-$)/g, '') || `team-${Date.now()}`
-  );
+  return { ...generated, label: 'Deterministic bundled preview', kind: 'Automatic' };
 }
 
 export function setStep(step: Step, replace = false): void {
@@ -197,45 +164,52 @@ export function closeTeamModal(): void {
   state.modalOpen = false;
 }
 
-export function createTeam(): void {
+export async function createTeam(): Promise<boolean> {
   const name = state.newTeamName.trim();
-  if (!name) return;
+  if (!name) return false;
 
-  let id = slugify(name);
-  let suffix = 2;
-  while (state.teams.some((team) => team.id === id)) {
-    id = `${slugify(name)}-${suffix}`;
-    suffix += 1;
+  try {
+    const created = await createRtiApiClient().createTeam({
+      name,
+      description: state.newTeamDescription.trim() || undefined,
+    });
+    const team: Team = {
+      id: created.id,
+      name: created.name,
+      description: created.description || 'Project collaborator',
+      icon: state.newTeamIcon,
+    };
+    state.teams.push(team);
+    state.selectedTeamIds.push(team.id);
+    if (!state.ownerTeamId) state.ownerTeamId = team.id;
+    state.modalOpen = false;
+    showToast(
+      'Team created',
+      `${team.name} was added to the project${state.ownerTeamId === team.id ? ' and set as owner' : ''}.`,
+    );
+    return true;
+  } catch (error) {
+    showToast(
+      'Team creation failed',
+      error instanceof Error ? error.message : 'RTI could not create the team.',
+      'error',
+    );
+    return false;
   }
-
-  const team: Team = {
-    id,
-    name,
-    description: state.newTeamDescription.trim() || 'Project collaborator',
-    icon: state.newTeamIcon,
-  };
-  state.teams.push(team);
-  state.selectedTeamIds.push(team.id);
-  if (!state.ownerTeamId) state.ownerTeamId = team.id;
-  state.modalOpen = false;
-  showToast(
-    'Team created',
-    `${team.name} was added to the project${state.ownerTeamId === team.id ? ' and set as owner' : ''}.`,
-  );
 }
 
 export function toggleTeam(teamId: string, selected: boolean): void {
   if (selected) {
-    if (!state.selectedTeamIds.includes(teamId)) state.selectedTeamIds.push(teamId);
-    if (!state.ownerTeamId) state.ownerTeamId = teamId;
+    state.selectedTeamIds = [teamId];
+    state.ownerTeamId = teamId;
   } else {
-    state.selectedTeamIds = state.selectedTeamIds.filter((id) => id !== teamId);
-    if (state.ownerTeamId === teamId) state.ownerTeamId = state.selectedTeamIds[0] || null;
+    state.selectedTeamIds = [];
+    state.ownerTeamId = null;
   }
 }
 
 export function setOwner(teamId: string): void {
-  if (!state.selectedTeamIds.includes(teamId)) state.selectedTeamIds.push(teamId);
+  state.selectedTeamIds = [teamId];
   state.ownerTeamId = teamId;
 }
 

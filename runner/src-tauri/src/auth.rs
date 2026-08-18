@@ -38,8 +38,34 @@ impl TokenProvider for FirebaseTokenProvider {
         if !self.configured {
             return Err(AuthError::NotConfigured);
         }
-        // TODO: Implement real Firebase authentication using a desktop-compatible OAuth flow.
-        // Return a mocked token for now.
-        Ok("mock_firebase_token".to_string())
+        // Public Firebase configuration is not a credential. Until the desktop
+        // interactive login and refresh flow exists, never fabricate a bearer
+        // token or issue an authenticated control-plane request.
+        Err(AuthError::Placeholder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use url::Url;
+
+    #[tokio::test]
+    async fn configured_placeholder_still_fails_closed() {
+        let config = RunnerConfig {
+            backend_url: Url::parse("https://control.example.test").unwrap(),
+            tenant_id: "tenant-1".into(),
+            runner_id: "runner-1".into(),
+            firebase_project_id: "project".into(),
+            firebase_auth_domain: "project.firebaseapp.com".into(),
+            firebase_api_key: "public-key".into(),
+            poll_timeout_ms: 1_000,
+            stun_url: crate::config::CLOUDFLARE_STUN_URL.into(),
+        };
+        let provider = FirebaseTokenProvider::new(&config);
+        assert!(matches!(
+            provider.fresh_token().await,
+            Err(AuthError::Placeholder)
+        ));
     }
 }

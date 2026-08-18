@@ -6,20 +6,28 @@ pub mod model;
 pub mod transport;
 pub mod webrtc;
 
+#[cfg(feature = "desktop")]
 use std::sync::Arc;
 
+#[cfg(feature = "desktop")]
 use auth::{FirebaseTokenProvider, TokenProvider};
+#[cfg(feature = "desktop")]
 use config::RunnerConfig;
+#[cfg(feature = "desktop")]
 use gateway::HttpControlPlane;
+#[cfg(feature = "desktop")]
 use model::{RunnerMessageRequest, RunnerMessageResponse};
+#[cfg(feature = "desktop")]
 use serde::Serialize;
 
+#[cfg(feature = "desktop")]
 pub struct AppState {
     config: Option<RunnerConfig>,
     config_error: Option<String>,
     token_provider: Option<Arc<dyn TokenProvider>>,
 }
 
+#[cfg(feature = "desktop")]
 impl AppState {
     fn from_environment() -> Self {
         match RunnerConfig::from_env() {
@@ -41,6 +49,7 @@ impl AppState {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Serialize)]
 struct StatusView {
     configuration_required: bool,
@@ -53,6 +62,7 @@ struct StatusView {
     detail: Option<String>,
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 fn status(state: tauri::State<'_, AppState>) -> StatusView {
     StatusView {
@@ -74,6 +84,7 @@ fn status(state: tauri::State<'_, AppState>) -> StatusView {
 
 /// Prepared for the runner UI/control-plane once Firebase login is available.
 /// With placeholder credentials this fails closed before issuing an HTTP call.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 async fn send_metadata(
     state: tauri::State<'_, AppState>,
@@ -102,6 +113,7 @@ async fn send_metadata(
     .map_err(|error| error.to_string())
 }
 
+#[cfg(feature = "desktop")]
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::from_environment())

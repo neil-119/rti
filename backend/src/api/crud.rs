@@ -1,8 +1,6 @@
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Redirect};
 use axum::Json;
-use bytes::Bytes;
 use serde::Deserialize;
 
 use super::resolve_claims;
@@ -16,6 +14,66 @@ async fn require_team(state: &AppState, tenant_id: &str, id: &str) -> Result<()>
         return Err(ApiError::NotFound);
     }
     Ok(())
+}
+
+async fn delete_take_tree(state: &AppState, tenant_id: &str, id: &str) -> Result<bool> {
+    let Some(take) = state.repo.get_take(tenant_id, id).await? else {
+        return Ok(false);
+    };
+    if let Some(job_id) = take.job_id.as_deref() {
+        state.repo.delete_job(tenant_id, job_id).await?;
+    }
+    state.repo.delete_take(tenant_id, id).await
+}
+
+async fn delete_scene_tree(state: &AppState, tenant_id: &str, id: &str) -> Result<bool> {
+    if state.repo.get_scene(tenant_id, id).await?.is_none() {
+        return Ok(false);
+    }
+    for take in state.repo.list_takes(tenant_id, Some(id)).await? {
+        delete_take_tree(state, tenant_id, &take.id).await?;
+    }
+    state.repo.delete_scene(tenant_id, id).await
+}
+
+async fn delete_episode_tree(state: &AppState, tenant_id: &str, id: &str) -> Result<bool> {
+    if state.repo.get_episode(tenant_id, id).await?.is_none() {
+        return Ok(false);
+    }
+    for scene in state.repo.list_scenes(tenant_id, Some(id)).await? {
+        delete_scene_tree(state, tenant_id, &scene.id).await?;
+    }
+    state.repo.delete_episode(tenant_id, id).await
+}
+
+async fn delete_season_tree(state: &AppState, tenant_id: &str, id: &str) -> Result<bool> {
+    if state.repo.get_season(tenant_id, id).await?.is_none() {
+        return Ok(false);
+    }
+    for episode in state.repo.list_episodes(tenant_id, Some(id)).await? {
+        delete_episode_tree(state, tenant_id, &episode.id).await?;
+    }
+    state.repo.delete_season(tenant_id, id).await
+}
+
+async fn delete_project_tree(state: &AppState, tenant_id: &str, id: &str) -> Result<bool> {
+    if state.repo.get_project(tenant_id, id).await?.is_none() {
+        return Ok(false);
+    }
+    for season in state.repo.list_seasons(tenant_id, Some(id)).await? {
+        delete_season_tree(state, tenant_id, &season.id).await?;
+    }
+    state.repo.delete_project(tenant_id, id).await
+}
+
+async fn delete_team_tree(state: &AppState, tenant_id: &str, id: &str) -> Result<bool> {
+    if state.repo.get_team(tenant_id, id).await?.is_none() {
+        return Ok(false);
+    }
+    for project in state.repo.list_projects(tenant_id, Some(id)).await? {
+        delete_project_tree(state, tenant_id, &project.id).await?;
+    }
+    state.repo.delete_team(tenant_id, id).await
 }
 
 async fn require_project(state: &AppState, tenant_id: &str, id: &str) -> Result<()> {
@@ -110,7 +168,7 @@ pub async fn delete_team(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let claims = resolve_claims(&state, &headers).await?;
-    if state.repo.delete_team(&claims.tenant_id, &id).await? {
+    if delete_team_tree(&state, &claims.tenant_id, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::NotFound)
@@ -171,7 +229,13 @@ pub async fn create_project(
             name: "Season 1".to_string(),
         },
     );
-    state.repo.create_season(&season).await?;
+    if let Err(error) = state.repo.create_season(&season).await {
+        let _ = state
+            .repo
+            .delete_project(&claims.tenant_id, &model.id)
+            .await;
+        return Err(error.into());
+    }
 
     let episode = Episode::new(
         &claims.tenant_id,
@@ -181,7 +245,17 @@ pub async fn create_project(
             name: "Episode 1".to_string(),
         },
     );
-    state.repo.create_episode(&episode).await?;
+    if let Err(error) = state.repo.create_episode(&episode).await {
+        let _ = state
+            .repo
+            .delete_season(&claims.tenant_id, &season.id)
+            .await;
+        let _ = state
+            .repo
+            .delete_project(&claims.tenant_id, &model.id)
+            .await;
+        return Err(error.into());
+    }
 
     let scene = Scene::new(
         &claims.tenant_id,
@@ -193,7 +267,21 @@ pub async fn create_project(
             content: None,
         },
     );
-    state.repo.create_scene(&scene).await?;
+    if let Err(error) = state.repo.create_scene(&scene).await {
+        let _ = state
+            .repo
+            .delete_episode(&claims.tenant_id, &episode.id)
+            .await;
+        let _ = state
+            .repo
+            .delete_season(&claims.tenant_id, &season.id)
+            .await;
+        let _ = state
+            .repo
+            .delete_project(&claims.tenant_id, &model.id)
+            .await;
+        return Err(error.into());
+    }
 
     Ok((StatusCode::CREATED, Json(model)))
 }
@@ -255,7 +343,7 @@ pub async fn delete_project(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let claims = resolve_claims(&state, &headers).await?;
-    if state.repo.delete_project(&claims.tenant_id, &id).await? {
+    if delete_project_tree(&state, &claims.tenant_id, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::NotFound)
@@ -333,7 +421,7 @@ pub async fn delete_season(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let claims = resolve_claims(&state, &headers).await?;
-    if state.repo.delete_season(&claims.tenant_id, &id).await? {
+    if delete_season_tree(&state, &claims.tenant_id, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::NotFound)
@@ -411,7 +499,7 @@ pub async fn delete_episode(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let claims = resolve_claims(&state, &headers).await?;
-    if state.repo.delete_episode(&claims.tenant_id, &id).await? {
+    if delete_episode_tree(&state, &claims.tenant_id, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::NotFound)
@@ -489,7 +577,7 @@ pub async fn delete_scene(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let claims = resolve_claims(&state, &headers).await?;
-    if state.repo.delete_scene(&claims.tenant_id, &id).await? {
+    if delete_scene_tree(&state, &claims.tenant_id, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::NotFound)
@@ -523,7 +611,22 @@ pub async fn create_take(
 ) -> Result<(StatusCode, Json<Take>)> {
     let claims = resolve_claims(&state, &headers).await?;
     require_scene(&state, &claims.tenant_id, &dto.scene_id).await?;
+    if dto.take_number <= 0 {
+        return Err(ApiError::BadRequest(
+            "take_number must be a positive integer".to_string(),
+        ));
+    }
     if let Some(key) = dto.idempotency_key.as_deref() {
+        if key.is_empty()
+            || key.len() > 128
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(ApiError::BadRequest(
+                "idempotency_key must be a 1-128 byte ASCII identifier".to_string(),
+            ));
+        }
         if let Some(existing) = state
             .repo
             .find_take_by_idempotency_key(&claims.tenant_id, key)
@@ -539,8 +642,16 @@ pub async fn create_take(
         }
     }
     let mut take = Take::new(&claims.tenant_id, &dto);
-    let runner_id = runner::resolve_target_runner(&*state.repo, &claims.tenant_id).await?;
-    let (job_id, job_status) = runner::queue_take_job(
+    state.repo.create_take(&take).await?;
+    let runner_id =
+        match runner::resolve_target_runner(&*state.repo, &claims.tenant_id, &claims.uid).await {
+            Ok(runner_id) => runner_id,
+            Err(error) => {
+                let _ = state.repo.delete_take(&claims.tenant_id, &take.id).await;
+                return Err(error);
+            }
+        };
+    let queued = runner::queue_take_job(
         &*state.repo,
         &state.config,
         runner::TakeJobParams {
@@ -552,11 +663,31 @@ pub async fn create_take(
             idempotency_key: dto.idempotency_key.as_deref(),
         },
     )
-    .await?;
-    take.job_id = Some(job_id);
+    .await;
+    let (job_id, job_status) = match queued {
+        Ok(queued) => queued,
+        Err(error) => {
+            let _ = state.repo.delete_take(&claims.tenant_id, &take.id).await;
+            return Err(error);
+        }
+    };
+    take.job_id = Some(job_id.clone());
     take.job_status = Some(job_status);
     take.status = TakeStatus::Queued;
-    state.repo.create_take(&take).await?;
+    let take = match state.repo.update_take(&take).await {
+        Ok(Some(take)) => take,
+        Ok(None) => {
+            state.repo.delete_job(&claims.tenant_id, &job_id).await?;
+            return Err(ApiError::Internal(
+                "queued take disappeared before update".to_string(),
+            ));
+        }
+        Err(error) => {
+            let _ = state.repo.delete_job(&claims.tenant_id, &job_id).await;
+            let _ = state.repo.delete_take(&claims.tenant_id, &take.id).await;
+            return Err(error.into());
+        }
+    };
     Ok((StatusCode::CREATED, Json(take)))
 }
 
@@ -580,7 +711,7 @@ pub async fn delete_take(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let claims = resolve_claims(&state, &headers).await?;
-    if state.repo.delete_take(&claims.tenant_id, &id).await? {
+    if delete_take_tree(&state, &claims.tenant_id, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::NotFound)
@@ -606,49 +737,4 @@ pub async fn update_take(
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(Json(saved))
-}
-
-pub async fn upload_asset(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    mut multipart: Multipart,
-) -> Result<Json<serde_json::Value>> {
-    let claims = resolve_claims(&state, &headers).await?;
-    let mut urls = Vec::new();
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|_| ApiError::BadRequest("invalid multipart".into()))?
-    {
-        let file_name = field.file_name().unwrap_or("unnamed").to_string();
-        let data = field
-            .bytes()
-            .await
-            .map_err(|_| ApiError::BadRequest("failed to read bytes".into()))?;
-        let path = format!("{}-{}", uuid::Uuid::new_v4(), file_name);
-        let url = state
-            .storage
-            .upload_file(&claims.tenant_id, &path, data)
-            .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
-        urls.push(url);
-    }
-    Ok(Json(serde_json::json!({ "urls": urls })))
-}
-
-pub async fn get_asset(Path(path): Path<String>) -> Result<impl IntoResponse> {
-    let container_name =
-        std::env::var("AZURE_STORAGE_CONTAINER").unwrap_or_else(|_| "rti-assets".to_string());
-    if std::env::var("AZURE_STORAGE_URL").is_ok() {
-        return Ok((StatusCode::NOT_FOUND, "Not local storage").into_response());
-    }
-    let base_dir = std::env::temp_dir();
-    let file_path = base_dir.join(container_name).join(&path);
-    if let Ok(data) = tokio::fs::read(&file_path).await {
-        let content_type = mime_guess::from_path(&file_path).first_or_octet_stream();
-        let headers = [(axum::http::header::CONTENT_TYPE, content_type.to_string())];
-        Ok((headers, data).into_response())
-    } else {
-        Ok((StatusCode::NOT_FOUND, "Not Found").into_response())
-    }
 }

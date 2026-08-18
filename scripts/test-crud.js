@@ -1,5 +1,7 @@
 const API = process.env.RTI_E2E_API_URL || 'http://localhost:8081';
-const FIREBASE_API_KEY = "AIzaSyC2p-g2XzY3Uo6fVWzWKWyMLWjUMJ-kKuk";
+const FIREBASE_API_KEY = process.env.RTI_E2E_FIREBASE_API_KEY;
+const FIREBASE_EMAIL = process.env.RTI_E2E_FIREBASE_EMAIL;
+const FIREBASE_PASSWORD = process.env.RTI_E2E_FIREBASE_PASSWORD;
 
 let failures = 0;
 
@@ -12,7 +14,7 @@ function check(name, ok, detail) {
   }
 }
 
-async function req(path, { method = 'GET', token, body, tenantId, isMultipart = false } = {}) {
+async function req(path, { method = 'GET', token, body, tenantId } = {}) {
   const headers = {};
   if (token) {
     headers.Authorization = `Bearer ${token}`;
@@ -23,12 +25,8 @@ async function req(path, { method = 'GET', token, body, tenantId, isMultipart = 
   
   let fetchBody = undefined;
   if (body !== undefined) {
-    if (isMultipart) {
-      fetchBody = body; // let fetch set the correct multipart boundary
-    } else {
-      headers['Content-Type'] = 'application/json';
-      fetchBody = JSON.stringify(body);
-    }
+    headers['Content-Type'] = 'application/json';
+    fetchBody = JSON.stringify(body);
   }
 
   const res = await fetch(API + path, {
@@ -51,11 +49,16 @@ function expectStatus(name, res, expected) {
 }
 
 async function main() {
+  if (!FIREBASE_API_KEY || !FIREBASE_EMAIL || !FIREBASE_PASSWORD) {
+    throw new Error(
+      'Set RTI_E2E_FIREBASE_API_KEY, RTI_E2E_FIREBASE_EMAIL, and RTI_E2E_FIREBASE_PASSWORD before running this live smoke test.',
+    );
+  }
   console.log("Authenticating with Firebase...");
   const authRes = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${FIREBASE_API_KEY}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: "neilrao42+dev@gmail.com", password: "password123", returnSecureToken: true })
+    body: JSON.stringify({ email: FIREBASE_EMAIL, password: FIREBASE_PASSWORD, returnSecureToken: true })
   });
   
   if (!authRes.ok) {
@@ -73,15 +76,25 @@ async function main() {
   expectStatus('fetch session', session, 200);
 
   let tenantId;
-  if (!session.data || !session.data.tenants || session.data.tenants.length === 0) {
+  if (!session.data || !session.data.memberships || session.data.memberships.length === 0) {
     console.log("No tenants found, bootstrapping tenant...");
     const tenantRes = await req('/auth/tenants', { method: 'POST', token, body: { name: 'Neil Dev Studio' } });
     expectStatus('bootstrap tenant', tenantRes, 200);
     tenantId = tenantRes.data.id;
   } else {
-    tenantId = session.data.tenants[0].id;
+    tenantId = session.data.memberships[0].tenant_id;
     console.log(`Found existing tenant: ${tenantId}`);
   }
+
+  // Register an authenticated runner target before queueing a take. The
+  // backend deliberately refuses tenant-wide wildcard runner assignment.
+  const runner = await req('/runners/register', {
+    method: 'POST',
+    token,
+    tenantId,
+    body: { name: 'CRUD smoke runner' },
+  });
+  expectStatus('register runner', runner, 201);
 
   // Create a team
   const team = await req('/teams', { method: 'POST', token, tenantId, body: { name: 'E2E Team' } });
@@ -116,18 +129,10 @@ async function main() {
   expectStatus('create take', take, 201);
   const takeId = take.data.id;
 
-  // Upload an asset
-  const formData = new FormData();
-  formData.append('file', new Blob(['fake image data'], { type: 'image/png' }), 'test.png');
-  const upload = await req('/assets', { method: 'POST', token, tenantId, body: formData, isMultipart: true });
-  expectStatus('upload asset', upload, 200);
-  const imageUrl = upload.data.urls && upload.data.urls.length > 0 ? upload.data.urls[0] : null;
-  check('asset returned url', !!imageUrl);
-
-  // Update take with new image
-  const updateTake = await req(`/takes/${takeId}`, { method: 'PATCH', token, tenantId, body: { image: imageUrl, duration: '00:10' } });
+  // Update take metadata. Binary asset transfer is intentionally not exposed
+  // through the control-plane HTTP API.
+  const updateTake = await req(`/takes/${takeId}`, { method: 'PATCH', token, tenantId, body: { duration: '00:10' } });
   expectStatus('update take', updateTake, 200);
-  check('take image was updated', updateTake.data.image === imageUrl);
   check('take duration was updated', updateTake.data.duration === '00:10');
 
   // Verify list endpoints
@@ -139,8 +144,11 @@ async function main() {
     console.error(`E2E FAILED with ${failures} failed assertion(s).`);
     process.exitCode = 1;
   } else {
-    console.log('E2E PASSED: Firebase auth, bootstrapping, storage upload, and full hierarchy CRUD verified.');
+    console.log('E2E PASSED: Firebase auth, bootstrapping, and full hierarchy CRUD verified.');
   }
 }
 
-main().catch(console.error);
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

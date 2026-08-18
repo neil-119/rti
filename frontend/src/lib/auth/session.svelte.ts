@@ -1,15 +1,4 @@
-import type { RtiApiClient } from '../api/rti';
-
-export type TenantMembership = {
-  tenant_id: string;
-  role: string;
-  tenant_name?: string;
-};
-
-export type SessionResponse = {
-  uid: string;
-  memberships: TenantMembership[];
-};
+import type { RtiApiClient, SessionResponse } from '../api/rti';
 
 export const sessionState = $state({
   data: null as SessionResponse | null,
@@ -22,7 +11,7 @@ export async function fetchSession(apiClient: RtiApiClient) {
   sessionState.loading = true;
   sessionState.error = null;
   try {
-    const data = await apiClient.getSession() as SessionResponse;
+    const data = await apiClient.getSession();
     sessionState.data = data;
     
     if (data.memberships.length === 1) {

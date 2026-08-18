@@ -15,15 +15,15 @@
 
   interface Props {
     search: URLSearchParams;
-    projectName?: string;
+    projectId: string;
   }
-  let { search, projectName }: Props = $props();
+  let { search, projectId }: Props = $props();
 
   // Restore project name/state from the route search on mount and on browser
   // Back/Forward. URL synchronization is event-driven in the state-transition
   // handler (setState) so it cannot overwrite a navigated-to URL or loop.
   $effect(() => {
-    initProject(search, projectName);
+    initProject(search, projectId);
   });
 </script>
 
@@ -37,6 +37,8 @@
         <div style="display: flex; justify-content: center; align-items: center; height: 100%;">
           <span>Loading Project...</span>
         </div>
+      {:else if state.error}
+        <div class="project-error" role="alert">{state.error}</div>
       {:else if state.currentState === 'empty'}
         <EmptyView />
       {:else if state.currentState === 'season'}

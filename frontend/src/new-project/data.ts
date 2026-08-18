@@ -1,4 +1,4 @@
-import type { Suggestion, Team } from './types';
+import type { Suggestion } from './types';
 
 export const validSteps = ['basics', 'teams', 'thumbnail', 'review', 'success'] as const;
 export type Step = (typeof validSteps)[number];
@@ -8,27 +8,6 @@ export const suggestions: Suggestion[] = [
   { title: 'Citadel at Dusk', src: '/assets/scifi-city.webp', position: '54% 47%' },
   { title: 'Ember Dragon', src: '/assets/fantasy-dragon.webp', position: '52% 45%' },
   { title: 'Lost Expedition', src: '/assets/adventure-beast.webp', position: '52% 53%' },
-];
-
-export const initialTeams: Team[] = [
-  {
-    id: 'eclipse-studios',
-    name: 'Eclipse Studios',
-    description: 'Core creative team responsible for the project.',
-    icon: 'aperture',
-  },
-  {
-    id: 'northlight-creative',
-    name: 'Northlight Creative',
-    description: 'Collaborative partner for concept and story.',
-    icon: 'spark',
-  },
-  {
-    id: 'voidframe',
-    name: 'Voidframe',
-    description: 'External vendors and specialist collaborators.',
-    icon: 'diamond',
-  },
 ];
 
 export const stepMeta: { id: Step; label: string; detail: string }[] = [

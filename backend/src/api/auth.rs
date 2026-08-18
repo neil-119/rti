@@ -38,7 +38,7 @@ pub async fn get_session(
         .auth
         .verify(auth_header)
         .await
-        .map_err(ApiError::Unauthorized)?;
+        .map_err(|_| ApiError::Unauthorized("authentication failed".to_string()))?;
 
     let db_memberships = state.repo.list_user_memberships(&identity.uid).await?;
     let mut memberships = Vec::new();
@@ -64,6 +64,12 @@ pub async fn create_tenant(
     headers: HeaderMap,
     Json(req): Json<CreateTenantRequest>,
 ) -> Result<Json<Tenant>> {
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest(
+            "tenant name must be 1-100 printable characters".to_string(),
+        ));
+    }
     let auth_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -73,13 +79,22 @@ pub async fn create_tenant(
         .auth
         .verify(auth_header)
         .await
-        .map_err(ApiError::Unauthorized)?;
+        .map_err(|_| ApiError::Unauthorized("authentication failed".to_string()))?;
 
-    let tenant = Tenant::new(req.name);
+    let tenant = Tenant::new(name.to_string());
     state.repo.create_tenant(&tenant).await?;
 
     let membership = TenantMembership::new(&tenant.id, &identity.uid, Role::Owner);
-    state.repo.create_membership(&membership).await?;
+    if let Err(error) = state.repo.create_membership(&membership).await {
+        if let Err(rollback_error) = state.repo.delete_entire_tenant(&tenant.id).await {
+            tracing::error!(
+                tenant_id = %tenant.id,
+                error = %rollback_error,
+                "failed to roll back tenant after owner membership creation failed"
+            );
+        }
+        return Err(error.into());
+    }
 
     Ok(Json(tenant))
 }
@@ -98,7 +113,7 @@ pub async fn delete_tenant(
         .auth
         .verify(auth_header)
         .await
-        .map_err(ApiError::Unauthorized)?;
+        .map_err(|_| ApiError::Unauthorized("authentication failed".to_string()))?;
 
     let db_memberships = state.repo.list_user_memberships(&identity.uid).await?;
     let membership = db_memberships
@@ -107,13 +122,11 @@ pub async fn delete_tenant(
         .ok_or_else(|| ApiError::Forbidden("not a member of this tenant".to_string()))?;
 
     if membership.role != Role::Owner {
-        return Err(ApiError::Forbidden("only owners can delete a tenant".to_string()));
+        return Err(ApiError::Forbidden(
+            "only owners can delete a tenant".to_string(),
+        ));
     }
 
-    // 1. Delete cloud/local assets for this tenant
-    let _ = state.storage.delete_tenant_assets(&tenant_id).await;
-
-    // 2. Delete all MongoDB documents for this tenant across all collections
     state.repo.delete_entire_tenant(&tenant_id).await?;
 
     Ok(axum::http::StatusCode::NO_CONTENT)

@@ -3,10 +3,8 @@
   import Project from '../../../project/Project.svelte';
 
   const search = $derived(page.url.searchParams);
-  const projectName = $derived(
-    search.get('project') || decodeURIComponent(page.params.projectId ?? 'project').replaceAll('-', ' '),
-  );
+  const projectId = $derived(page.params.projectId ?? '');
 </script>
 
-<svelte:head><title>{projectName} · RTI Studio</title></svelte:head>
-<Project {search} {projectName} />
+<svelte:head><title>Project · RTI Studio</title></svelte:head>
+<Project {search} {projectId} />

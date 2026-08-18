@@ -7,7 +7,6 @@ pub struct Config {
     pub database_name: String,
     pub allow_test_auth: bool,
     pub firebase_project_id: Option<String>,
-    pub firebase_jwks_uri: Option<String>,
     /// Explicit CORS allowlist. When empty, CORS is disabled entirely (no
     /// wildcard). Populated from a comma-separated `RTI_CORS_ALLOW_ORIGINS`.
     pub cors_allow_origins: Vec<String>,
@@ -39,7 +38,6 @@ impl Config {
             database_name: env_str("RTI_MONGODB_DB").unwrap_or_else(|| "rti".to_string()),
             allow_test_auth: env_bool("RTI_ALLOW_TEST_AUTH"),
             firebase_project_id: env_str("RTI_FIREBASE_PROJECT_ID"),
-            firebase_jwks_uri: env_str("RTI_FIREBASE_JWKS_URI"),
             cors_allow_origins: env_list("RTI_CORS_ALLOW_ORIGINS"),
             max_body_bytes: env_bounded("RTI_MAX_BODY_BYTES", 256 * 1024usize, 1024, 1024 * 1024),
             max_poll_timeout_ms,
@@ -61,7 +59,6 @@ impl Config {
             database_name: "rti_test".to_string(),
             allow_test_auth: true,
             firebase_project_id: None,
-            firebase_jwks_uri: None,
             cors_allow_origins: Vec::new(),
             max_body_bytes: 256 * 1024,
             max_poll_timeout_ms: 500,

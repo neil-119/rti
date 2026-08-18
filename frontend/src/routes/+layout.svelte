@@ -6,14 +6,14 @@
   import '../app.css';
   import { authState, logout } from '../lib/auth/firebase.svelte';
   import { safeTarget } from '../lib/auth/safeTarget';
-  import { RtiApiClient } from '../lib/api/rti';
+  import { createRtiApiClient } from '../lib/api/rti';
   import { sessionState, fetchSession, bootstrapTenant, selectTenant } from '../lib/auth/session.svelte';
 
   let { children } = $props();
   let signingOut = $state(false);
   let tenantName = $state('');
 
-  const apiClient = new RtiApiClient(import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080');
+  const apiClient = createRtiApiClient();
 
   $effect(() => {
     if (!browser || authState.initializing) return;
@@ -26,8 +26,11 @@
     }
     if (path === '/login') return;
     const target = safeTarget(path + page.url.search);
-    const query = target === '/' ? '' : `?next=${encodeURIComponent(target)}`;
-    goto(resolve(`/login${query}` as any));
+    if (target === '/') {
+      goto(resolve('/login'));
+    } else {
+      goto(resolve(`/login?next=${encodeURIComponent(target)}`));
+    }
   });
 
   async function handleSignOut() {
@@ -86,7 +89,7 @@
       <h2>Select Workspace</h2>
       <p class="intro">Choose a workspace to continue.</p>
       <div class="tenant-list">
-        {#each sessionState.data.memberships as membership}
+        {#each sessionState.data.memberships as membership (membership.tenant_id)}
           <button class="tenant-item" onclick={() => selectTenant(membership.tenant_id)}>
             <div class="tenant-name">{membership.tenant_name || membership.tenant_id}</div>
             <div class="tenant-role">{membership.role}</div>
@@ -95,8 +98,14 @@
       </div>
     </div>
   </div>
-{:else}
+{:else if authState.user}
   {@render children()}
+{:else}
+  <div class="session-shell" aria-live="polite">
+    <div class="session-card">
+      <h2>Redirecting to sign in…</h2>
+    </div>
+  </div>
 {/if}
 
 <style>

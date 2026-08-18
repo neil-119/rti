@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { RtiApiClient } from '$lib/api/rti';
+  import { createRtiApiClient } from '$lib/api/rti';
   import { sessionState, clearSession } from '$lib/auth/session.svelte';
+  import AppShell from '$lib/components/AppShell.svelte';
   
-  const apiClient = new RtiApiClient(import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080');
+  const apiClient = createRtiApiClient();
 
   let confirmingId = $state<string | null>(null);
   let isCheckboxChecked = $state(false);
@@ -32,13 +33,14 @@
   }
 </script>
 
-<div class="tenants-page">
-  <h1>Tenants</h1>
-  <p>Manage your workspaces here.</p>
+<AppShell>
+  <div class="tenants-page">
+    <h1>Tenants</h1>
+    <p>Manage your workspaces here.</p>
 
   <div class="tenants-list">
     {#if sessionState.data?.memberships}
-      {#each sessionState.data.memberships as membership}
+      {#each sessionState.data.memberships as membership (membership.tenant_id)}
         <div class="tenant-card">
           <div class="tenant-info">
             <strong>{membership.tenant_name || membership.tenant_id}</strong>
@@ -76,9 +78,10 @@
       {/each}
     {:else}
       <p>No tenants found.</p>
-    {/if}
+      {/if}
+    </div>
   </div>
-</div>
+</AppShell>
 
 <style>
   .tenants-page {

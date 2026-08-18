@@ -27,18 +27,25 @@ pub struct RetryReport {
     pub failed: Vec<String>,
 }
 
-/// Picks the tenant's most recently active runner as the default target for
-/// tenant-wide work, or the wildcard `*` (claimable by any active runner).
-pub async fn resolve_target_runner(repo: &dyn Repository, tenant_id: &str) -> Result<String> {
+/// Picks the authenticated user's most recently active runner. Jobs must never
+/// fall back to a tenant-wide wildcard because that would allow another
+/// member's runner to claim work created under this identity.
+pub async fn resolve_target_runner(
+    repo: &dyn Repository,
+    tenant_id: &str,
+    firebase_uid: &str,
+) -> Result<String> {
     let runners = repo.list_runners(tenant_id).await?;
     if let Some(r) = runners
         .into_iter()
-        .filter(|r| r.status == RunnerStatus::Active)
+        .filter(|r| r.firebase_uid == firebase_uid && r.status == RunnerStatus::Active)
         .max_by_key(|r| r.last_seen_at)
     {
         return Ok(r.id);
     }
-    Ok("*".to_string())
+    Err(ApiError::Conflict(
+        "an active runner registered to this user is required".to_string(),
+    ))
 }
 
 /// Queues an idempotent runner job for a created take. Returns the job id plus

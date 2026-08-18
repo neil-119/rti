@@ -24,17 +24,80 @@ impl MongoRepository {
         let db = client.database(database);
 
         use mongodb::{options::IndexOptions, IndexModel};
-        let options = IndexOptions::builder()
-            .expire_after(std::time::Duration::from_secs(3600))
-            .build();
-        let model = IndexModel::builder()
-            .keys(doc! {"created_at": 1})
-            .options(options)
-            .build();
-        let _ = db
-            .collection::<Document>(COLL_SIGNAL)
-            .create_index(model, None)
-            .await;
+
+        let indexes = [
+            (
+                COLL_SIGNAL,
+                IndexModel::builder()
+                    .keys(doc! {"created_at": 1})
+                    .options(
+                        IndexOptions::builder()
+                            .name("signal_created_at_ttl".to_string())
+                            .expire_after(std::time::Duration::from_secs(3600))
+                            .build(),
+                    )
+                    .build(),
+            ),
+            (
+                COLL_MEMBERSHIPS,
+                IndexModel::builder()
+                    .keys(doc! {"tenant_id": 1, "firebase_uid": 1})
+                    .options(
+                        IndexOptions::builder()
+                            .name("membership_tenant_uid_unique".to_string())
+                            .unique(true)
+                            .build(),
+                    )
+                    .build(),
+            ),
+            (
+                COLL_TAKES,
+                IndexModel::builder()
+                    .keys(doc! {"tenant_id": 1, "idempotency_key": 1})
+                    .options(
+                        IndexOptions::builder()
+                            .name("take_idempotency_unique".to_string())
+                            .unique(true)
+                            .partial_filter_expression(
+                                doc! {"idempotency_key": {"$type": "string"}},
+                            )
+                            .build(),
+                    )
+                    .build(),
+            ),
+            (
+                COLL_JOBS,
+                IndexModel::builder()
+                    .keys(doc! {"tenant_id": 1, "runner_id": 1, "idempotency_key": 1})
+                    .options(
+                        IndexOptions::builder()
+                            .name("job_idempotency_unique".to_string())
+                            .unique(true)
+                            .partial_filter_expression(
+                                doc! {"idempotency_key": {"$type": "string"}},
+                            )
+                            .build(),
+                    )
+                    .build(),
+            ),
+            (
+                COLL_RUNNER_MESSAGES,
+                IndexModel::builder()
+                    .keys(doc! {"tenant_id": 1, "runner_id": 1, "client_message_id": 1})
+                    .options(
+                        IndexOptions::builder()
+                            .name("runner_message_idempotency_unique".to_string())
+                            .unique(true)
+                            .build(),
+                    )
+                    .build(),
+            ),
+        ];
+        for (collection, index) in indexes {
+            db.collection::<Document>(collection)
+                .create_index(index, None)
+                .await?;
+        }
 
         Ok(MongoRepository { db })
     }
@@ -341,6 +404,9 @@ impl Repository for MongoRepository {
     async fn get_job(&self, tenant_id: &str, id: &str) -> Result<Option<Job>> {
         self.get(COLL_JOBS, tenant_id, id).await
     }
+    async fn delete_job(&self, tenant_id: &str, id: &str) -> Result<bool> {
+        self.delete(COLL_JOBS, tenant_id, id).await
+    }
     async fn find_job_by_idempotency_key(
         &self,
         tenant_id: &str,
@@ -537,7 +603,11 @@ impl Repository for MongoRepository {
     }
 
     async fn create_signal(&self, s: &SignalMessage) -> Result<()> {
-        self.set(COLL_SIGNAL, &s.id, s).await
+        let mut document = bson::to_document(s).map_err(bson_err)?;
+        document.insert("_id", &s.id);
+        document.insert("created_at", bson::DateTime::from_chrono(s.created_at));
+        self.coll(COLL_SIGNAL).insert_one(document, None).await?;
+        Ok(())
     }
     async fn list_signal(&self, tenant_id: &str, room_id: &str) -> Result<Vec<SignalMessage>> {
         let mut cursor = self
@@ -545,8 +615,16 @@ impl Repository for MongoRepository {
             .find(doc! {"tenant_id": tenant_id, "room_id": room_id}, None)
             .await?;
         let mut out = Vec::new();
-        while let Some(d) = cursor.try_next().await? {
-            out.push(bson::from_document::<SignalMessage>(d).map_err(bson_err)?);
+        while let Some(mut document) = cursor.try_next().await? {
+            if let Ok(created_at) = document.get_datetime("created_at").cloned() {
+                document.insert(
+                    "created_at",
+                    created_at
+                        .to_chrono()
+                        .to_rfc3339_opts(SecondsFormat::Nanos, true),
+                );
+            }
+            out.push(bson::from_document::<SignalMessage>(document).map_err(bson_err)?);
         }
         Ok(out)
     }
@@ -570,11 +648,17 @@ impl Repository for MongoRepository {
 
         let filter = doc! { "tenant_id": tenant_id };
         for coll_name in collections.iter() {
-            let _ = self.coll(coll_name).delete_many(filter.clone(), None).await?;
+            let _ = self
+                .coll(coll_name)
+                .delete_many(filter.clone(), None)
+                .await?;
         }
         // Actually, for COLL_TENANTS, the ID is `_id`, not `tenant_id`
         // We should delete the tenant document itself too.
-        let _ = self.coll(COLL_TENANTS).delete_one(doc! { "_id": tenant_id }, None).await?;
+        let _ = self
+            .coll(COLL_TENANTS)
+            .delete_one(doc! { "_id": tenant_id }, None)
+            .await?;
         Ok(())
     }
 }

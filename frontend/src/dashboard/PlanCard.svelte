@@ -1,28 +1,32 @@
 <script lang="ts">
   import Icon from '$lib/components/Icon.svelte';
-  import { showDashboardToast } from './toasts.svelte.ts';
+  import PricingModal from './PricingModal.svelte';
 
   const features = [
-    'Use up to 2 runners',
-    'Standard local model recipes',
-    'Local asset storage',
+    'Tenant-scoped runner records',
+    'Bounded control metadata',
+    'No model or asset transfer yet',
   ];
+
+  let showPricing = $state(false);
 </script>
 
 <section class="panel compact-panel plan-panel" aria-labelledby="plan-heading">
   <div class="compact-heading">
-    <div><span class="section-kicker">Current plan</span><h2 id="plan-heading">Solo Unlimited</h2></div>
-    <span class="plan-pill">Active</span>
+    <div><span class="section-kicker">Current build</span><h2 id="plan-heading">Control-plane prototype</h2></div>
+    <span class="plan-pill">Preview</span>
   </div>
-  <p class="plan-copy">Unlimited compatible local generations on your machines.</p>
+  <p class="plan-copy">Project metadata and runner-control scaffolding without model execution.</p>
   <ul class="feature-list">
-    {#each features as feature}
+    {#each features as feature (feature)}
       <li><Icon name="check" size={16} /><span>{feature}</span></li>
     {/each}
   </ul>
   <div class="upgrade-note">
     <Icon name="crown" size={19} />
-    <p><strong>Need more?</strong><span>Upgrade for additional runners, premium usage credits, and cloud storage.</span></p>
+    <p><strong>Roadmap</strong><span>Runner login, transfers, model execution, and commercial plans remain future work.</span></p>
   </div>
-  <button class="button button-plan" type="button" onclick={() => showDashboardToast('Opening plan options...')}>See upgrade options</button>
+  <button class="button button-plan" type="button" onclick={() => showPricing = true}>See roadmap preview</button>
 </section>
+
+<PricingModal open={showPricing} onClose={() => showPricing = false} />

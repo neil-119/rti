@@ -11,8 +11,8 @@
 
   const supporting = $derived(
     view === 'new'
-      ? 'Create cinematic worlds, memorable characters, and production-ready media using the computers you already own.'
-      : 'Pick up where you left off, create the next shot, and keep your entire production moving on your own machines.',
+      ? 'Organize project hierarchy and prepare bounded control-plane work for your own runners.'
+      : 'Pick up your project metadata and runner-control workflow without claiming model execution.',
   );
 </script>
 
@@ -20,12 +20,12 @@
   <div class="hero-art" role="img" aria-label="Fantasy and science-fiction worlds colliding around a creator"></div>
   <div class="hero-scrim"></div>
   <div class="hero-content">
-    <span class="hero-kicker">Local-first AI creation</span>
+    <span class="hero-kicker">Local-first project planning</span>
     <h1 id="hero-title">Be your own <span>studio.</span></h1>
     <p>{supporting}</p>
     <div class="hero-actions">
-      <button class="button button-primary" type="button" onclick={() => showDashboardToast('Opening the creation workspace...')}>
-        <Icon name="sparkles" size={18} /><span>Create something</span>
+      <button class="button button-primary" type="button" onclick={() => showDashboardToast('Model generation is not implemented yet.')}>
+        <Icon name="sparkles" size={18} /><span>Generation preview</span>
       </button>
       <button class="button button-secondary" type="button" onclick={() => goto(resolve('/new-project'))}>
         <Icon name="folder" size={18} /><span>New project</span>
@@ -34,6 +34,6 @@
   </div>
   <div class="hero-badge">
     <span class="status-dot"></span>
-    <div><strong>Solo Unlimited</strong><span>Unlimited compatible local generations</span></div>
+    <div><strong>Runner control plane</strong><span>Desktop authentication and model execution are not implemented</span></div>
   </div>
 </section>

@@ -7,21 +7,21 @@ const FORBIDDEN_KEYS: [&str; 11] = [
     "raw_data",
 ];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Job {
     pub id: String,
     pub job_type: String,
     pub payload: Value,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OutboundMessage {
     pub id: String,
     pub kind: String,
     pub payload: Value,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Inbox {
     #[serde(default)]
     pub jobs: Vec<Job>,
@@ -50,7 +50,7 @@ pub struct RunnerMessageRequest {
     pub payload: Value,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RunnerMessageResponse {
     pub id: String,
     pub client_message_id: String,

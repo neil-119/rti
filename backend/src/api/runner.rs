@@ -39,8 +39,14 @@ pub struct InboxQuery {
     pub timeout_ms: Option<u64>,
 }
 
-async fn require_runner(state: &AppState, tenant_id: &str, runner_id: &str) -> Result<()> {
-    if state.repo.get_runner(tenant_id, runner_id).await?.is_none() {
+async fn require_runner(
+    state: &AppState,
+    tenant_id: &str,
+    firebase_uid: &str,
+    runner_id: &str,
+) -> Result<()> {
+    let runner = state.repo.get_runner(tenant_id, runner_id).await?;
+    if !runner.is_some_and(|runner| runner.firebase_uid == firebase_uid) {
         return Err(ApiError::NotFound);
     }
     Ok(())
@@ -52,14 +58,32 @@ pub async fn register(
     Json(dto): Json<crate::models::RunnerRegister>,
 ) -> Result<(StatusCode, Json<RegisterResponse>)> {
     let claims = resolve_claims(&state, &headers).await?;
-    let runner = Runner::new(&claims.tenant_id, dto);
+    let name = dto.name.trim();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest(
+            "runner name must be 1-100 printable characters".to_string(),
+        ));
+    }
+    let runner = Runner::new(
+        &claims.tenant_id,
+        &claims.uid,
+        crate::models::RunnerRegister {
+            name: name.to_string(),
+        },
+    );
     state.repo.upsert_runner(&runner).await?;
     Ok((StatusCode::CREATED, Json(RegisterResponse { runner })))
 }
 
 pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<Runner>>> {
     let claims = resolve_claims(&state, &headers).await?;
-    let items = state.repo.list_runners(&claims.tenant_id).await?;
+    let items = state
+        .repo
+        .list_runners(&claims.tenant_id)
+        .await?
+        .into_iter()
+        .filter(|runner| runner.firebase_uid == claims.uid)
+        .collect();
     Ok(Json(items))
 }
 
@@ -75,6 +99,9 @@ pub async fn update(
         .get_runner(&claims.tenant_id, &runner_id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if r.firebase_uid != claims.uid {
+        return Err(ApiError::NotFound);
+    }
     let r = crate::models::apply_runner(r, u)?;
     state.repo.upsert_runner(&r).await?;
     Ok(Json(r))
@@ -86,6 +113,7 @@ pub async fn heartbeat(
     Path(runner_id): Path<String>,
 ) -> Result<Json<HeartbeatResponse>> {
     let claims = resolve_claims(&state, &headers).await?;
+    require_runner(&state, &claims.tenant_id, &claims.uid, &runner_id).await?;
     let ok = state
         .repo
         .touch_runner(&claims.tenant_id, &runner_id)
@@ -103,7 +131,7 @@ pub async fn inbox(
     Query(q): Query<InboxQuery>,
 ) -> Result<Json<Inbox>> {
     let claims = resolve_claims(&state, &headers).await?;
-    require_runner(&state, &claims.tenant_id, &runner_id).await?;
+    require_runner(&state, &claims.tenant_id, &claims.uid, &runner_id).await?;
     let timeout = q
         .timeout_ms
         .unwrap_or(state.config.runner_poll_timeout_ms)
@@ -119,7 +147,7 @@ pub async fn ack(
     Json(req): Json<AckRequest>,
 ) -> Result<Json<AckResponse>> {
     let claims = resolve_claims(&state, &headers).await?;
-    require_runner(&state, &claims.tenant_id, &runner_id).await?;
+    require_runner(&state, &claims.tenant_id, &claims.uid, &runner_id).await?;
     let res = runner::ack_items(
         &*state.repo,
         &claims.tenant_id,
@@ -140,7 +168,7 @@ pub async fn receipts(
     Path(runner_id): Path<String>,
 ) -> Result<Json<Vec<OutboundMessage>>> {
     let claims = resolve_claims(&state, &headers).await?;
-    require_runner(&state, &claims.tenant_id, &runner_id).await?;
+    require_runner(&state, &claims.tenant_id, &claims.uid, &runner_id).await?;
     let items = state
         .repo
         .list_outbound(&claims.tenant_id, Some(&runner_id))
@@ -158,7 +186,7 @@ pub async fn create_message(
     Json(req): Json<RunnerMessageCreate>,
 ) -> Result<(StatusCode, Json<RunnerMessageResponse>)> {
     let claims = resolve_claims(&state, &headers).await?;
-    require_runner(&state, &claims.tenant_id, &runner_id).await?;
+    require_runner(&state, &claims.tenant_id, &claims.uid, &runner_id).await?;
     validate_metadata_label("client_message_id", &req.client_message_id)?;
     validate_metadata_label("kind", &req.kind)?;
     validate_control_payload(&req.payload, MAX_METADATA_BYTES)?;

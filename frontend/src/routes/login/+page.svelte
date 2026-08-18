@@ -1,7 +1,6 @@
 <script lang="ts">
   import { browser } from '$app/environment';
-  import { goto } from '$app/navigation';
-  import { resolve } from '$app/paths';
+  import { base, resolve } from '$app/paths';
   import { page } from '$app/state';
   import {
     authState,
@@ -23,7 +22,10 @@
 
   $effect(() => {
     if (browser && !authState.initializing && authState.user) {
-      goto(resolve(intended as any));
+      // A full navigation is intentional after Firebase changes identity. It
+      // reloads all tenant-scoped state and prefixes the validated local target
+      // with SvelteKit's configured base path.
+      window.location.assign(`${base}${intended}`);
     }
   });
 

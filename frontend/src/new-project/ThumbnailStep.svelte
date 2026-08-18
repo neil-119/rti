@@ -32,7 +32,7 @@
 
   const contextItems = [
     { icon: 'image', strong: 'Use your own image', p: 'Upload an existing key visual or choose a suggested frame.' },
-    { icon: 'sparkles', strong: 'Automatic fallback', p: 'If no image is supplied, RTI generates one from the project details.' },
+    { icon: 'sparkles', strong: 'Automatic fallback', p: 'If no image is supplied, RTI chooses a deterministic bundled preview.' },
   ];
 </script>
 
@@ -40,7 +40,7 @@
   <section class="panel stage-panel" aria-labelledby="stage-title">
     <div class="stage-heading">
       <h2 id="stage-title">Add a thumbnail <span class="character-count">(optional)</span></h2>
-      <p>Choose an image that represents the project, or let RTI generate one automatically from your project details.</p>
+      <p>Choose an image that represents the project, or use a deterministic bundled preview.</p>
     </div>
     <div class="thumbnail-tabs" role="tablist" aria-label="Thumbnail source">
       <button
@@ -131,7 +131,7 @@
           <div class="suggestions-wrap">
             <div class="suggestions-heading"><strong>Cinematic suggestions</strong><span>Select one, or continue without choosing</span></div>
             <div class="suggestion-grid">
-              {#each suggestions as suggestion, index}
+              {#each suggestions as suggestion, index (suggestion.title)}
                 <button
                   class="suggestion-card {wizard.selectedSuggestion === index && !wizard.uploadedDataUrl ? 'is-selected' : ''}"
                   type="button"
@@ -157,7 +157,7 @@
           </div>
           <div class="auto-copy">
             <h3>RTI will create the project artwork</h3>
-            <p>The system will use the project name and description to generate a thumbnail when the project is created. You can replace it at any time.</p>
+            <p>The system deterministically selects a bundled preview from the project name and description. It does not generate an image.</p>
             <button
               class="button button-secondary"
               type="button"

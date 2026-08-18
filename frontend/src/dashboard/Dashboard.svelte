@@ -1,7 +1,5 @@
 <script lang="ts">
-  import './dashboard.css';
-  import Sidebar from '$lib/components/Sidebar.svelte';
-  import Topbar from './Topbar.svelte';
+  import AppShell from '$lib/components/AppShell.svelte';
   import Hero from './Hero.svelte';
   import ProjectsPanel from './ProjectsPanel.svelte';
   import EmptyProjects from './EmptyProjects.svelte';
@@ -12,7 +10,7 @@
   import Toast from './Toast.svelte';
   import Footer from '$lib/components/Footer.svelte';
   import { showDashboardToast } from './toasts.svelte.ts';
-  import { RtiApiClient, type Project } from '$lib/api/rti';
+  import { createRtiApiClient, type Project } from '$lib/api/rti';
   import { onMount } from 'svelte';
 
   interface Props {
@@ -37,17 +35,17 @@
 
   onMount(async () => {
     try {
-      const api = new RtiApiClient(import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080');
+      const api = createRtiApiClient();
       projects = await api.listProjects();
-    } catch (err: any) {
-      error = err.message || 'Failed to fetch projects';
+    } catch (err: unknown) {
+      error = err instanceof Error ? err.message : 'Failed to fetch projects';
     } finally {
       loading = false;
     }
   });
 
   const createdProjectName = $derived(search.get('created'));
-  let menuOpen = $state(false);
+
 
   // Schedule the creation confirmation exactly once per distinct created value.
   $effect(() => {
@@ -58,53 +56,30 @@
     );
     return () => window.clearTimeout(timer);
   });
-
-  function closeMenu(): void {
-    menuOpen = false;
-  }
 </script>
 
-<div class:menu-open={menuOpen}>
-  <div class="app-shell">
-    <Sidebar {view} onClose={closeMenu} />
-    <div
-      class="sidebar-backdrop"
-      role="button"
-      tabindex="-1"
-      aria-label="Close navigation"
-      onclick={closeMenu}
-      onkeydown={(e) => {
-        if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          closeMenu();
-        }
-      }}
-    ></div>
-    <div class="main-column">
-      <Topbar onOpenMenu={() => (menuOpen = true)} />
-      <main class="dashboard-main">
-        <Hero {view} />
-        {#if loading}
-          <div style="padding: 40px; text-align: center; color: #8892b0;">Loading projects...</div>
-        {:else if error}
-          <div style="padding: 40px; text-align: center; color: #ff6b6b;">{error}</div>
-        {:else if view === 'new'}
-          <EmptyProjects />
-        {:else}
-          <ProjectsPanel projects={projects as any} />
-        {/if}
-        <div class="lower-grid">
-          <RunnerCard {view} />
-          <PlanCard />
-        </div>
-        {#if view === 'new'}
-          <Onboarding />
-        {:else}
-          <StartCreating />
-        {/if}
-        <Footer />
-      </main>
+<AppShell scroll={false}>
+  <main class="main scroll-view">
+    <Hero {view} />
+    {#if loading}
+      <div style="padding: 40px; text-align: center; color: #8892b0;">Loading projects...</div>
+    {:else if error}
+      <div style="padding: 40px; text-align: center; color: #ff6b6b;">{error}</div>
+    {:else if view === 'new'}
+      <EmptyProjects />
+    {:else}
+      <ProjectsPanel {projects} />
+    {/if}
+    <div class="lower-grid">
+      <RunnerCard {view} />
+      <PlanCard />
     </div>
-  </div>
-  <Toast />
-</div>
+    {#if view === 'new'}
+      <Onboarding />
+    {:else}
+      <StartCreating />
+    {/if}
+    <Footer />
+  </main>
+</AppShell>
+<Toast />

@@ -1,26 +1,20 @@
 <script lang="ts">
   import Icon from '$lib/components/Icon.svelte';
-  import { scenes } from './data.js';
-  import { createEpisode, createSeason, state, setState, sceneFromScratch } from './state.svelte.ts';
+  import { resolve } from '$app/paths';
+  import { createEpisode, createSeason, state, selectScene, sceneFromScratch } from './state.svelte.ts';
 
   const status = $derived(
-    state.currentState === 'empty'
+    state.seasons.length === 0
       ? 'No seasons yet'
-      : state.currentState === 'season'
-        ? '1 season · 0 episodes'
-        : 'Season 1 · Episode 1',
+      : `${state.seasons.length} season${state.seasons.length === 1 ? '' : 's'} · ${state.episodes.length} episode${state.episodes.length === 1 ? '' : 's'}`,
   );
 
   const sceneRows = $derived(
-    state.currentState === 'pending' || state.currentState === 'takes'
-      ? scenes
-          .slice(0, state.currentState === 'pending' ? 3 : 4)
-          .map((s) => ({
-            id: s.id,
-            active: state.currentState === 'takes' && s.id === 4,
-            pending: state.currentState === 'pending',
-          }))
-      : [],
+    state.scenes.map((scene) => ({
+      id: scene.id,
+      label: scene.name || `Scene ${scene.number}`,
+      active: scene.id === state.selectedSceneId,
+    })),
   );
 </script>
 
@@ -29,14 +23,14 @@
     <div class="project-thumb"></div>
     <div class="project-title-row">
       <h2>{state.projectName}</h2>
-      <a class="icon-button" href="/settings" aria-label="Project settings"><Icon name="dots" size={15} /></a>
+      <a class="icon-button" href={resolve('/settings')} aria-label="Project settings"><Icon name="dots" size={15} /></a>
     </div>
     <div class="project-substatus"><span class="pill">Active</span><span>{status}</span></div>
   </div>
   <div class="project-section-label">Project overview</div>
-  <a class="project-link active" href="/"><Icon name="folder" size={15} />Dashboard</a>
-  <a class="project-link" href="/projects"><Icon name="chat" size={15} />Team</a>
-  <a class="project-link" href="/settings"><Icon name="settings" size={15} />Settings</a>
+  <a class="project-link active" href={resolve('/')}><Icon name="folder" size={15} />Dashboard</a>
+  <a class="project-link" href={resolve('/projects')}><Icon name="chat" size={15} />Team</a>
+  <a class="project-link" href={resolve('/settings')}><Icon name="settings" size={15} />Settings</a>
   <div class="project-section-label">Production</div>
 
   {#if state.currentState === 'empty'}
@@ -45,17 +39,17 @@
       <div class="tree-empty"><strong>No seasons yet</strong>Start by creating Season 1.</div>
     </div>
   {:else}
-    {@const noEpisodes = state.currentState === 'season'}
+    {@const noEpisodes = state.episodes.length === 0}
     <div class="tree">
-      <div class="tree-row {state.currentState === 'season' ? 'active' : ''}"><Icon name="folder" size={14} /><span>Season 1</span><span style="margin-left:auto"><Icon name="plus" size={14} /></span></div>
+      <div class="tree-row {noEpisodes ? 'active' : ''}"><Icon name="folder" size={14} /><span>{state.seasons[0]?.name || 'Season'}</span><span style="margin-left:auto"><Icon name="plus" size={14} /></span></div>
       <div class="tree-indent">
         {#if noEpisodes}
           <div class="tree-empty"><strong>No episodes yet</strong>Add the first episode.</div>
         {:else}
-          <div class="tree-row {state.currentState === 'pending' ? 'active' : ''}"><Icon name="clapper" size={13} /><span>Episode 1</span><span style="margin-left:auto"><Icon name="dots" size={13} /></span></div>
+          <div class="tree-row {state.currentState === 'pending' ? 'active' : ''}"><Icon name="clapper" size={13} /><span>{state.episodes[0]?.name || 'Episode'}</span><span style="margin-left:auto"><Icon name="dots" size={13} /></span></div>
           <div class="tree-indent">
-            {#each sceneRows as row}
-              <button class="tree-row {row.active ? 'active' : ''}" type="button" onclick={() => setState('takes')}><Icon name="clapper" size={13} /><span>Scene {row.id}</span>{#if row.pending}<span class="status-dot"></span>{/if}</button>
+            {#each sceneRows as row (row.id)}
+              <button class="tree-row {row.active ? 'active' : ''}" type="button" onclick={() => void selectScene(row.id)}><Icon name="clapper" size={13} /><span>{row.label}</span></button>
             {/each}
             <button class="tree-row tree-action" type="button" onclick={sceneFromScratch}><Icon name="plus" size={13} /> Add Scene</button>
           </div>

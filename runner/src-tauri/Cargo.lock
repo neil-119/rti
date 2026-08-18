@@ -3446,7 +3446,6 @@ name = "rti-runner"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "bytes",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

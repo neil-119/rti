@@ -77,7 +77,7 @@
   </section>
   <ContextPanel
     title="A good project foundation"
-    intro="Project details are used throughout the studio, from the project library to generated suggestions."
+    intro="Project details are used throughout the studio, from the project library to prototype suggestions."
     items={contextItems}
   />
 </div>

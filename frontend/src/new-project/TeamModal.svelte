@@ -5,6 +5,7 @@
 
   let nameInput = $state<HTMLInputElement | null>(null);
   let showNameError = $state(false);
+  let submitting = $state(false);
 
   $effect(() => {
     if (wizard.modalOpen) {
@@ -12,13 +13,19 @@
     }
   });
 
-  function submit(): void {
+  async function submit(): Promise<void> {
     if (!wizard.newTeamName.trim()) {
       showNameError = true;
       nameInput?.focus();
       return;
     }
-    createTeam();
+    if (submitting) return;
+    submitting = true;
+    try {
+      await createTeam();
+    } finally {
+      submitting = false;
+    }
   }
 
   $effect(() => {
@@ -74,7 +81,7 @@
       </div>
       <form class="modal-form" onsubmit={(e) => {
         e.preventDefault();
-        submit();
+        void submit();
       }}>
         <div class="form-field">
           <div class="field-label-row"><label for="team-name">Team name</label><span class="character-count">{wizard.newTeamName.length} / 80</span></div>
@@ -113,7 +120,7 @@
         <div class="form-field">
           <div class="field-label-row"><span class="label">Team icon</span></div>
           <div class="icon-options" role="group" aria-label="Choose a team icon">
-            {#each iconChoices as choice}
+            {#each iconChoices as choice (choice)}
               <button
                 class="icon-option {wizard.newTeamIcon === choice ? 'is-selected' : ''}"
                 type="button"
@@ -131,7 +138,7 @@
         </div>
         <div class="modal-actions">
           <button class="button button-secondary" type="button" onclick={closeTeamModal}>Cancel</button>
-          <button class="button button-primary" type="submit"><Icon name="plus" size={16} />Create team</button>
+          <button class="button button-primary" type="submit" disabled={submitting}><Icon name="plus" size={16} />{submitting ? 'Creating…' : 'Create team'}</button>
         </div>
       </form>
     </div>

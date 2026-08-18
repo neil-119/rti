@@ -17,7 +17,7 @@ use crate::error::{ApiError, Result};
 use crate::state::AppState;
 
 /// Resolves the authenticated tenant from the `Authorization` header via the
-/// configured verifier (Firebase JWKS in production, test auth when enabled).
+/// configured verifier (Firebase in production, test auth when enabled).
 pub async fn resolve_claims(state: &AppState, headers: &HeaderMap) -> Result<TokenClaims> {
     let auth_header = headers
         .get(header::AUTHORIZATION)
@@ -28,7 +28,7 @@ pub async fn resolve_claims(state: &AppState, headers: &HeaderMap) -> Result<Tok
         .auth
         .verify(auth_header)
         .await
-        .map_err(ApiError::Unauthorized)?;
+        .map_err(|_| ApiError::Unauthorized("authentication failed".to_string()))?;
 
     let tenant_id = headers
         .get("X-RTI-Tenant-Id")
@@ -83,7 +83,10 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/auth/session", get(auth::get_session))
         .route("/auth/tenants", post(auth::create_tenant))
-        .route("/auth/tenants/:id", axum::routing::delete(auth::delete_tenant))
+        .route(
+            "/auth/tenants/:id",
+            axum::routing::delete(auth::delete_tenant),
+        )
         .route("/teams", get(crud::list_team).post(crud::create_team))
         .route(
             "/teams/:id",
@@ -141,8 +144,6 @@ pub fn router(state: AppState) -> Router {
         .route("/runners/:id/receipts", get(runner::receipts))
         .route("/runners/:id/messages", post(runner::create_message))
         .route("/signal/messages", get(signal::list).post(signal::create))
-        .route("/assets", post(crud::upload_asset))
-        .route("/assets/*path", get(crud::get_asset))
         .layer(TraceLayer::new_for_http())
         .layer(DefaultBodyLimit::max(config.max_body_bytes));
     if let Some(cors) = cors {

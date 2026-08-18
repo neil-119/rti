@@ -19,15 +19,15 @@
 
   const contextItems = [
     { icon: 'crown', strong: 'Owner team', p: 'Can manage settings, memberships, archive, transfer, and project deletion.' },
-    { icon: 'users', strong: 'Additional teams', p: 'Collaborate according to roles and permissions configured by the owner team.' },
+    { icon: 'users', strong: 'Existing teams', p: 'The list comes from the current RTI workspace, so project ownership always uses a valid backend team.' },
   ];
 </script>
 
 <div class="stage-grid">
   <section class="panel stage-panel" aria-labelledby="stage-title">
     <div class="stage-heading">
-      <h2 id="stage-title">Add teams to your project</h2>
-      <p>Select one or more teams. Exactly one selected team must be the owner and will manage the project lifecycle.</p>
+      <h2 id="stage-title">Choose the project team</h2>
+      <p>Select the single workspace team that will own and manage this project.</p>
     </div>
     <div class="teams-toolbar">
       <span>{selectedCount ? `${selectedCount} team${selectedCount === 1 ? '' : 's'} selected` : 'No teams selected yet'}</span>
@@ -35,7 +35,9 @@
         <Icon name="plus" size={16} /><span>Create new team</span>
       </button>
     </div>
-    {#if wizard.teams.length}
+    {#if wizard.teamsLoading}
+      <div class="team-empty"><div><h3>Loading teams…</h3></div></div>
+    {:else if wizard.teams.length}
       <div class="team-list" role="group" aria-label="Available teams">
         {#each wizard.teams as team (team.id)}
           {@const selected = wizard.selectedTeamIds.includes(team.id)}
@@ -61,7 +63,7 @@
                 />
                 <span>Owner</span>
               </label>
-              <label class="selection-toggle" title={selected ? 'Remove team' : 'Add team'}>
+              <label class="selection-toggle" title={selected ? 'Remove team' : 'Select team'}>
                 <input
                   type="checkbox"
                   value={team.id}
@@ -92,8 +94,8 @@
     <StageActions step="teams" onTeamsContinue={onContinue} />
   </section>
   <ContextPanel
-    title="Teams and ownership"
-    intro="Teams provide project access. Ownership is an explicit lifecycle responsibility, not merely a label."
+    title="Team ownership"
+    intro="The selected workspace team owns the project lifecycle and is stored directly on the backend project."
     items={contextItems}
     linkLabel="Learn about roles and permissions"
     onLink={() => showToast('Prototype link', 'This destination will be connected in a later implementation pass.')}

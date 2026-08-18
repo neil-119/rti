@@ -1,13 +1,12 @@
 #[cfg(test)]
 mod tests {
-    use crate::api::router;
     use crate::config::Config;
     use crate::repo::memory::InMemoryRepository;
     use crate::repo::Repository;
     use crate::state::AppState;
     use axum::{
         body::Body,
-        http::{self, Request, StatusCode},
+        http::{Request, StatusCode},
     };
     use std::sync::Arc;
     use tower::ServiceExt;

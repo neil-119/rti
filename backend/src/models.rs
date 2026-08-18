@@ -47,6 +47,7 @@ pub enum Role {
 pub struct TenantMembership {
     pub id: String,
     pub tenant_id: String,
+    #[serde(default)]
     pub firebase_uid: String,
     pub role: Role,
     pub created_at: DateTime<Utc>,
@@ -401,6 +402,8 @@ pub enum RunnerStatus {
 pub struct Runner {
     pub id: String,
     pub tenant_id: String,
+    #[serde(default)]
+    pub firebase_uid: String,
     pub name: String,
     pub status: RunnerStatus,
     pub inventory: Vec<RunnerModelInventory>,
@@ -414,11 +417,12 @@ pub struct RunnerRegister {
 }
 
 impl Runner {
-    pub fn new(tenant_id: &str, dto: RunnerRegister) -> Self {
+    pub fn new(tenant_id: &str, firebase_uid: &str, dto: RunnerRegister) -> Self {
         let ts = now();
         Runner {
             id: new_id(),
             tenant_id: tenant_id.to_string(),
+            firebase_uid: firebase_uid.to_string(),
             name: dto.name,
             status: RunnerStatus::Active,
             inventory: Vec::new(),
@@ -813,7 +817,7 @@ mod tests {
 
     #[test]
     fn test_runner_inventory_validation() {
-        let mut runner = Runner::new("tenant1", RunnerRegister { name: "r1".into() });
+        let runner = Runner::new("tenant1", "test-user", RunnerRegister { name: "r1".into() });
 
         let invalid_id = RunnerUpdate {
             name: None,

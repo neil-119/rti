@@ -1,11 +1,19 @@
 # Runners
 
-Runners are the core of RTI Studio's architecture. Instead of running heavy AI models in the browser, RTI Studio connects to Local Runners running on your machine or in your private cloud.
+The RTI Runner is currently a Tauri/Rust control-plane scaffold. It can poll for bounded job and message metadata, store an inbox batch durably, and acknowledge receipt. It does not yet run inference, download models, mint Firebase tokens, or upload artifacts.
 
-## Setting up a Runner
+## Current setup
 
-1. Download the Runner binary for your platform.
-2. Authenticate the Runner with your RTI Studio workspace.
-3. Start the Runner. It will automatically poll for jobs and execute them.
+The runner requires the backend URL, tenant ID, runner ID, and public Firebase project settings described in `runner/.env.example`. Public Firebase settings are not credentials: until interactive desktop login is implemented, the runner deliberately fails closed and sends no authenticated request.
 
-Runners are designed to be entirely stateless and secure.
+## Control-plane contract
+
+Authenticated runner requests use these tenant-scoped endpoints:
+
+- `GET /runners/{id}/inbox`
+- `POST /runners/{id}/ack`
+- `POST /runners/{id}/messages`
+
+Every request carries a fresh Firebase bearer token and `X-RTI-Tenant-Id`. An acknowledgement means the validated inbox metadata was durably received; it does not mean generation completed.
+
+Media and model bytes are outside the HTTP control plane. The data-plane boundary is WebRTC-only and currently uses Cloudflare STUN without TURN or cloud-storage fallback.

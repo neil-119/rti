@@ -88,17 +88,26 @@ async fn poll_rejects_data_plane_metadata() {
             })
         }
         async fn acknowledge(&self, _request: AckRequest) -> Result<AckResponse, ControlError> {
-            Ok(AckResponse { jobs_acked: 1, messages_acked: 0 })
+            Ok(AckResponse {
+                jobs_acked: 1,
+                messages_acked: 0,
+            })
         }
-        async fn send_message(&self, _request: RunnerMessageRequest) -> Result<RunnerMessageResponse, ControlError> {
+        async fn send_message(
+            &self,
+            _request: RunnerMessageRequest,
+        ) -> Result<RunnerMessageResponse, ControlError> {
             unimplemented!()
         }
     }
-    
+
     let plane = Arc::new(BadPlane {});
     let result = poll_once(&*plane).await;
     assert!(result.is_err());
-    assert!(matches!(result.unwrap_err(), ControlError::InvalidMetadata(_)));
+    assert!(matches!(
+        result.unwrap_err(),
+        ControlError::InvalidMetadata(_)
+    ));
 }
 
 #[tokio::test]
@@ -113,9 +122,15 @@ async fn poll_until_cancelled_stops_on_cancel() {
             Ok(Inbox::default())
         }
         async fn acknowledge(&self, _r: AckRequest) -> Result<AckResponse, ControlError> {
-            Ok(AckResponse { jobs_acked: 0, messages_acked: 0 })
+            Ok(AckResponse {
+                jobs_acked: 0,
+                messages_acked: 0,
+            })
         }
-        async fn send_message(&self, _r: RunnerMessageRequest) -> Result<RunnerMessageResponse, ControlError> {
+        async fn send_message(
+            &self,
+            _r: RunnerMessageRequest,
+        ) -> Result<RunnerMessageResponse, ControlError> {
             unimplemented!()
         }
     }
@@ -123,15 +138,13 @@ async fn poll_until_cancelled_stops_on_cancel() {
     let plane = Arc::new(InfinitePlane {});
     let token = CancellationToken::default();
     let token_clone = token.clone();
-    
-    let handle = tokio::spawn(async move {
-        poll_until_cancelled(plane, token_clone).await
-    });
-    
+
+    let handle = tokio::spawn(async move { poll_until_cancelled(plane, token_clone).await });
+
     // Allow it to start
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     token.cancel();
-    
+
     let result = handle.await.unwrap();
     assert!(result.is_ok());
     assert_eq!(result.unwrap().jobs_received, 0);
@@ -150,14 +163,17 @@ async fn poll_until_cancelled_stops_on_unauthenticated() {
         async fn acknowledge(&self, _r: AckRequest) -> Result<AckResponse, ControlError> {
             unimplemented!()
         }
-        async fn send_message(&self, _r: RunnerMessageRequest) -> Result<RunnerMessageResponse, ControlError> {
+        async fn send_message(
+            &self,
+            _r: RunnerMessageRequest,
+        ) -> Result<RunnerMessageResponse, ControlError> {
             unimplemented!()
         }
     }
 
     let plane = Arc::new(UnauthPlane {});
     let token = CancellationToken::default();
-    
+
     let result = poll_until_cancelled(plane, token).await;
     assert!(matches!(result, Err(ControlError::Unauthenticated)));
 }
@@ -188,9 +204,15 @@ async fn poll_until_cancelled_backs_off_on_transient_errors() {
             }
         }
         async fn acknowledge(&self, _r: AckRequest) -> Result<AckResponse, ControlError> {
-            Ok(AckResponse { jobs_acked: 1, messages_acked: 0 })
+            Ok(AckResponse {
+                jobs_acked: 1,
+                messages_acked: 0,
+            })
         }
-        async fn send_message(&self, _r: RunnerMessageRequest) -> Result<RunnerMessageResponse, ControlError> {
+        async fn send_message(
+            &self,
+            _r: RunnerMessageRequest,
+        ) -> Result<RunnerMessageResponse, ControlError> {
             unimplemented!()
         }
     }
@@ -200,16 +222,14 @@ async fn poll_until_cancelled_backs_off_on_transient_errors() {
     });
     let token = CancellationToken::default();
     let token_clone = token.clone();
-    
-    let handle = tokio::spawn(async move {
-        poll_until_cancelled(plane, token_clone).await
-    });
-    
-    // First two polls will fail and backoff, third will succeed and then the loop will poll again 
+
+    let handle = tokio::spawn(async move { poll_until_cancelled(plane, token_clone).await });
+
+    // First two polls will fail and backoff, third will succeed and then the loop will poll again
     // and wait for messages. Cancel it after a brief delay.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     token.cancel();
-    
+
     let result = handle.await.unwrap();
     assert!(result.is_ok());
     let outcome = result.unwrap();

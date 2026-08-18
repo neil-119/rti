@@ -18,7 +18,7 @@
     { icon: 'image', label: 'Assets', href: '/assets' },
     { icon: 'monitor', label: 'Runners', href: '/runners' },
     { icon: 'settings', label: 'Settings', href: '/settings' },
-  ];
+  ] as const;
 
   function nav(): void {
     onClose();
@@ -36,7 +36,7 @@
   {#if sessionState.data?.memberships && sessionState.data.memberships.length > 0}
     <div class="tenant-selector-wrapper">
       <select class="tenant-selector" value={sessionState.selectedTenantId} onchange={(e) => selectTenant(e.currentTarget.value)}>
-        {#each sessionState.data.memberships as membership}
+        {#each sessionState.data.memberships as membership (membership.tenant_id)}
           <option value={membership.tenant_id}>
             {membership.tenant_name || membership.tenant_id}
           </option>

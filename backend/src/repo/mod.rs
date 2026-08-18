@@ -85,6 +85,7 @@ pub trait Repository: Send + Sync {
     // jobs
     async fn create_job(&self, j: &Job) -> Result<()>;
     async fn get_job(&self, tenant_id: &str, id: &str) -> Result<Option<Job>>;
+    async fn delete_job(&self, tenant_id: &str, id: &str) -> Result<bool>;
     async fn find_job_by_idempotency_key(
         &self,
         tenant_id: &str,

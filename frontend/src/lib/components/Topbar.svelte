@@ -1,7 +1,6 @@
 <script lang="ts">
   import Icon from '$lib/components/Icon.svelte';
   import AccountMenu from '$lib/components/AccountMenu.svelte';
-  import { showDashboardToast } from './toasts.svelte.ts';
 
   interface Props {
     onOpenMenu: () => void;

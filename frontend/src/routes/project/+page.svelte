@@ -1,9 +1,11 @@
 <script lang="ts">
-  import { page } from '$app/state';
-  import Project from '../../project/Project.svelte';
-
-  const search = $derived(page.url.searchParams);
+  import { resolve } from '$app/paths';
 </script>
 
-<svelte:head><title>Project · RTI Studio</title></svelte:head>
-<Project {search} />
+<svelte:head><title>Choose a project · RTI Studio</title></svelte:head>
+
+<main>
+  <h1>Choose a project</h1>
+  <p>This legacy route does not identify a project.</p>
+  <a href={resolve('/projects')}>View projects</a>
+</main>

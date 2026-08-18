@@ -30,8 +30,8 @@
 >
   <div class="take-thumb" style="background-image:url('{take.image}');background-position:{take.pos}"></div>
   <div class="take-copy">
-    <h3>Take {take.take_number || take.id} · {take.name || 'Untitled'}{#if promoted}<span class="promoted-badge">PROMOTED</span>{/if}</h3>
-    <p>{take.description || take.id}</p>
+    <h3>Take {take.take_number || take.id}{#if promoted}<span class="promoted-badge">PROMOTED</span>{/if}</h3>
+    <p>Status: {take.status}</p>
     <div class="take-meta"><span>{take.duration || '0:00'}</span><span>{take.res || '1080p'}</span><span>{take.created_at ? new Date(take.created_at).toLocaleTimeString() : ''}</span></div>
   </div>
   <div class="take-actions">

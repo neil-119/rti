@@ -18,21 +18,21 @@
 <div class="model-control">
   <span class="model-label">{label}</span>
   <select class="model-select" value={currentValue} onchange={(e) => setModel(id, (e.currentTarget as HTMLSelectElement).value)}>
-    {#each choices as choice}
+    {#each choices as choice (choice.modelId)}
       <option value={choice.modelId} disabled={choice.readinessState === 'unsupported'}>{choice.displayName}</option>
     {/each}
   </select>
 
   <div class="model-readiness">
     {#if selectedModel.readinessState === 'installed'}
-      <span class="status-installed">✓ Available on selected runner</span>
+      <span class="status-installed">Prototype state: available</span>
     {:else if selectedModel.readinessState === 'not-installed'}
-      <span class="status-not-installed">⚠ Not installed</span>
+      <span class="status-not-installed">Prototype state: not installed</span>
       <button disabled class="download-btn" title="Future feature">Download (Unavailable)</button>
     {:else if selectedModel.readinessState === 'unsupported'}
-      <span class="status-unsupported">✗ Unsupported</span>
+      <span class="status-unsupported">Prototype state: unsupported</span>
     {:else if selectedModel.readinessState === 'future-download'}
-      <span class="status-future">⚠ Future download not yet enabled</span>
+      <span class="status-future">Prototype state: future download</span>
       <button disabled class="download-btn" title="Future feature">Download (Future Feature)</button>
     {/if}
   </div>

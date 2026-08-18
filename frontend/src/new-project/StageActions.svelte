@@ -1,7 +1,16 @@
 <script lang="ts">
   import Icon from '$lib/components/Icon.svelte';
   import type { Step } from './data.js';
-  import { basicsValid, teamsValid, setStep, state as wizard, saveProjectForDashboard, goToProjects } from './state.svelte.ts';
+  import {
+    basicsValid,
+    teamsValid,
+    setStep,
+    state as wizard,
+    goToProjects,
+    resolvedThumbnail,
+    showToast,
+  } from './state.svelte.ts';
+  import { createRtiApiClient } from '$lib/api/rti';
 
   interface Props {
     step: Step;
@@ -16,23 +25,16 @@
     isBasics ? basicsValid() : step === 'teams' ? teamsValid() : true,
   );
 
-  import { RtiApiClient } from '$lib/api/rti';
-  import { showToast } from './state.svelte.ts';
-
   let creating = $state(false);
 
   async function createProject() {
     if (!validateAll()) return;
     creating = true;
     try {
-      const api = new RtiApiClient(import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080');
-      
-      // Ensure we have a team. For now, use the first selected or create a default.
-      let teamId = wizard.ownerTeamId;
-      if (!teamId) {
-        // The real backend requires a team_id. Let's create one.
-        const team = await api.createTeam({ name: 'My Team' });
-        teamId = team.id;
+      const api = createRtiApiClient();
+      const teamId = wizard.ownerTeamId;
+      if (!teamId || !wizard.teams.some((team) => team.id === teamId)) {
+        throw new Error('Select a real owner team before creating the project.');
       }
       
       const project = await api.createProject({
@@ -40,21 +42,25 @@
         name: wizard.projectName || 'Untitled',
         description: wizard.description,
       });
-      
+      const thumbnail = resolvedThumbnail();
       wizard.createdProject = {
         id: project.id,
         title: project.name,
+        description: project.description || '',
         type: 'Project',
         updated: new Date(project.updated_at).toLocaleDateString(),
+        meta: 'Project metadata created',
         progress: 0,
-        image: '/assets/scifi-city.png',
-        position: 'center',
-        meta: 'Created just now'
-      } as any;
+        image: thumbnail.src,
+        position: thumbnail.position,
+        teamIds: [teamId],
+        ownerTeamId: teamId,
+        createdAt: project.created_at,
+      };
 
       setStep('success');
-    } catch (err: any) {
-      showToast('Creation failed', err.message || 'Failed to create project', 'error');
+    } catch (err) {
+      showToast('Creation failed', err instanceof Error ? err.message : 'Failed to create project', 'error');
     } finally {
       creating = false;
     }

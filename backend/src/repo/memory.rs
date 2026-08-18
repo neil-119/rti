@@ -340,6 +340,9 @@ impl Repository for InMemoryRepository {
     async fn get_job(&self, tenant_id: &str, id: &str) -> Result<Option<Job>> {
         self.get(COLL_JOBS, tenant_id, id).await
     }
+    async fn delete_job(&self, tenant_id: &str, id: &str) -> Result<bool> {
+        self.delete(COLL_JOBS, tenant_id, id).await
+    }
     async fn find_job_by_idempotency_key(
         &self,
         tenant_id: &str,

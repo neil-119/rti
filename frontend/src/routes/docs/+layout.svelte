@@ -1,48 +1,31 @@
 <script lang="ts">
-  import Sidebar from '$lib/components/Sidebar.svelte';
+  import AppShell from '$lib/components/AppShell.svelte';
   import Footer from '$lib/components/Footer.svelte';
   import sidebarConfig from '$lib/docs/sidebar.json';
   import { page } from '$app/state';
   import { resolve } from '$app/paths';
 
   let { children } = $props();
-  let menuOpen = $state(false);
 
-  function closeMenu(): void {
-    menuOpen = false;
+  function docsPath(path: string): '/docs' | '/docs/models' | '/docs/runners' {
+    if (path === '/docs/models' || path === '/docs/runners') return path;
+    return '/docs';
   }
 </script>
 
-<div class:menu-open={menuOpen}>
-  <div class="app-shell">
-    <Sidebar onClose={closeMenu} />
-    <div
-      class="sidebar-backdrop"
-      role="button"
-      tabindex="-1"
-      aria-label="Close navigation"
-      onclick={closeMenu}
-      onkeydown={(e) => {
-        if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          closeMenu();
-        }
-      }}
-    ></div>
-    <div class="main-column">
-      <main class="docs-main">
-        <div class="docs-container">
-          <aside class="docs-sidebar">
-            <nav>
-              {#each sidebarConfig as category}
+<AppShell scroll={false}>
+  <div class="docs-container">
+    <aside class="docs-sidebar">
+      <nav>
+        {#each sidebarConfig as category (category.category)}
                 <div class="category">
                   <h3>{category.category}</h3>
                   <ul>
-                    {#each category.pages as item}
+                    {#each category.pages as item (item.path)}
                       <li>
                         <a 
-                          href={resolve(item.path)} 
-                          class:active={page.url.pathname === resolve(item.path)}
+                          href={resolve(docsPath(item.path))}
+                          class:active={page.url.pathname === resolve(docsPath(item.path))}
                         >
                           {item.title}
                         </a>
@@ -53,43 +36,24 @@
               {/each}
             </nav>
           </aside>
-          <div class="docs-content markdown-body">
-            {@render children()}
-          </div>
-        </div>
-        <Footer />
-      </main>
+    <div class="docs-content markdown-body scroll-view">
+      {@render children()}
+      <Footer />
     </div>
   </div>
-</div>
+</AppShell>
 
 <style>
-  .app-shell {
-    display: grid;
-    grid-template-columns: 240px 1fr;
-    min-height: 100vh;
-    background: #0e1018;
-    color: #f1f4ff;
-  }
-  .main-column {
-    display: flex;
-    flex-direction: column;
-    overflow-x: hidden;
-  }
-  .docs-main {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-  }
   .docs-container {
     display: grid;
     grid-template-columns: 240px 1fr;
-    flex: 1;
+    height: 100%;
   }
   .docs-sidebar {
     padding: 32px 20px;
     border-right: 1px solid rgba(255, 255, 255, 0.08);
     background: #131722;
+    overflow-y: auto;
   }
   .docs-sidebar h3 {
     margin: 0 0 12px;
@@ -155,9 +119,6 @@
   }
 
   @media (max-width: 768px) {
-    .app-shell {
-      grid-template-columns: 1fr;
-    }
     .docs-container {
       grid-template-columns: 1fr;
     }

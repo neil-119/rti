@@ -1,5 +1,6 @@
 import { getFirebaseIdToken } from '../auth/firebase.svelte';
 import { sessionState } from '../auth/session.svelte';
+import { PUBLIC_RTI_API_URL } from '$env/static/public';
 
 export type FirebaseTokenSource = {
   getIdToken: () => Promise<string>;
@@ -17,6 +18,19 @@ export type RunnerMessageResponse = {
   created: boolean;
 };
 
+export interface TenantMembership {
+  id: string;
+  tenant_id: string;
+  firebase_uid: string;
+  role: string;
+  tenant_name?: string;
+}
+
+export interface SessionResponse {
+  uid: string;
+  memberships: TenantMembership[];
+}
+
 // Domain Models
 
 export interface Project {
@@ -25,7 +39,6 @@ export interface Project {
   team_id: string;
   name: string;
   description?: string;
-  status: string;
   created_at: string;
   updated_at: string;
 }
@@ -35,8 +48,7 @@ export interface Season {
   tenant_id: string;
   project_id: string;
   name: string;
-  description?: string;
-  season_number: number;
+  number: number;
   created_at: string;
   updated_at: string;
 }
@@ -46,8 +58,7 @@ export interface Episode {
   tenant_id: string;
   season_id: string;
   name: string;
-  description?: string;
-  episode_number: number;
+  number: number;
   created_at: string;
   updated_at: string;
 }
@@ -58,7 +69,8 @@ export interface Scene {
   episode_id: string;
   name: string;
   description?: string;
-  scene_number: number;
+  number: number;
+  content?: string;
   image?: string;
   pos?: string;
   created_at: string;
@@ -73,16 +85,39 @@ export interface Take {
   status: string;
   job_id?: string;
   job_status?: string;
-  artifact_url?: string;
-  artifact_content_type?: string;
-  name?: string;
-  description?: string;
   image?: string;
   pos?: string;
   duration?: string;
   res?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface Team {
+  id: string;
+  tenant_id: string;
+  name: string;
+  description?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Runner {
+  id: string;
+  tenant_id: string;
+  firebase_uid: string;
+  name: string;
+  status: 'active' | 'idle';
+  inventory: unknown[];
+  last_seen_at: string;
+  created_at: string;
+}
+
+export class RtiApiError extends Error {
+  constructor(public readonly status: number) {
+    super(`RTI API request failed (${status})`);
+    this.name = 'RtiApiError';
+  }
 }
 
 export class RtiApiClient {
@@ -94,12 +129,12 @@ export class RtiApiClient {
     private readonly tenantIdSource: () => string | null = () => sessionState.selectedTenantId,
   ) {}
 
-  async listTeams(): Promise<any[]> {
-    return this.request<any[]>('/teams');
+  async listTeams(): Promise<Team[]> {
+    return this.request<Team[]>('/teams');
   }
 
-  async createTeam(body: Record<string, unknown>): Promise<any> {
-    return this.request<any>('/teams', { method: 'POST', body });
+  async createTeam(body: Record<string, unknown>): Promise<Team> {
+    return this.request<Team>('/teams', { method: 'POST', body });
   }
 
   async listProjects(teamId?: string): Promise<Project[]> {
@@ -151,8 +186,8 @@ export class RtiApiClient {
     return this.request<Take>('/takes', { method: 'POST', body });
   }
 
-  async listRunners(): Promise<unknown[]> {
-    return this.request<unknown[]>('/runners');
+  async listRunners(): Promise<Runner[]> {
+    return this.request<Runner[]>('/runners');
   }
 
   async acknowledgeRunner(
@@ -176,21 +211,21 @@ export class RtiApiClient {
     });
   }
 
-  async getSession(): Promise<unknown> {
-    return this.request('/auth/session');
+  async getSession(): Promise<SessionResponse> {
+    return this.request<SessionResponse>('/auth/session');
   }
 
   async createTenant(body: { name: string }): Promise<unknown> {
     return this.request('/auth/tenants', { method: 'POST', body });
   }
 
-  async deleteTenant(id: string): Promise<unknown> {
-    return this.request(`/auth/tenants/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  async deleteTenant(id: string): Promise<void> {
+    await this.request<void>(`/auth/tenants/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
   private async request<T = unknown>(
     path: string,
-    init: { method?: 'POST'; body?: unknown } = {},
+    init: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown } = {},
   ): Promise<T> {
     const token = await this.tokenSource.getIdToken();
     if (!token.trim()) throw new Error('Firebase authentication is required');
@@ -217,7 +252,14 @@ export class RtiApiClient {
       throw new Error(`Permission denied (${response.status})`);
     }
     
-    if (!response.ok) throw new Error(`RTI API request failed (${response.status})`);
-    return response.json() as Promise<T>;
+    if (!response.ok) throw new RtiApiError(response.status);
+    if (response.status === 204) return undefined as T;
+    const body = await response.text();
+    if (!body) return undefined as T;
+    return JSON.parse(body) as T;
   }
+}
+
+export function createRtiApiClient(): RtiApiClient {
+  return new RtiApiClient(PUBLIC_RTI_API_URL || 'http://localhost:8081');
 }

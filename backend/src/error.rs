@@ -41,7 +41,10 @@ impl IntoResponse for ApiError {
             ApiError::Unauthorized(m) => ("unauthorized", m.clone()),
             ApiError::Forbidden(m) => ("forbidden", m.clone()),
             ApiError::BadRequest(m) => ("bad_request", m.clone()),
-            ApiError::Internal(m) => ("internal", m.clone()),
+            ApiError::Internal(m) => {
+                tracing::error!(error = %m, "internal API error");
+                ("internal", "internal server error".to_string())
+            }
         };
         (
             status,

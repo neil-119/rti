@@ -8,25 +8,25 @@
 </script>
 
 <div class="page-head">
-  <div><h1>Season 1 <span style="color:#626b82">›</span> Episode 1</h1><p>0% complete · 4 scenes · ~28 expected shots</p></div>
+  <div><h1>Planning preview</h1><p>Prototype sample data below is not loaded from the backend.</p></div>
 </div>
 <Tabs active="episodes" />
 <div class="progress-line">
   <div class="progress-step done">Script ingested</div>
   <div class="progress-step active">Scenes planned</div>
-  <div class="progress-step">Takes generated</div>
+  <div class="progress-step">Take metadata queued</div>
   <div class="progress-step">Review & refine</div>
 </div>
 <div class="callout">
-  <div><h3>Scenes are planned and ready for take generation.</h3><p>The AI can generate multiple takes for each scene at scale. You can queue everything or work scene-by-scene.</p></div>
-  <div class="callout-actions"><ModelPicker id="takes" kind="video" label="Take model" /><button class="button primary" onclick={() => showProjectToast('Generation queued', `RTI queued planned takes using ${selectedModelName('takes')}.`)}>Generate All Takes</button></div>
+  <div><h3>Bulk take execution is not implemented.</h3><p>This screen preserves the planning prototype; use the take view to queue one bounded metadata job against an authenticated runner.</p></div>
+  <div class="callout-actions"><ModelPicker id="takes" kind="video" label="Prototype model" /><button class="button primary" onclick={() => showProjectToast('Unavailable', 'Bulk take queueing and model execution are not implemented.')}>Bulk Queue Unavailable</button></div>
 </div>
 <div class="section-head">
   <h2>Scenes (4)</h2>
   <div class="section-head-controls"><ModelPicker id="scenes" kind="storyboard" label="Scene model" /><button class="ghost-button" onclick={sceneFromScratch}><Icon name="plus" size={14} /> Add Scene</button></div>
 </div>
 <section class="panel scene-table">
-  {#each scenes as s}
+  {#each scenes as s (s.id)}
     {@const statusClass = s.status.toLowerCase()}
     <div class="scene-row">
       <div class="drag">⋮⋮</div>

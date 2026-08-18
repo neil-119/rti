@@ -1,4 +1,6 @@
 /src-tauri/target/
+/src-tauri/gen/schemas/
+/src-tauri/.test-tmp/
 /.env
 **/.env
 !.env.example

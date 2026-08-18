@@ -127,7 +127,7 @@ async fn mongo_e2e_full_crud_runner_flow() {
     );
     let state = AppState {
         repo: repo.clone(),
-        auth: make_verifier(&config).await,
+        auth: make_verifier(&config).await.unwrap(),
         config,
     };
     let app = router(state);

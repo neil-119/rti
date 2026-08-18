@@ -7,7 +7,6 @@ use rti_backend::repo::memory::InMemoryRepository;
 use rti_backend::repo::mongo::MongoRepository;
 use rti_backend::repo::Repository;
 use rti_backend::state::AppState;
-use rti_backend::storage::Storage;
 
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -19,15 +18,23 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
     let repo: Arc<dyn Repository> = match &config.mongodb_uri {
         Some(uri) => Arc::new(MongoRepository::connect(uri, &config.database_name).await?),
-        None => Arc::new(InMemoryRepository::new()),
+        None if config.allow_test_auth => {
+            tracing::warn!("using ephemeral in-memory persistence in local test-auth mode");
+            Arc::new(InMemoryRepository::new())
+        }
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "RTI_MONGODB_URI is required when test auth is disabled",
+            )
+            .into());
+        }
     };
-    let auth = make_verifier(&config).await;
-    let storage = Arc::new(Storage::new());
+    let auth = make_verifier(&config).await?;
     let state = AppState {
         repo,
         auth,
         config: config.clone(),
-        storage,
     };
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;

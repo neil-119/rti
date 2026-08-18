@@ -2,6 +2,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
 use crate::gateway::{ControlError, ControlPlane};
 use crate::model::{AckRequest, RunnerMessageRequest, RunnerMessageResponse};
 
@@ -41,6 +44,8 @@ pub async fn poll_once(plane: &dyn ControlPlane) -> Result<PollOutcome, ControlE
             .map_err(|e| ControlError::InvalidMetadata(e))?;
     }
 
+    persist_inbox(&inbox).await?;
+
     let acknowledgement = plane
         .acknowledge(AckRequest {
             job_ids: inbox.jobs.iter().map(|job| job.id.clone()).collect(),
@@ -55,6 +60,43 @@ pub async fn poll_once(plane: &dyn ControlPlane) -> Result<PollOutcome, ControlE
         jobs_received: acknowledgement.jobs_acked,
         messages_received: acknowledgement.messages_acked,
     })
+}
+
+async fn persist_inbox(inbox: &crate::model::Inbox) -> Result<(), ControlError> {
+    let payload = serde_json::to_vec(inbox).map_err(|_| ControlError::Persistence)?;
+    let digest = format!("{:x}", Sha256::digest(&payload));
+    let directory = std::env::temp_dir().join("rti_cache").join("receipts");
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|_| ControlError::Persistence)?;
+    let final_path = directory.join(format!("{digest}.json"));
+    if tokio::fs::try_exists(&final_path)
+        .await
+        .map_err(|_| ControlError::Persistence)?
+    {
+        return Ok(());
+    }
+
+    let temporary_path = directory.join(format!("{digest}.tmp"));
+    let mut file = tokio::fs::File::create(&temporary_path)
+        .await
+        .map_err(|_| ControlError::Persistence)?;
+    file.write_all(&payload)
+        .await
+        .map_err(|_| ControlError::Persistence)?;
+    file.flush().await.map_err(|_| ControlError::Persistence)?;
+    file.sync_all()
+        .await
+        .map_err(|_| ControlError::Persistence)?;
+    drop(file);
+    match tokio::fs::rename(&temporary_path, &final_path).await {
+        Ok(()) => Ok(()),
+        Err(_) if tokio::fs::try_exists(&final_path).await.unwrap_or(false) => {
+            let _ = tokio::fs::remove_file(&temporary_path).await;
+            Ok(())
+        }
+        Err(_) => Err(ControlError::Persistence),
+    }
 }
 
 /// Bounded cancellation-aware loop. Authentication is fail-closed at startup,
@@ -88,7 +130,8 @@ pub async fn poll_until_cancelled(
                 let jitter = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
-                    .subsec_millis() % 20; // 0-19 ms jitter
+                    .subsec_millis()
+                    % 20; // 0-19 ms jitter
                 tokio::time::sleep(Duration::from_millis(backoff_ms + jitter as u64)).await;
                 backoff_ms = (backoff_ms * 2).min(max_backoff_ms);
             }

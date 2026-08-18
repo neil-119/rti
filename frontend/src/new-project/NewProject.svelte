@@ -26,7 +26,7 @@
   // updates the store directly and does not alter the search prop, so it is
   // not overwritten here.
   $effect(() => {
-    initWizard(search);
+    void initWizard(search);
   });
 
   onDestroy(() => {

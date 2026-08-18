@@ -3,7 +3,6 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use chrono::{Duration, Utc};
-use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use rti_backend::api::router;
@@ -56,8 +55,18 @@ async fn test_state(config: Config) -> AppState {
     };
     let _ = repo.create_membership(&m_a).await;
     let _ = repo.create_membership(&m_b).await;
+    let _ = repo
+        .create_membership(&TenantMembership {
+            id: uuid::Uuid::new_v4().to_string(),
+            tenant_id: "tenant-A".to_string(),
+            firebase_uid: "other-user".to_string(),
+            role: Role::Member,
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
 
-    let auth = make_verifier(&config).await;
+    let auth = make_verifier(&config).await.unwrap();
     AppState { repo, auth, config }
 }
 
@@ -192,8 +201,8 @@ async fn registry_requires_auth() {
 #[tokio::test]
 async fn idempotent_queue_and_cross_runner_denial() {
     let repo = InMemoryRepository::new();
-    let runner_a = Runner::new("tenant-A", RunnerRegister { name: "a".into() });
-    let runner_b = Runner::new("tenant-A", RunnerRegister { name: "b".into() });
+    let runner_a = Runner::new("tenant-A", "test-user", RunnerRegister { name: "a".into() });
+    let runner_b = Runner::new("tenant-A", "test-user", RunnerRegister { name: "b".into() });
     repo.upsert_runner(&runner_a).await.unwrap();
     repo.upsert_runner(&runner_b).await.unwrap();
 
@@ -233,9 +242,34 @@ async fn idempotent_queue_and_cross_runner_denial() {
 }
 
 #[tokio::test]
+async fn target_runner_is_bound_to_the_authenticated_identity() {
+    let repo = InMemoryRepository::new();
+    let runner = Runner::new(
+        "tenant-A",
+        "runner-owner",
+        RunnerRegister {
+            name: "private".into(),
+        },
+    );
+    repo.upsert_runner(&runner).await.unwrap();
+
+    assert_eq!(
+        runner::resolve_target_runner(&repo, "tenant-A", "runner-owner")
+            .await
+            .unwrap(),
+        runner.id
+    );
+    assert!(
+        runner::resolve_target_runner(&repo, "tenant-A", "other-user")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn receipt_retry_and_ack() {
     let repo = InMemoryRepository::new();
-    let runner = Runner::new("tenant-A", RunnerRegister { name: "a".into() });
+    let runner = Runner::new("tenant-A", "test-user", RunnerRegister { name: "a".into() });
     repo.upsert_runner(&runner).await.unwrap();
     let config = Config::test();
 
@@ -271,6 +305,7 @@ async fn ack_marks_job_received_not_completed() {
     let repo = InMemoryRepository::new();
     let runner = Runner::new(
         "tenant-A",
+        "test-user",
         RunnerRegister {
             name: "runner".into(),
         },
@@ -421,6 +456,57 @@ async fn runner_messages_are_tenant_scoped_idempotent_and_metadata_only() {
     }
 }
 
+#[tokio::test]
+async fn runner_routes_are_scoped_to_the_registering_identity() {
+    let app = router(test_state(Config::test()).await);
+    let (status, body) = request(
+        app.clone(),
+        Method::POST,
+        "/runners/register",
+        &auth_bearer("tenant-A"),
+        Some(serde_json::json!({"name": "private-runner"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let runner_id = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["runner"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other = "Bearer tenant-A:other-user";
+
+    let (status, body) = request(app.clone(), Method::GET, "/runners", other, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(serde_json::from_slice::<Vec<serde_json::Value>>(&body)
+        .unwrap()
+        .is_empty());
+
+    let (status, _) = request(
+        app.clone(),
+        Method::GET,
+        &format!("/runners/{runner_id}/inbox?timeout_ms=0"),
+        other,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = request(
+        app,
+        Method::POST,
+        "/signal/messages",
+        other,
+        Some(serde_json::json!({
+            "room_id": "room-1",
+            "kind": "offer",
+            "from_peer": runner_id,
+            "to_peer": "other-user",
+            "metadata": {"sdp": "short-control-value"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
 #[test]
 fn rejects_asset_like_and_oversized_payloads() {
     // Asset-like metadata key on the signaling route.
@@ -462,8 +548,16 @@ fn rejects_base64_and_long_scalar_bypass() {
 #[tokio::test]
 async fn wildcard_job_binds_owner_and_cross_runner_denied() {
     let repo = InMemoryRepository::new();
-    let runner1 = Runner::new("tenant-A", RunnerRegister { name: "r1".into() });
-    let runner2 = Runner::new("tenant-A", RunnerRegister { name: "r2".into() });
+    let runner1 = Runner::new(
+        "tenant-A",
+        "test-user",
+        RunnerRegister { name: "r1".into() },
+    );
+    let runner2 = Runner::new(
+        "tenant-A",
+        "test-user",
+        RunnerRegister { name: "r2".into() },
+    );
     repo.upsert_runner(&runner1).await.unwrap();
     repo.upsert_runner(&runner2).await.unwrap();
     let config = Config::test();
@@ -512,7 +606,7 @@ async fn wildcard_job_binds_owner_and_cross_runner_denied() {
 #[tokio::test]
 async fn retry_no_immediate_reclaim_and_final_failure() {
     let repo = InMemoryRepository::new();
-    let runner = Runner::new("tenant-A", RunnerRegister { name: "a".into() });
+    let runner = Runner::new("tenant-A", "test-user", RunnerRegister { name: "a".into() });
     repo.upsert_runner(&runner).await.unwrap();
     let config = Config::test();
 
@@ -640,6 +734,16 @@ async fn take_create_is_idempotent_by_key() {
     .await;
     assert_eq!(s, StatusCode::CREATED);
     let scene_id = json_id(&b);
+
+    let (s, _) = request(
+        app.clone(),
+        Method::POST,
+        "/runners/register",
+        &tok,
+        Some(serde_json::json!({"name": "take-runner"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
 
     let take = serde_json::json!({"scene_id": scene_id, "take_number": 1, "idempotency_key": "take-key-1"});
 

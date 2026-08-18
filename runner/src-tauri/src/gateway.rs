@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::header::AUTHORIZATION;
+use reqwest::header::{HeaderName, AUTHORIZATION};
 use reqwest::Client;
 use thiserror::Error;
 use url::Url;
@@ -28,6 +28,8 @@ pub enum ControlError {
     Response,
     #[error("invalid runner metadata: {0}")]
     InvalidMetadata(String),
+    #[error("runner inbox could not be stored durably")]
+    Persistence,
 }
 
 #[async_trait]
@@ -45,6 +47,7 @@ pub struct HttpControlPlane {
     client: Client,
     base_url: Url,
     runner_id: String,
+    tenant_id: String,
     poll_timeout_ms: u64,
     token_provider: Arc<dyn TokenProvider>,
 }
@@ -60,6 +63,7 @@ impl HttpControlPlane {
             client,
             base_url: config.backend_url.clone(),
             runner_id: config.runner_id.clone(),
+            tenant_id: config.tenant_id.clone(),
             poll_timeout_ms: config.poll_timeout_ms,
             token_provider,
         }
@@ -114,6 +118,10 @@ impl ControlPlane for HttpControlPlane {
             .client
             .get(endpoint)
             .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(
+                HeaderName::from_static("x-rti-tenant-id"),
+                self.tenant_id.as_str(),
+            )
             .send()
             .await
             .map_err(|_| ControlError::Request)?;
@@ -130,6 +138,10 @@ impl ControlPlane for HttpControlPlane {
             .client
             .post(self.endpoint("ack")?)
             .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(
+                HeaderName::from_static("x-rti-tenant-id"),
+                self.tenant_id.as_str(),
+            )
             .json(&request)
             .send()
             .await
@@ -151,6 +163,10 @@ impl ControlPlane for HttpControlPlane {
             .client
             .post(self.endpoint("messages")?)
             .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(
+                HeaderName::from_static("x-rti-tenant-id"),
+                self.tenant_id.as_str(),
+            )
             .json(&request)
             .send()
             .await

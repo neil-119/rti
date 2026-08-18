@@ -1,9 +1,10 @@
 # RTI Runner
 
-Tauri v2 desktop runner scaffold. It polls RTI control-plane metadata, records
-that jobs were received, and can asynchronously post bounded runner metadata.
-It does not generate media, download models, mint Firebase tokens, or transfer
-assets yet.
+Tauri v2 desktop runner scaffold. It contains a cancellable RTI control-plane
+poll loop that records received jobs durably before acknowledgement, plus a
+bounded metadata-posting client. The desktop app does not start either path
+until interactive Firebase login is implemented. It does not generate media,
+download models, mint Firebase tokens, or transfer assets yet.
 
 ## Security boundary
 

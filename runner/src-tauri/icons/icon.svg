@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="RTI Runner">
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8f4dff"/>
+      <stop offset="1" stop-color="#3853a6"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#090d19"/>
+  <rect x="28" y="28" width="456" height="456" rx="92" fill="url(#background)"/>
+  <path d="M132 352V160h116c54 0 88 28 88 75 0 32-17 56-47 68l58 49h-67l-50-43h-42v43h-56zm56-91h56c23 0 35-9 35-26 0-18-12-27-35-27h-56v53z" fill="#fff"/>
+  <path d="M365 160h55v192h-55z" fill="#fff"/>
+</svg>

@@ -9,5 +9,4 @@ pub struct AppState {
     pub repo: Arc<dyn Repository>,
     pub auth: Arc<dyn AuthVerifier>,
     pub config: Config,
-    pub storage: Arc<crate::storage::Storage>,
 }
