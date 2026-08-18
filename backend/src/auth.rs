@@ -79,23 +79,47 @@ impl AuthVerifier for TestAuthVerifier {
     }
 }
 
+pub struct CompositeVerifier {
+    firebase: FirebaseJwksVerifier,
+    test: TestAuthVerifier,
+}
+
+#[async_trait]
+impl AuthVerifier for CompositeVerifier {
+    async fn verify(&self, bearer: &str) -> Result<TokenIdentity, String> {
+        let token = bearer
+            .strip_prefix("Bearer ")
+            .ok_or_else(|| "authentication failed".to_string())?;
+        
+        // Test tokens are formatted as `tenant_id:uid`. Firebase JWTs are base64url and contain no colons.
+        if token.contains(':') {
+            self.test.verify(bearer).await
+        } else {
+            self.firebase.verify(bearer).await
+        }
+    }
+}
+
 pub async fn make_verifier(config: &Config) -> std::io::Result<Arc<dyn AuthVerifier>> {
+    let project_id = config.firebase_project_id.as_deref().map(str::trim).filter(|v| !v.is_empty());
+
     if config.allow_test_auth {
+        if let Some(pid) = project_id {
+            return Ok(Arc::new(CompositeVerifier {
+                firebase: FirebaseJwksVerifier::new(pid).await,
+                test: TestAuthVerifier,
+            }));
+        }
         return Ok(Arc::new(TestAuthVerifier));
     }
 
-    let project_id = config
-        .firebase_project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "RTI_FIREBASE_PROJECT_ID is required when test auth is disabled",
-            )
-        })?;
-    Ok(Arc::new(FirebaseJwksVerifier::new(project_id).await))
+    let pid = project_id.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "RTI_FIREBASE_PROJECT_ID is required when test auth is disabled",
+        )
+    })?;
+    Ok(Arc::new(FirebaseJwksVerifier::new(pid).await))
 }
 
 #[cfg(test)]

@@ -34,6 +34,6 @@
   </div>
   <div class="hero-badge">
     <span class="status-dot"></span>
-    <div><strong>Runner control plane</strong><span>Desktop authentication and model execution are not implemented</span></div>
+    <div><strong>2-Runner Unlimited</strong><span>Active up to 2 runners</span></div>
   </div>
 </section>

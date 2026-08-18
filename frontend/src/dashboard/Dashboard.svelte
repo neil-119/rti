@@ -58,8 +58,7 @@
   });
 </script>
 
-<AppShell scroll={false}>
-  <main class="main scroll-view">
+<AppShell scroll={true}>
     <Hero {view} />
     {#if loading}
       <div style="padding: 40px; text-align: center; color: #8892b0;">Loading projects...</div>
@@ -80,6 +79,5 @@
       <StartCreating />
     {/if}
     <Footer />
-  </main>
 </AppShell>
 <Toast />

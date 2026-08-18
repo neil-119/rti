@@ -64,7 +64,12 @@
     <div class="session-card">
       <h2>Error</h2>
       <p class="error">{sessionState.error}</p>
-      <button onclick={() => fetchSession(apiClient)}>Retry</button>
+      <div class="action-row">
+        <button class="submit" onclick={() => fetchSession(apiClient)}>Retry</button>
+        <button class="secondary" onclick={handleSignOut} disabled={signingOut}>
+          {signingOut ? 'Signing out…' : 'Sign Out'}
+        </button>
+      </div>
     </div>
   </div>
 {:else if authState.user && sessionState.data && sessionState.data.memberships.length === 0}
@@ -98,7 +103,7 @@
       </div>
     </div>
   </div>
-{:else if authState.user}
+{:else if authState.user || page.url.pathname === resolve('/login')}
   {@render children()}
 {:else}
   <div class="session-shell" aria-live="polite">
@@ -183,6 +188,29 @@
     background: #a978ff;
   }
   .submit:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
+  .action-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    margin-top: 24px;
+  }
+  .secondary {
+    background: transparent;
+    color: #f7f8fc;
+    padding: 12px 16px;
+    border: 1px solid rgba(146, 157, 193, 0.4);
+    border-radius: 12px;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .secondary:hover {
+    background: rgba(146, 157, 193, 0.1);
+  }
+  .secondary:disabled {
     cursor: not-allowed;
     opacity: 0.6;
   }

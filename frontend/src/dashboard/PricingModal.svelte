@@ -15,46 +15,50 @@
   <div class="modal-backdrop" transition:fade={{ duration: 150 }} onclick={onClose}>
     <div class="pricing-modal" transition:scale={{ duration: 150, start: 0.95 }} onclick={(e) => e.stopPropagation()}>
       <div class="pricing-header">
-        <h2>Roadmap Preview</h2>
+        <h2>Upgrade Options</h2>
         <button class="close-btn" type="button" onclick={onClose}>
-          <Icon name="x" size={24} />
+          <Icon name="close" size={24} />
         </button>
       </div>
       
       <div class="pricing-grid">
         <div class="pricing-card current">
-          <div class="card-kicker">Current Build</div>
-          <h3>Control Plane</h3>
-          <div class="price">Prototype</div>
+          <div class="card-kicker">Current Plan</div>
+          <h3>2-Runner Unlimited</h3>
+          <div class="price">Free</div>
+          <p class="solo-dev-note" style="background: transparent; border: none; padding: 0; margin-bottom: 24px;">
+            Unlimited local AI generation for up to two runners and zero hosting cloud.
+          </p>
           <ul class="features">
-            <li><Icon name="check" size={16} /><span>Tenant-scoped project metadata</span></li>
-            <li><Icon name="check" size={16} /><span>Runner-control API scaffolding</span></li>
-            <li><Icon name="check" size={16} /><span>No model execution or asset transfer</span></li>
+            <li><Icon name="check" size={16} /><span>Up to 2 active runners</span></li>
+            <li><Icon name="check" size={16} /><span>Unlimited local generation</span></li>
+            <li><Icon name="check" size={16} /><span>Zero cloud hosting required</span></li>
+            <li><Icon name="check" size={16} /><span>BYOK (bring your own keys) for premium models</span></li>
           </ul>
         </div>
 
         <div class="pricing-card premium">
-          <div class="card-kicker">Future Work</div>
-          <h3>Commercial Plans</h3>
-          <div class="price">Unavailable</div>
+          <div class="card-kicker">Premium</div>
+          <h3>Patreon Tier</h3>
+          <div class="price">$5<span>/mo</span></div>
           <p class="solo-dev-note">
-            Pricing, credits, storage, and supported runner counts are not implemented or offered by this build.
+            I am a solo developer and hosting isn't free. Your Patreon subs go directly towards time and money spent building RTI.
           </p>
           <ul class="features">
-            <li><Icon name="check" size={16} /><span>Authenticated desktop runner</span></li>
-            <li><Icon name="check" size={16} /><span>Reviewed model execution policy</span></li>
-            <li><Icon name="check" size={16} /><span>Verified peer-to-peer asset transfer</span></li>
-            <li><Icon name="check" size={16} /><span>Commercial terms to be defined</span></li>
+            <li><Icon name="check" size={16} /><span>Up to 8 active runners</span></li>
+            <li><Icon name="check" size={16} /><span>Early access to new features</span></li>
           </ul>
-          <button class="button button-primary patreon-btn" type="button" disabled>Not available</button>
+          <a class="patreon-btn" href="https://patreon.com" target="_blank" rel="noopener noreferrer">
+            <Icon name="heart" size={18} /> <span style="margin-left: 8px">Support on Patreon</span>
+          </a>
         </div>
       </div>
 
       <div class="self-hosted-box">
         <div class="sh-content">
-          <h4>Local Development</h4>
+          <h4>Self-Hosted (100% Free)</h4>
           <p>
-            The repository includes a guarded local Rancher Desktop stack. Production hosting, BYOK, and runner scaling are not implemented.
+            RTI can be self-hosted with no runner limit completely for free, released under the permissive Apache v2 license.
           </p>
         </div>
         <a class="github-link" href="https://github.com/raos-io/rti" target="_blank" rel="noopener noreferrer">

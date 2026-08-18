@@ -7,13 +7,13 @@
 
   let { children } = $props();
 
-  function docsPath(path: string): '/docs' | '/docs/models' | '/docs/runners' {
-    if (path === '/docs/models' || path === '/docs/runners') return path;
+  function docsPath(path: string): '/docs' | '/docs/models' | '/docs/runners' | '/docs/roles' {
+    if (path === '/docs/models' || path === '/docs/runners' || path === '/docs/roles') return path;
     return '/docs';
   }
 </script>
 
-<AppShell scroll={false}>
+<AppShell scroll={false} padded={false}>
   <div class="docs-container">
     <aside class="docs-sidebar">
       <nav>

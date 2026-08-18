@@ -17,4 +17,4 @@ export const stepMeta: { id: Step; label: string; detail: string }[] = [
   { id: 'review', label: 'Review', detail: 'Confirm details' },
 ];
 
-export const iconChoices = ['star', 'spark', 'orbit', 'triangle', 'aperture'];
+export const iconChoices = ['users', 'spark', 'shield', 'clapper', 'branch'];

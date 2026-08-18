@@ -18,8 +18,8 @@
   }
 
   const contextItems = [
-    { icon: 'crown', strong: 'Owner team', p: 'Can manage settings, memberships, archive, transfer, and project deletion.' },
-    { icon: 'users', strong: 'Existing teams', p: 'The list comes from the current RTI workspace, so project ownership always uses a valid backend team.' },
+    { icon: 'crown', strong: 'Owner team', p: 'Can manage settings, memberships, and project lifecycles.' },
+    { icon: 'users', strong: 'Existing teams', p: 'Can access and work on the project.' },
   ];
 </script>
 
@@ -98,6 +98,6 @@
     intro="The selected workspace team owns the project lifecycle and is stored directly on the backend project."
     items={contextItems}
     linkLabel="Learn about roles and permissions"
-    onLink={() => showToast('Prototype link', 'This destination will be connected in a later implementation pass.')}
+    linkHref="/docs/roles"
   />
 </div>

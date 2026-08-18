@@ -104,7 +104,8 @@ svg {
 .brand-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: center;
+  position: relative;
 }
 
 .brand {
@@ -198,6 +199,11 @@ svg {
 .sidebar-close.icon-button,
 .mobile-menu.icon-button {
   display: none;
+}
+
+.sidebar-close.icon-button {
+  position: absolute;
+  right: 16px;
 }
 
 .sidebar-backdrop {

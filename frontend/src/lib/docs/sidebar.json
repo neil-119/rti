@@ -2,7 +2,8 @@
   {
     "category": "Getting Started",
     "pages": [
-      { "title": "Introduction", "path": "/docs" }
+      { "title": "Introduction", "path": "/docs" },
+      { "title": "Roles & Permissions", "path": "/docs/roles" }
     ]
   },
   {

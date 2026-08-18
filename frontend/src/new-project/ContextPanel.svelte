@@ -12,9 +12,10 @@
     intro: string;
     items: ContextItem[];
     linkLabel?: string;
+    linkHref?: string;
     onLink?: () => void;
   }
-  let { title, intro, items, linkLabel = '', onLink = () => {} }: Props = $props();
+  let { title, intro, items, linkLabel = '', linkHref = '', onLink = () => {} }: Props = $props();
 </script>
 
 <aside class="panel context-panel" aria-labelledby="context-title">
@@ -29,8 +30,14 @@
     {/each}
   </div>
   {#if linkLabel}
-    <button class="context-link" type="button" onclick={onLink}>
-      {linkLabel} <Icon name="arrow" size={13} />
-    </button>
+    {#if linkHref}
+      <a class="context-link" href={linkHref} target="_blank" rel="noopener noreferrer" style="text-decoration: none;">
+        {linkLabel} <Icon name="arrow" size={13} />
+      </a>
+    {:else}
+      <button class="context-link" type="button" onclick={onLink}>
+        {linkLabel} <Icon name="arrow" size={13} />
+      </button>
+    {/if}
   {/if}
 </aside>

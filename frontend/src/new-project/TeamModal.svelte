@@ -68,7 +68,7 @@
     aria-label="Close dialog"
     onclick={(e) => e.target === e.currentTarget && closeTeamModal()}
     onkeydown={(e) => {
-      if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') {
+      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
         e.preventDefault();
         closeTeamModal();
       }

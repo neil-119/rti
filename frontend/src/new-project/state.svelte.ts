@@ -59,7 +59,7 @@ export async function initWizard(search: URLSearchParams): Promise<void> {
   state.modalOpen = false;
   state.newTeamName = '';
   state.newTeamDescription = '';
-  state.newTeamIcon = 'star';
+  state.newTeamIcon = 'users';
   state.createdProject = null;
 
   try {
@@ -69,7 +69,7 @@ export async function initWizard(search: URLSearchParams): Promise<void> {
       id: team.id,
       name: team.name,
       description: team.description || 'Project collaborator',
-      icon: ['aperture', 'spark', 'diamond', 'star'][index % 4],
+      icon: ['clapper', 'spark', 'shield', 'users'][index % 4],
     }));
     if (isDemo) {
       state.ownerTeamId = state.teams[0]?.id || null;
@@ -157,7 +157,7 @@ export function openTeamModal(): void {
   state.modalOpen = true;
   state.newTeamName = '';
   state.newTeamDescription = '';
-  state.newTeamIcon = 'star';
+  state.newTeamIcon = 'users';
 }
 
 export function closeTeamModal(): void {
