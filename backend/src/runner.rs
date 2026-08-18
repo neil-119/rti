@@ -1,0 +1,207 @@
+use std::time::Duration;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::error::{ApiError, Result};
+use crate::models::{Job, JobStatus, OutboundMessage, ReceiptStatus, RunnerStatus};
+use crate::repo::Repository;
+
+pub const JOB_TYPE_TAKE_INGEST: &str = "take.ingest";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Inbox {
+    pub jobs: Vec<Job>,
+    pub messages: Vec<OutboundMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AckResult {
+    pub jobs_acked: usize,
+    pub messages_acked: usize,
+}
+
+pub struct RetryReport {
+    pub retried: usize,
+    pub failed: Vec<String>,
+}
+
+/// Picks the tenant's most recently active runner as the default target for
+/// tenant-wide work, or the wildcard `*` (claimable by any active runner).
+pub async fn resolve_target_runner(repo: &dyn Repository, tenant_id: &str) -> Result<String> {
+    let runners = repo.list_runners(tenant_id).await?;
+    if let Some(r) = runners
+        .into_iter()
+        .filter(|r| r.status == RunnerStatus::Active)
+        .max_by_key(|r| r.last_seen_at)
+    {
+        return Ok(r.id);
+    }
+    Ok("*".to_string())
+}
+
+/// Queues an idempotent runner job for a created take. Returns the job id plus
+/// its current status (the "receipt" for the take). Re-queueing with the same
+/// idempotency key returns the existing job without duplicating work.
+/// Immutable inputs describing a take-ingest job to queue.
+pub struct TakeJobParams<'a> {
+    pub tenant_id: &'a str,
+    pub scene_id: &'a str,
+    pub take_id: &'a str,
+    pub take_number: i32,
+    pub runner_id: &'a str,
+    pub idempotency_key: Option<&'a str>,
+}
+
+pub async fn queue_take_job(
+    repo: &dyn Repository,
+    config: &Config,
+    p: TakeJobParams<'_>,
+) -> Result<(String, JobStatus)> {
+    if let Some(key) = p.idempotency_key {
+        if let Some(existing) = repo
+            .find_job_by_idempotency_key(p.tenant_id, p.runner_id, key)
+            .await?
+        {
+            return Ok((existing.id, existing.status));
+        }
+    }
+    let payload = serde_json::json!({
+        "take_id": p.take_id,
+        "scene_id": p.scene_id,
+        "take_number": p.take_number,
+    });
+    let job = Job::new(
+        p.tenant_id,
+        p.runner_id,
+        JOB_TYPE_TAKE_INGEST,
+        payload,
+        p.idempotency_key.map(|s| s.to_string()),
+        config.job_max_attempts,
+    );
+    repo.create_job(&job).await?;
+    Ok((job.id, job.status))
+}
+
+/// Long-poll inbox: claims queued jobs and due outbound deliveries for a runner.
+/// Returns immediately when work is available, otherwise waits up to `timeout_ms`.
+pub async fn poll_inbox(
+    repo: &dyn Repository,
+    tenant_id: &str,
+    runner_id: &str,
+    timeout_ms: u64,
+) -> Result<Inbox> {
+    let started = std::time::Instant::now();
+    loop {
+        let mut jobs = Vec::new();
+        while let Some(j) = repo.claim_next_job(tenant_id, runner_id).await? {
+            jobs.push(j);
+        }
+        let messages = claim_due_messages(repo, tenant_id, runner_id).await?;
+        if !jobs.is_empty() || !messages.is_empty() {
+            return Ok(Inbox { jobs, messages });
+        }
+        if started.elapsed().as_millis() as u64 >= timeout_ms {
+            return Ok(Inbox::default());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Claims outbound messages due for (re)delivery, marking exhausted messages as
+/// failed. Returns the set that should be delivered to the runner now.
+pub async fn claim_due_messages(
+    repo: &dyn Repository,
+    tenant_id: &str,
+    runner_id: &str,
+) -> Result<Vec<OutboundMessage>> {
+    let now = Utc::now();
+    repo.due_outbound_for_retry(tenant_id, runner_id, now).await
+}
+
+/// Explicit retry/backoff sweep over a tenant's runner outbound messages.
+/// Marks messages past their max attempts as failed and reports the resume set.
+pub async fn retry_sweep(
+    repo: &dyn Repository,
+    tenant_id: &str,
+    runner_id: &str,
+) -> Result<RetryReport> {
+    let now = Utc::now();
+    let due = repo
+        .due_outbound_for_retry(tenant_id, runner_id, now)
+        .await?;
+    let mut retried = 0;
+    let mut failed = Vec::new();
+    for m in due {
+        if m.status == ReceiptStatus::Failed {
+            failed.push(m.id.clone());
+        } else {
+            retried += 1;
+        }
+    }
+    Ok(RetryReport { retried, failed })
+}
+
+/// Acknowledges processed jobs and outbound messages, persisting receipts.
+pub async fn ack_items(
+    repo: &dyn Repository,
+    tenant_id: &str,
+    runner_id: &str,
+    job_ids: &[String],
+    message_ids: &[String],
+) -> Result<AckResult> {
+    let mut result = AckResult::default();
+    for id in job_ids {
+        acknowledge_job_received(repo, tenant_id, runner_id, id).await?;
+        result.jobs_acked += 1;
+    }
+    for id in message_ids {
+        ack_message(repo, tenant_id, runner_id, id).await?;
+        result.messages_acked += 1;
+    }
+    Ok(result)
+}
+
+/// A runner acknowledgement is surfaced on the parent take as a received job
+/// receipt. The take remains queued because no generation has happened yet.
+async fn acknowledge_job_received(
+    repo: &dyn Repository,
+    tenant_id: &str,
+    runner_id: &str,
+    job_id: &str,
+) -> Result<()> {
+    repo.ack_job(tenant_id, runner_id, job_id).await?;
+    let Some(job) = repo.get_job(tenant_id, job_id).await? else {
+        return Err(ApiError::NotFound);
+    };
+    let Some(take_id) = job.payload.get("take_id").and_then(|value| value.as_str()) else {
+        return Ok(());
+    };
+    if let Some(mut take) = repo.get_take(tenant_id, take_id).await? {
+        take.job_status = Some(JobStatus::Received);
+        take.updated_at = Utc::now();
+        repo.update_take(&take).await?;
+    }
+    Ok(())
+}
+
+async fn ack_message(
+    repo: &dyn Repository,
+    tenant_id: &str,
+    runner_id: &str,
+    id: &str,
+) -> Result<()> {
+    match repo.get_outbound(tenant_id, id).await? {
+        Some(mut m) if m.runner_id == runner_id => {
+            if m.status != ReceiptStatus::Acked {
+                m.status = ReceiptStatus::Acked;
+                m.acked_at = Some(Utc::now());
+                m.updated_at = Utc::now();
+                repo.update_outbound(&m).await?;
+            }
+            Ok(())
+        }
+        _ => Err(ApiError::NotFound),
+    }
+}

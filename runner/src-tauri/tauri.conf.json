@@ -1,0 +1,16 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "RTI Runner",
+  "version": "0.1.0",
+  "identifier": "ai.rti.runner",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "windows": [{ "label": "main", "title": "RTI Runner", "width": 900, "height": 640 }],
+    "security": {
+      "csp": "default-src 'self' asset:; connect-src ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost; style-src 'self'; script-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'"
+    }
+  },
+  "bundle": { "active": false, "targets": "all", "icon": [] }
+}

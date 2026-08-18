@@ -1,0 +1,49 @@
+export type ProjectState = 'empty' | 'season' | 'pending' | 'takes';
+
+export interface Scene {
+  id: number;
+  name: string;
+  slug: string;
+  desc: string;
+  shots: number;
+  takes: number;
+  status: string;
+  image: string;
+  pos: string;
+}
+
+export interface Take {
+  id: number;
+  name: string;
+  desc: string;
+  duration: string;
+  res: string;
+  time: string;
+  image: string;
+  pos: string;
+  status: string;
+}
+
+export interface LocalAsset {
+  id: string;
+  name: string;
+  image: string;
+  pos: string;
+  location: string;
+}
+
+export type ModelKind = 'story' | 'storyboard' | 'video' | 'transition';
+
+export type ModelReadinessState = 'installed' | 'not-installed' | 'unsupported' | 'future-download';
+
+export interface ModelDescriptor {
+  provider: string;
+  modelId: string;
+  displayName: string;
+  version?: string;
+  capabilityTags?: string[];
+  runtimeRequirements?: string;
+  licenseStatus?: string;
+  sizeEstimate?: string;
+  readinessState: ModelReadinessState;
+}

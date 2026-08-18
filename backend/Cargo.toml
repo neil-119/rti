@@ -1,0 +1,35 @@
+[package]
+name = "rti-backend"
+version = "0.1.0"
+edition = "2021"
+description = "RTI multi-tenant backend: Axum API, MongoDB adapter, runner control plane"
+license = "MIT"
+
+[dependencies]
+axum = { version = "0.7", features = ["multipart"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+async-trait = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dotenvy = "0.15"
+mongodb = { version = "2.8", default-features = false, features = ["tokio-runtime", "bson-chrono-0_4"] }
+bson = { version = "2", features = ["chrono"] }
+futures-util = "0.3"
+tower-http = { version = "0.5", features = ["trace", "cors"] }
+firebase-auth = "0.5.1"
+futures = "0.3.34"
+bytes = "1.12.1"
+axum-core = "0.5.6"
+azure_storage_blobs = { version = "0.21.0", default-features = false, features = ["enable_reqwest"] }
+azure_identity = { version = "0.21.0", default-features = false, features = ["enable_reqwest"] }
+azure_core = { version = "0.21.0", default-features = false, features = ["enable_reqwest"] }
+mime_guess = "2.0.5"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

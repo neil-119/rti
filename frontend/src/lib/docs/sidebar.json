@@ -1,0 +1,15 @@
+[
+  {
+    "category": "Getting Started",
+    "pages": [
+      { "title": "Introduction", "path": "/docs" }
+    ]
+  },
+  {
+    "category": "Concepts",
+    "pages": [
+      { "title": "Runners", "path": "/docs/runners" },
+      { "title": "Models", "path": "/docs/models" }
+    ]
+  }
+]

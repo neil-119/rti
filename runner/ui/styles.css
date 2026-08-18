@@ -1,0 +1,10 @@
+:root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #090b12; color: #eef2ff; }
+.card { width: min(760px, calc(100vw - 48px)); padding: 32px; border: 1px solid #2a3150; border-radius: 18px; background: #121625; box-shadow: 0 24px 80px #0008; }
+.eyebrow { margin: 0; color: #8ba2ff; font-size: .75rem; letter-spacing: .16em; }
+h1 { margin: .35rem 0 2rem; font-size: 2.2rem; }
+.status-row { display: flex; justify-content: space-between; gap: 24px; border-top: 1px solid #252b42; padding: 14px 0; }
+.status-row span:last-child, strong { overflow-wrap: anywhere; text-align: right; }
+#policy { color: #9cb0db; margin-top: 24px; }
+#download { color: #e7b875; }
+pre { margin: 24px 0 0; padding: 12px; white-space: pre-wrap; color: #b9c5e6; background: #0b0e18; border-radius: 8px; }

@@ -1,0 +1,239 @@
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+
+use super::resolve_claims;
+use crate::error::{ApiError, Result};
+use crate::models::{OutboundMessage, Runner, RunnerMessage};
+use crate::runner::{self, Inbox};
+use crate::signal::{validate_control_payload, MAX_METADATA_BYTES};
+use crate::state::AppState;
+
+#[derive(Debug, Serialize)]
+pub struct RegisterResponse {
+    pub runner: Runner,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HeartbeatResponse {
+    pub ok: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AckResponse {
+    pub jobs_acked: usize,
+    pub messages_acked: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AckRequest {
+    #[serde(default)]
+    pub job_ids: Vec<String>,
+    #[serde(default)]
+    pub message_ids: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct InboxQuery {
+    pub timeout_ms: Option<u64>,
+}
+
+async fn require_runner(state: &AppState, tenant_id: &str, runner_id: &str) -> Result<()> {
+    if state.repo.get_runner(tenant_id, runner_id).await?.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(())
+}
+
+pub async fn register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(dto): Json<crate::models::RunnerRegister>,
+) -> Result<(StatusCode, Json<RegisterResponse>)> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let runner = Runner::new(&claims.tenant_id, dto);
+    state.repo.upsert_runner(&runner).await?;
+    Ok((StatusCode::CREATED, Json(RegisterResponse { runner })))
+}
+
+pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<Runner>>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let items = state.repo.list_runners(&claims.tenant_id).await?;
+    Ok(Json(items))
+}
+
+pub async fn update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(runner_id): Path<String>,
+    Json(u): Json<crate::models::RunnerUpdate>,
+) -> Result<Json<Runner>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let r = state
+        .repo
+        .get_runner(&claims.tenant_id, &runner_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let r = crate::models::apply_runner(r, u)?;
+    state.repo.upsert_runner(&r).await?;
+    Ok(Json(r))
+}
+
+pub async fn heartbeat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(runner_id): Path<String>,
+) -> Result<Json<HeartbeatResponse>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let ok = state
+        .repo
+        .touch_runner(&claims.tenant_id, &runner_id)
+        .await?;
+    if !ok {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(HeartbeatResponse { ok: true }))
+}
+
+pub async fn inbox(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(runner_id): Path<String>,
+    Query(q): Query<InboxQuery>,
+) -> Result<Json<Inbox>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    require_runner(&state, &claims.tenant_id, &runner_id).await?;
+    let timeout = q
+        .timeout_ms
+        .unwrap_or(state.config.runner_poll_timeout_ms)
+        .min(state.config.max_poll_timeout_ms);
+    let inbox = runner::poll_inbox(&*state.repo, &claims.tenant_id, &runner_id, timeout).await?;
+    Ok(Json(inbox))
+}
+
+pub async fn ack(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(runner_id): Path<String>,
+    Json(req): Json<AckRequest>,
+) -> Result<Json<AckResponse>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    require_runner(&state, &claims.tenant_id, &runner_id).await?;
+    let res = runner::ack_items(
+        &*state.repo,
+        &claims.tenant_id,
+        &runner_id,
+        &req.job_ids,
+        &req.message_ids,
+    )
+    .await?;
+    Ok(Json(AckResponse {
+        jobs_acked: res.jobs_acked,
+        messages_acked: res.messages_acked,
+    }))
+}
+
+pub async fn receipts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(runner_id): Path<String>,
+) -> Result<Json<Vec<OutboundMessage>>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    require_runner(&state, &claims.tenant_id, &runner_id).await?;
+    let items = state
+        .repo
+        .list_outbound(&claims.tenant_id, Some(&runner_id))
+        .await?;
+    Ok(Json(items))
+}
+
+/// Accepts runner-originated control-plane metadata. This is deliberately a
+/// different collection from server-to-runner outbound deliveries, so it cannot
+/// be accidentally sent back to a runner on its next inbox poll.
+pub async fn create_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(runner_id): Path<String>,
+    Json(req): Json<RunnerMessageCreate>,
+) -> Result<(StatusCode, Json<RunnerMessageResponse>)> {
+    let claims = resolve_claims(&state, &headers).await?;
+    require_runner(&state, &claims.tenant_id, &runner_id).await?;
+    validate_metadata_label("client_message_id", &req.client_message_id)?;
+    validate_metadata_label("kind", &req.kind)?;
+    validate_control_payload(&req.payload, MAX_METADATA_BYTES)?;
+
+    if let Some(existing) = state
+        .repo
+        .find_runner_message(&claims.tenant_id, &runner_id, &req.client_message_id)
+        .await?
+    {
+        return Ok((
+            StatusCode::CREATED,
+            Json(RunnerMessageResponse {
+                id: existing.id,
+                client_message_id: existing.client_message_id,
+                created: false,
+            }),
+        ));
+    }
+
+    let message = RunnerMessage::new(
+        &claims.tenant_id,
+        &runner_id,
+        &req.client_message_id,
+        &req.kind,
+        req.payload,
+    );
+    let created = state.repo.create_runner_message(&message).await?;
+    let persisted = if created {
+        message
+    } else {
+        state
+            .repo
+            .find_runner_message(&claims.tenant_id, &runner_id, &req.client_message_id)
+            .await?
+            .ok_or_else(|| {
+                ApiError::Internal("idempotent runner message disappeared".to_string())
+            })?
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(RunnerMessageResponse {
+            id: persisted.id,
+            client_message_id: persisted.client_message_id,
+            created,
+        }),
+    ))
+}
+
+const MAX_RUNNER_METADATA_LABEL_BYTES: usize = 128;
+
+fn validate_metadata_label(field: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > MAX_RUNNER_METADATA_LABEL_BYTES
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "{field} must be 1-{MAX_RUNNER_METADATA_LABEL_BYTES} ASCII identifier characters"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerMessageCreate {
+    pub client_message_id: String,
+    pub kind: String,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunnerMessageResponse {
+    pub id: String,
+    pub client_message_id: String,
+    pub created: bool,
+}

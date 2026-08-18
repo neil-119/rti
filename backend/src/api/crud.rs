@@ -1,0 +1,654 @@
+use axum::extract::{Multipart, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect};
+use axum::Json;
+use bytes::Bytes;
+use serde::Deserialize;
+
+use super::resolve_claims;
+use crate::error::{ApiError, Result};
+use crate::models::*;
+use crate::runner;
+use crate::state::AppState;
+
+async fn require_team(state: &AppState, tenant_id: &str, id: &str) -> Result<()> {
+    if state.repo.get_team(tenant_id, id).await?.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(())
+}
+
+async fn require_project(state: &AppState, tenant_id: &str, id: &str) -> Result<()> {
+    if state.repo.get_project(tenant_id, id).await?.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(())
+}
+
+async fn require_season(state: &AppState, tenant_id: &str, id: &str) -> Result<()> {
+    if state.repo.get_season(tenant_id, id).await?.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(())
+}
+
+async fn require_episode(state: &AppState, tenant_id: &str, id: &str) -> Result<()> {
+    if state.repo.get_episode(tenant_id, id).await?.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(())
+}
+
+async fn require_scene(state: &AppState, tenant_id: &str, id: &str) -> Result<()> {
+    if state.repo.get_scene(tenant_id, id).await?.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TeamFilter {}
+
+pub async fn list_team(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Team>>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let items = state.repo.list_teams(&claims.tenant_id).await?;
+    Ok(Json(items))
+}
+
+pub async fn create_team(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(dto): Json<TeamCreate>,
+) -> Result<(StatusCode, Json<Team>)> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let model = Team::new(&claims.tenant_id, dto);
+    state.repo.create_team(&model).await?;
+    Ok((StatusCode::CREATED, Json(model)))
+}
+
+pub async fn get_team(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Team>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let item = state
+        .repo
+        .get_team(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(item))
+}
+
+pub async fn update_team(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(dto): Json<TeamUpdate>,
+) -> Result<Json<Team>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let existing = state
+        .repo
+        .get_team(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let updated = apply_team(existing, dto);
+    let saved = state
+        .repo
+        .update_team(&updated)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(saved))
+}
+
+pub async fn delete_team(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if state.repo.delete_team(&claims.tenant_id, &id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+// ---- generated resources (all take an optional parent filter) ----
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ProjectFilter {
+    pub team_id: Option<String>,
+}
+fn project_filter(f: &ProjectFilter) -> Option<String> {
+    f.team_id.clone()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SeasonFilter {
+    pub project_id: Option<String>,
+}
+fn season_filter(f: &SeasonFilter) -> Option<String> {
+    f.project_id.clone()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct EpisodeFilter {
+    pub season_id: Option<String>,
+}
+fn episode_filter(f: &EpisodeFilter) -> Option<String> {
+    f.season_id.clone()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SceneFilter {
+    pub episode_id: Option<String>,
+}
+fn scene_filter(f: &SceneFilter) -> Option<String> {
+    f.episode_id.clone()
+}
+
+// ---- projects (parent team must exist in the authenticated tenant) ----
+
+pub async fn create_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(dto): Json<ProjectCreate>,
+) -> Result<(StatusCode, Json<Project>)> {
+    let claims = resolve_claims(&state, &headers).await?;
+    require_team(&state, &claims.tenant_id, &dto.team_id).await?;
+    let model = Project::new(&claims.tenant_id, dto);
+    state.repo.create_project(&model).await?;
+
+    let season = Season::new(
+        &claims.tenant_id,
+        SeasonCreate {
+            project_id: model.id.clone(),
+            number: 1,
+            name: "Season 1".to_string(),
+        },
+    );
+    state.repo.create_season(&season).await?;
+
+    let episode = Episode::new(
+        &claims.tenant_id,
+        EpisodeCreate {
+            season_id: season.id.clone(),
+            number: 1,
+            name: "Episode 1".to_string(),
+        },
+    );
+    state.repo.create_episode(&episode).await?;
+
+    let scene = Scene::new(
+        &claims.tenant_id,
+        SceneCreate {
+            episode_id: episode.id.clone(),
+            number: 1,
+            name: "Scene 1".to_string(),
+            description: None,
+            content: None,
+        },
+    );
+    state.repo.create_scene(&scene).await?;
+
+    Ok((StatusCode::CREATED, Json(model)))
+}
+
+pub async fn list_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ProjectFilter>,
+) -> Result<Json<Vec<Project>>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let items = state
+        .repo
+        .list_projects(&claims.tenant_id, project_filter(&q).as_deref())
+        .await?;
+    Ok(Json(items))
+}
+
+pub async fn get_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Project>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let item = state
+        .repo
+        .get_project(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(item))
+}
+
+pub async fn update_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(dto): Json<ProjectUpdate>,
+) -> Result<Json<Project>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let existing = state
+        .repo
+        .get_project(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if let Some(team_id) = dto.team_id.as_ref() {
+        require_team(&state, &claims.tenant_id, team_id).await?;
+    }
+    let updated = apply_project(existing, dto);
+    let saved = state
+        .repo
+        .update_project(&updated)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(saved))
+}
+
+pub async fn delete_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if state.repo.delete_project(&claims.tenant_id, &id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+// ---- seasons (parent project must exist in the authenticated tenant) ----
+
+pub async fn create_season(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(dto): Json<SeasonCreate>,
+) -> Result<(StatusCode, Json<Season>)> {
+    let claims = resolve_claims(&state, &headers).await?;
+    require_project(&state, &claims.tenant_id, &dto.project_id).await?;
+    let model = Season::new(&claims.tenant_id, dto);
+    state.repo.create_season(&model).await?;
+    Ok((StatusCode::CREATED, Json(model)))
+}
+
+pub async fn list_season(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SeasonFilter>,
+) -> Result<Json<Vec<Season>>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let items = state
+        .repo
+        .list_seasons(&claims.tenant_id, season_filter(&q).as_deref())
+        .await?;
+    Ok(Json(items))
+}
+
+pub async fn get_season(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Season>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let item = state
+        .repo
+        .get_season(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(item))
+}
+
+pub async fn update_season(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(dto): Json<SeasonUpdate>,
+) -> Result<Json<Season>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let existing = state
+        .repo
+        .get_season(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if let Some(project_id) = dto.project_id.as_ref() {
+        require_project(&state, &claims.tenant_id, project_id).await?;
+    }
+    let updated = apply_season(existing, dto);
+    let saved = state
+        .repo
+        .update_season(&updated)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(saved))
+}
+
+pub async fn delete_season(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if state.repo.delete_season(&claims.tenant_id, &id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+// ---- episodes (parent season must exist in the authenticated tenant) ----
+
+pub async fn create_episode(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(dto): Json<EpisodeCreate>,
+) -> Result<(StatusCode, Json<Episode>)> {
+    let claims = resolve_claims(&state, &headers).await?;
+    require_season(&state, &claims.tenant_id, &dto.season_id).await?;
+    let model = Episode::new(&claims.tenant_id, dto);
+    state.repo.create_episode(&model).await?;
+    Ok((StatusCode::CREATED, Json(model)))
+}
+
+pub async fn list_episode(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<EpisodeFilter>,
+) -> Result<Json<Vec<Episode>>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let items = state
+        .repo
+        .list_episodes(&claims.tenant_id, episode_filter(&q).as_deref())
+        .await?;
+    Ok(Json(items))
+}
+
+pub async fn get_episode(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Episode>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let item = state
+        .repo
+        .get_episode(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(item))
+}
+
+pub async fn update_episode(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(dto): Json<EpisodeUpdate>,
+) -> Result<Json<Episode>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let existing = state
+        .repo
+        .get_episode(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if let Some(season_id) = dto.season_id.as_ref() {
+        require_season(&state, &claims.tenant_id, season_id).await?;
+    }
+    let updated = apply_episode(existing, dto);
+    let saved = state
+        .repo
+        .update_episode(&updated)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(saved))
+}
+
+pub async fn delete_episode(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if state.repo.delete_episode(&claims.tenant_id, &id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+// ---- scenes (parent episode must exist in the authenticated tenant) ----
+
+pub async fn create_scene(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(dto): Json<SceneCreate>,
+) -> Result<(StatusCode, Json<Scene>)> {
+    let claims = resolve_claims(&state, &headers).await?;
+    require_episode(&state, &claims.tenant_id, &dto.episode_id).await?;
+    let model = Scene::new(&claims.tenant_id, dto);
+    state.repo.create_scene(&model).await?;
+    Ok((StatusCode::CREATED, Json(model)))
+}
+
+pub async fn list_scene(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SceneFilter>,
+) -> Result<Json<Vec<Scene>>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let items = state
+        .repo
+        .list_scenes(&claims.tenant_id, scene_filter(&q).as_deref())
+        .await?;
+    Ok(Json(items))
+}
+
+pub async fn get_scene(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Scene>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let item = state
+        .repo
+        .get_scene(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(item))
+}
+
+pub async fn update_scene(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(dto): Json<SceneUpdate>,
+) -> Result<Json<Scene>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let existing = state
+        .repo
+        .get_scene(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if let Some(episode_id) = dto.episode_id.as_ref() {
+        require_episode(&state, &claims.tenant_id, episode_id).await?;
+    }
+    let updated = apply_scene(existing, dto);
+    let saved = state
+        .repo
+        .update_scene(&updated)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(saved))
+}
+
+pub async fn delete_scene(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if state.repo.delete_scene(&claims.tenant_id, &id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+// ---- takes: create additionally queues an idempotent runner job (receipt) ----
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TakeFilter {
+    pub scene_id: Option<String>,
+}
+
+pub async fn list_take(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TakeFilter>,
+) -> Result<Json<Vec<Take>>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let items = state
+        .repo
+        .list_takes(&claims.tenant_id, q.scene_id.as_deref())
+        .await?;
+    Ok(Json(items))
+}
+
+pub async fn create_take(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(dto): Json<TakeCreate>,
+) -> Result<(StatusCode, Json<Take>)> {
+    let claims = resolve_claims(&state, &headers).await?;
+    require_scene(&state, &claims.tenant_id, &dto.scene_id).await?;
+    if let Some(key) = dto.idempotency_key.as_deref() {
+        if let Some(existing) = state
+            .repo
+            .find_take_by_idempotency_key(&claims.tenant_id, key)
+            .await?
+        {
+            if existing.scene_id == dto.scene_id && existing.take_number == dto.take_number {
+                return Ok((StatusCode::OK, Json(existing)));
+            }
+            return Err(ApiError::Conflict(
+                "idempotency key was already used with a different scene or take number"
+                    .to_string(),
+            ));
+        }
+    }
+    let mut take = Take::new(&claims.tenant_id, &dto);
+    let runner_id = runner::resolve_target_runner(&*state.repo, &claims.tenant_id).await?;
+    let (job_id, job_status) = runner::queue_take_job(
+        &*state.repo,
+        &state.config,
+        runner::TakeJobParams {
+            tenant_id: &claims.tenant_id,
+            scene_id: &take.scene_id,
+            take_id: &take.id,
+            take_number: take.take_number,
+            runner_id: &runner_id,
+            idempotency_key: dto.idempotency_key.as_deref(),
+        },
+    )
+    .await?;
+    take.job_id = Some(job_id);
+    take.job_status = Some(job_status);
+    take.status = TakeStatus::Queued;
+    state.repo.create_take(&take).await?;
+    Ok((StatusCode::CREATED, Json(take)))
+}
+
+pub async fn get_take(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Take>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let item = state
+        .repo
+        .get_take(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(item))
+}
+
+pub async fn delete_take(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if state.repo.delete_take(&claims.tenant_id, &id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+pub async fn update_take(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(dto): Json<TakeUpdate>,
+) -> Result<Json<Take>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let existing = state
+        .repo
+        .get_take(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let updated = apply_take(existing, dto);
+    let saved = state
+        .repo
+        .update_take(&updated)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(saved))
+}
+
+pub async fn upload_asset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<serde_json::Value>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let mut urls = Vec::new();
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| ApiError::BadRequest("invalid multipart".into()))?
+    {
+        let file_name = field.file_name().unwrap_or("unnamed").to_string();
+        let data = field
+            .bytes()
+            .await
+            .map_err(|_| ApiError::BadRequest("failed to read bytes".into()))?;
+        let path = format!("{}-{}", uuid::Uuid::new_v4(), file_name);
+        let url = state
+            .storage
+            .upload_file(&claims.tenant_id, &path, data)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        urls.push(url);
+    }
+    Ok(Json(serde_json::json!({ "urls": urls })))
+}
+
+pub async fn get_asset(Path(path): Path<String>) -> Result<impl IntoResponse> {
+    let container_name =
+        std::env::var("AZURE_STORAGE_CONTAINER").unwrap_or_else(|_| "rti-assets".to_string());
+    if std::env::var("AZURE_STORAGE_URL").is_ok() {
+        return Ok((StatusCode::NOT_FOUND, "Not local storage").into_response());
+    }
+    let base_dir = std::env::temp_dir();
+    let file_path = base_dir.join(container_name).join(&path);
+    if let Ok(data) = tokio::fs::read(&file_path).await {
+        let content_type = mime_guess::from_path(&file_path).first_or_octet_stream();
+        let headers = [(axum::http::header::CONTENT_TYPE, content_type.to_string())];
+        Ok((headers, data).into_response())
+    } else {
+        Ok((StatusCode::NOT_FOUND, "Not Found").into_response())
+    }
+}

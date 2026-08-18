@@ -1,0 +1,88 @@
+# Local Rancher Desktop only. Test auth is enabled ONLY for this local stack and
+# must never be enabled in a shared or production environment.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rti-backend
+  namespace: rti
+  labels:
+    app.kubernetes.io/name: rti-backend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rti-backend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rti-backend
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: backend
+          image: rti/backend:local
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: RTI_BIND_ADDR
+              value: "0.0.0.0:8080"
+            - name: RTI_MONGODB_URI
+              value: "mongodb://rti-mongo:27017"
+            - name: RTI_MONGODB_DB
+              value: "rti"
+            - name: RTI_CORS_ALLOW_ORIGINS
+              value: "http://localhost:8080,http://127.0.0.1:8080"
+            - name: RTI_ALLOW_TEST_AUTH
+              value: "true"
+            - name: RTI_FIREBASE_PROJECT_ID
+              value: "rti-app-f76da"
+            - name: RTI_MAX_BODY_BYTES
+              value: "262144"
+            - name: RTI_MAX_POLL_TIMEOUT_MS
+              value: "30000"
+            - name: RTI_RUNNER_POLL_TIMEOUT_MS
+              value: "20000"
+            - name: RTI_JOB_MAX_ATTEMPTS
+              value: "5"
+            - name: RTI_RECEIPT_MAX_ATTEMPTS
+              value: "5"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 8
+            periodSeconds: 15
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rti-backend
+  namespace: rti
+  labels:
+    app.kubernetes.io/name: rti-backend
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: rti-backend
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

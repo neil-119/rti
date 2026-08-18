@@ -1,0 +1,14 @@
+# Local development only. This starts a MongoDB for the RTI backend and must
+# not be used for production. It contains no secrets; supply credentials via
+# environment overrides if needed.
+services:
+  mongo:
+    image: mongo:7
+    ports:
+      - "27017:27017"
+    volumes:
+      - rti-mongo-data:/data/db
+
+volumes:
+  rti-mongo-data:
+

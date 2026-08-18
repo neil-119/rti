@@ -1,0 +1,29 @@
+[package]
+name = "rti-runner"
+version = "0.1.0"
+edition = "2021"
+description = "RTI desktop runner control-plane client"
+license = "MIT"
+
+[lib]
+name = "rti_runner"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+async-trait = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+thiserror = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+url = "2"
+webrtc = "0.11"
+sha2 = "0.10"
+bytes = "1.5"
+
+[dev-dependencies]
+wiremock = "0.6"

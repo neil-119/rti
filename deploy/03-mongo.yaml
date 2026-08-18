@@ -1,0 +1,56 @@
+# Ephemeral MongoDB for local development only. No persistent volume: all data
+# is lost when the pod is deleted. Never used for production.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rti-mongo
+  namespace: rti
+  labels:
+    app.kubernetes.io/name: rti-mongo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rti-mongo
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rti-mongo
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mongo
+          image: mongo:7
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: mongodb
+              containerPort: 27017
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            runAsNonRoot: true
+            # Official mongo:7 image owns its data directories as mongodb (999).
+            # Starting as this user avoids its root-only entrypoint chown path.
+            runAsUser: 999
+            runAsGroup: 999
+      # Intentionally no persistentVolumeClaim: ephemeral by design.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rti-mongo
+  namespace: rti
+  labels:
+    app.kubernetes.io/name: rti-mongo
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: rti-mongo
+  ports:
+    - name: mongodb
+      port: 27017
+      targetPort: mongodb
