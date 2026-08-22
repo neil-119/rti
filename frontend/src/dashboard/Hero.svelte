@@ -11,8 +11,8 @@
 
   const supporting = $derived(
     view === 'new'
-      ? 'Organize project hierarchy and prepare bounded control-plane work for your own runners.'
-      : 'Pick up your project metadata and runner-control workflow without claiming model execution.',
+      ? 'Start a new project and configure your generative AI workflow.'
+      : 'Pick up right where you left off and manage your local AI assets.',
   );
 </script>
 
@@ -24,12 +24,12 @@
     <h1 id="hero-title">Be your own <span>studio.</span></h1>
     <p>{supporting}</p>
     <div class="hero-actions">
-      <button class="button button-primary" type="button" onclick={() => showDashboardToast('Model generation is not implemented yet.')}>
-        <Icon name="sparkles" size={18} /><span>Generation preview</span>
+      <button class="button button-primary" type="button" onclick={() => goto(resolve('/new-project'))}>
+        <Icon name="plus" size={18} /><span>New project</span>
       </button>
-      <button class="button button-secondary" type="button" onclick={() => goto(resolve('/new-project'))}>
-        <Icon name="folder" size={18} /><span>New project</span>
-      </button>
+      <a class="button button-secondary" href={resolve('/docs')}>
+        <Icon name="help" size={18} /><span>Documentation</span>
+      </a>
     </div>
   </div>
   <div class="hero-badge">

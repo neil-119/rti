@@ -8,8 +8,8 @@ pub const CLOUDFLARE_STUN_URL: &str = "stun:stun.cloudflare.com:3478";
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
     pub backend_url: Url,
-    pub tenant_id: String,
-    pub runner_id: String,
+    pub tenant_id: Option<String>,
+    pub runner_id: Option<String>,
     pub firebase_project_id: String,
     pub firebase_auth_domain: String,
     pub firebase_api_key: String,
@@ -81,8 +81,8 @@ impl RunnerConfig {
             .clamp(500, 30_000);
         Ok(Self {
             backend_url,
-            tenant_id: bounded_identifier("RTI_TENANT_ID")?,
-            runner_id: bounded_identifier("RTI_RUNNER_ID")?,
+            tenant_id: bounded_identifier("RTI_TENANT_ID").ok(),
+            runner_id: bounded_identifier("RTI_RUNNER_ID").ok(),
             firebase_project_id: required("RTI_FIREBASE_PROJECT_ID")?,
             firebase_auth_domain: required("RTI_FIREBASE_AUTH_DOMAIN")?,
             firebase_api_key: required("RTI_FIREBASE_API_KEY")?,

@@ -24,13 +24,9 @@
       }
       return;
     }
-    if (path === '/login') return;
+    if (path === '/login' || path === '/') return;
     const target = safeTarget(path + page.url.search);
-    if (target === '/') {
-      goto(resolve('/login'));
-    } else {
-      goto(resolve(`/login?next=${encodeURIComponent(target)}`));
-    }
+    goto(resolve(`/login?next=${encodeURIComponent(target)}`));
   });
 
   async function handleSignOut() {
@@ -103,7 +99,7 @@
       </div>
     </div>
   </div>
-{:else if authState.user || page.url.pathname === resolve('/login')}
+{:else if authState.user || page.url.pathname === resolve('/login') || page.url.pathname === resolve('/')}
   {@render children()}
 {:else}
   <div class="session-shell" aria-live="polite">

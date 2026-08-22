@@ -22,6 +22,16 @@
 
   $effect(() => {
     if (browser && !authState.initializing && authState.user) {
+      const user = authState.user;
+      const runnerCallback = page.url.searchParams.get('runner_callback');
+      if (runnerCallback) {
+        user.getIdToken().then(token => {
+          const refreshToken = user.refreshToken || '';
+          window.location.assign(`${runnerCallback}?token=${token}&refresh_token=${refreshToken}`);
+        });
+        return;
+      }
+
       // A full navigation is intentional after Firebase changes identity. It
       // reloads all tenant-scoped state and prefixes the validated local target
       // with SvelteKit's configured base path.

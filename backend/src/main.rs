@@ -31,10 +31,12 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
     };
     let auth = make_verifier(&config).await?;
+    let (signal_tx, _) = tokio::sync::broadcast::channel(1024);
     let state = AppState {
         repo,
         auth,
         config: config.clone(),
+        signal_tx,
     };
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;

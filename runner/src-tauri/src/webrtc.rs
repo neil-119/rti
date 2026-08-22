@@ -62,7 +62,10 @@ impl WebRtcTransport {
         let api = APIBuilder::new().build();
         let config = RTCConfiguration {
             ice_servers: vec![RTCIceServer {
-                urls: vec!["stun:stun.cloudflare.com:3478".to_string()],
+                urls: vec![
+                    "stun:stun.cloudflare.com:3478".to_string(),
+                    "stun:stun.l.google.com:19302".to_string(),
+                ],
                 ..Default::default()
             }],
             ..Default::default()
@@ -309,4 +312,221 @@ mod tests {
         assert!(!partial_path.exists());
         std::fs::remove_dir(completed_path).unwrap();
     }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SignalMessage {
+    #[serde(alias = "to_peer")]
+    pub target_peer: String,
+    #[serde(rename = "type", alias = "kind")]
+    pub msg_type: String,
+    pub payload: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_peer: Option<String>,
+}
+
+#[cfg(feature = "desktop")]
+pub async fn start_signaling_loop(
+    app: tauri::AppHandle,
+    tenant_id: String,
+    runner_id: String,
+    cancel: crate::control::CancellationToken,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::HashMap;
+    use tokio::sync::{mpsc, Mutex};
+    use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+    use futures_util::{StreamExt, SinkExt};
+    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+    use webrtc::peer_connection::RTCPeerConnection;
+    use webrtc::data_channel::RTCDataChannel;
+    use webrtc::data_channel::data_channel_message::DataChannelMessage;
+    use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+    use bytes::Bytes;
+    
+    let url = format!("ws://127.0.0.1:8081/api/v1/signal/ws?room_id={}&peer_id={}", tenant_id, runner_id);
+    
+    while !cancel.cancelled() {
+        crate::append_log(Some(&app), &format!("[Signaling] Connecting to signaling server: {}", url));
+        let ws_stream = match connect_async(&url).await {
+            Ok((s, _)) => {
+                crate::append_log(Some(&app), "[Signaling] WebSocket connected successfully");
+                s
+            },
+            Err(e) => {
+                crate::append_log(Some(&app), &format!("[Signaling] WebSocket connect failed: {}. Retrying in 2s...", e));
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+
+        let (mut ws_write, mut ws_read) = ws_stream.split();
+        let (tx, mut rx) = mpsc::channel::<Message>(32);
+        let peers: Arc<Mutex<HashMap<String, Arc<RTCPeerConnection>>>> = Arc::new(Mutex::new(HashMap::new()));
+        
+        let write_task = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if ws_write.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        
+        while let Some(msg) = ws_read.next().await {
+            if cancel.cancelled() {
+                break;
+            }
+            match msg {
+                Ok(Message::Text(text)) => {
+                    crate::append_log(Some(&app), &format!("[Signaling] Received WS text: {}", text));
+                    if let Ok(signal) = serde_json::from_str::<SignalMessage>(&text) {
+                        let from_peer = match signal.from_peer {
+                            Some(p) => p,
+                            None => continue,
+                        };
+                        
+                        if signal.msg_type == "offer" {
+                            crate::append_log(Some(&app), &format!("[WebRTC] Processing offer from peer: {}", from_peer));
+                            let offer: RTCSessionDescription = match serde_json::from_value(signal.payload) {
+                                Ok(o) => o,
+                                Err(e) => {
+                                    crate::append_log(Some(&app), &format!("[WebRTC] Failed to parse offer: {}", e));
+                                    continue;
+                                }
+                            };
+                            let transport = match WebRtcTransport::new().await {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    crate::append_log(Some(&app), &format!("[WebRTC] Failed to create WebRtcTransport: {}", e));
+                                    continue;
+                                }
+                            };
+
+                            peers.lock().await.insert(from_peer.clone(), transport.connection.clone());
+                            
+                            let tx_clone = tx.clone();
+                            let from_peer_clone = from_peer.clone();
+                            let app_ice = app.clone();
+                            transport.connection.on_ice_candidate(Box::new(move |c| {
+                                let tx = tx_clone.clone();
+                                let to_peer = from_peer_clone.clone();
+                                let app = app_ice.clone();
+                                Box::pin(async move {
+                                    if let Some(candidate) = c {
+                                        if let Ok(json) = candidate.to_json() {
+                                            crate::append_log(Some(&app), &format!("[WebRTC] Generated ICE candidate for {}", to_peer));
+                                            let msg = SignalMessage {
+                                                from_peer: None,
+                                                target_peer: to_peer,
+                                                msg_type: "ice".to_string(),
+                                                payload: serde_json::to_value(json).unwrap(),
+                                            };
+                                            let _ = tx.send(Message::Text(serde_json::to_string(&msg).unwrap())).await;
+                                        }
+                                    }
+                                })
+                            }));
+                            
+                            let app_clone = app.clone();
+                            transport.connection.on_data_channel(Box::new(move |d: Arc<RTCDataChannel>| {
+                                let d_clone = Arc::clone(&d);
+                                let app = app_clone.clone();
+                                crate::append_log(Some(&app), "[WebRTC] Remote peer opened DataChannel");
+                                Box::pin(async move {
+                                    let d2 = d_clone.clone();
+                                    d_clone.on_message(Box::new(move |msg: DataChannelMessage| {
+                                        let app = app.clone();
+                                        let d2 = d2.clone();
+                                        Box::pin(async move {
+                                            if let Ok(text) = String::from_utf8(msg.data.to_vec()) {
+                                                crate::append_log(Some(&app), &format!("[WebRTC DC] Request: {}", text));
+                                                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                                                    if let Some(action) = json.get("action").and_then(|v| v.as_str()) {
+                                                        if action == "list_assets" {
+                                                            if let Ok(assets) = crate::enclave::list_assets(&app) {
+                                                                let resp = serde_json::json!({ "action": "asset_list", "assets": assets }).to_string();
+                                                                crate::append_log(Some(&app), &format!("[WebRTC DC] Sending asset list ({} items)", assets.len()));
+                                                                let _ = d2.send_text(resp).await;
+                                                            }
+                                                        } else if action == "get_asset" {
+                                                            if let Some(id) = json.get("id").and_then(|v| v.as_str()) {
+                                                                crate::append_log(Some(&app), &format!("[WebRTC DC] Streaming asset: {}", id));
+                                                                if let Ok(path) = crate::enclave::get_asset_path(&app, id) {
+                                                                    if let Ok(bytes) = std::fs::read(&path) {
+                                                                        let chunk_size = 64 * 1024;
+                                                                        for (i, chunk) in bytes.chunks(chunk_size).enumerate() {
+                                                                            let _ = d2.send(&Bytes::copy_from_slice(chunk)).await;
+                                                                            if i % 8 == 0 {
+                                                                                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                                                                            }
+                                                                        }
+                                                                        let _ = d2.send_text(serde_json::json!({"action": "asset_complete"}).to_string()).await;
+                                                                        crate::append_log(Some(&app), &format!("[WebRTC DC] Asset complete: {} ({} bytes)", id, bytes.len()));
+                                                                    } else {
+                                                                        crate::append_log(Some(&app), &format!("[WebRTC DC] Could not read file: {:?}", path));
+                                                                    }
+                                                                } else {
+                                                                    crate::append_log(Some(&app), &format!("[WebRTC DC] Asset not found: {}", id));
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        })
+                                    }));
+                                })
+                            }));
+
+                            if let Err(e) = transport.connection.set_remote_description(offer).await {
+                                crate::append_log(Some(&app), &format!("[WebRTC] Failed to set remote description: {}", e));
+                                continue;
+                            }
+                            
+                            match transport.connection.create_answer(None).await {
+                                Ok(answer) => {
+                                    if let Err(e) = transport.connection.set_local_description(answer.clone()).await {
+                                        crate::append_log(Some(&app), &format!("[WebRTC] Failed to set local description: {}", e));
+                                    } else if let Ok(payload) = serde_json::to_value(answer) {
+                                        crate::append_log(Some(&app), &format!("[WebRTC] Sending answer to {}", from_peer));
+                                        let msg = SignalMessage {
+                                            from_peer: None,
+                                            target_peer: from_peer.clone(),
+                                            msg_type: "answer".to_string(),
+                                            payload,
+                                        };
+                                        if let Ok(s) = serde_json::to_string(&msg) {
+                                            let _ = tx.send(Message::Text(s)).await;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    crate::append_log(Some(&app), &format!("[WebRTC] Failed to create answer: {}", e));
+                                }
+                            }
+                        } else if signal.msg_type == "ice" {
+                            crate::append_log(Some(&app), &format!("[WebRTC] Received ICE candidate from {}", from_peer));
+                            if let Ok(candidate) = serde_json::from_value::<RTCIceCandidateInit>(signal.payload) {
+                                let lock = peers.lock().await;
+                                if let Some(pc) = lock.get(&from_peer) {
+                                    let _ = pc.add_ice_candidate(candidate).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Message::Close(_)) | Err(_) => {
+                    crate::append_log(Some(&app), "[Signaling] WebSocket closed/disconnected");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        
+        write_task.abort();
+        if !cancel.cancelled() {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    }
+    
+    Ok(())
 }

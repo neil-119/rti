@@ -53,7 +53,7 @@ pub struct HttpControlPlane {
 }
 
 impl HttpControlPlane {
-    pub fn new(config: &RunnerConfig, token_provider: Arc<dyn TokenProvider>) -> Self {
+    pub fn new(config: &RunnerConfig, token_provider: Arc<dyn TokenProvider>, tenant_id: String, runner_id: String) -> Self {
         let client = Client::builder()
             .use_rustls_tls()
             .timeout(Duration::from_millis(config.poll_timeout_ms + 5_000))
@@ -62,8 +62,8 @@ impl HttpControlPlane {
         Self {
             client,
             base_url: config.backend_url.clone(),
-            runner_id: config.runner_id.clone(),
-            tenant_id: config.tenant_id.clone(),
+            runner_id,
+            tenant_id,
             poll_timeout_ms: config.poll_timeout_ms,
             token_provider,
         }

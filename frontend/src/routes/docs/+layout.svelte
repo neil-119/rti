@@ -1,6 +1,7 @@
 <script lang="ts">
   import AppShell from '$lib/components/AppShell.svelte';
   import Footer from '$lib/components/Footer.svelte';
+  import TableOfContents from './TableOfContents.svelte';
   import sidebarConfig from '$lib/docs/sidebar.json';
   import { page } from '$app/state';
   import { resolve } from '$app/paths';
@@ -36,18 +37,21 @@
               {/each}
             </nav>
           </aside>
-    <div class="docs-content markdown-body scroll-view">
+    <div class="docs-content markdown-body">
       {@render children()}
       <Footer />
     </div>
+    <aside class="docs-right-sidebar">
+      <TableOfContents />
+    </aside>
   </div>
 </AppShell>
 
 <style>
   .docs-container {
     display: grid;
-    grid-template-columns: 240px 1fr;
-    height: 100%;
+    grid-template-columns: 240px minmax(0, 1fr) 240px;
+    min-height: calc(100vh - 68px);
   }
   .docs-sidebar {
     padding: 32px 20px;
@@ -116,6 +120,20 @@
     border-radius: 4px;
     font-family: monospace;
     font-size: 0.9em;
+  }
+
+  .docs-right-sidebar {
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    background: #131722;
+  }
+
+  @media (max-width: 1024px) {
+    .docs-container {
+      grid-template-columns: 240px minmax(0, 1fr);
+    }
+    .docs-right-sidebar {
+      display: none;
+    }
   }
 
   @media (max-width: 768px) {

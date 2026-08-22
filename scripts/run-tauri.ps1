@@ -1,0 +1,40 @@
+<#
+.SYNOPSIS
+Builds and runs the Tauri Desktop Runner.
+
+.DESCRIPTION
+This script automatically injects the MSYS2 UCRT64 bin directory into the PATH
+so that GNU tools (like dlltool.exe) are available during the cargo build,
+bypassing the MSVC linking errors.
+
+.EXAMPLE
+.\scripts\run-tauri.ps1
+#>
+
+$ErrorActionPreference = 'Stop'
+
+Write-Host "Configuring MSYS2 GNU toolchain path..." -ForegroundColor Cyan
+
+# Ensure MSYS2 UCRT64 bin is in PATH for dlltool
+$MsysPath = "C:\msys64\ucrt64\bin"
+if (Test-Path $MsysPath) {
+    if ($env:PATH -notlike "*$MsysPath*") {
+        $env:PATH += ";$MsysPath"
+        Write-Host "Added $MsysPath to PATH." -ForegroundColor Green
+    }
+} else {
+    Write-Warning "Could not find $MsysPath. Ensure MSYS2 is installed if the GNU toolchain is active."
+}
+
+# Ensure the GNU toolchain is default
+Write-Host "Setting rustup default to stable-x86_64-pc-windows-gnu..." -ForegroundColor Cyan
+rustup default stable-x86_64-pc-windows-gnu
+
+Write-Host "Setting environment variables..." -ForegroundColor Cyan
+$env:RTI_BACKEND_URL = "http://127.0.0.1:8081"
+$env:RTI_FIREBASE_PROJECT_ID = "rti-app-f76da"
+$env:RTI_FIREBASE_AUTH_DOMAIN = "rti-app-f76da.firebaseapp.com"
+$env:RTI_FIREBASE_API_KEY = "AIzaSyC2p-g2XzY3Uo6fVWzWKWyMLWjUMJ-kKuk"
+
+Write-Host "Starting Tauri Runner..." -ForegroundColor Cyan
+cargo run --manifest-path runner/src-tauri/Cargo.toml

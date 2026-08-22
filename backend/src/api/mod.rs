@@ -144,6 +144,8 @@ pub fn router(state: AppState) -> Router {
         .route("/runners/:id/receipts", get(runner::receipts))
         .route("/runners/:id/messages", post(runner::create_message))
         .route("/signal/messages", get(signal::list).post(signal::create))
+        .route("/signal/ws", get(signal::ws_handler))
+        .route("/api/v1/signal/ws", get(signal::ws_handler))
         .layer(TraceLayer::new_for_http())
         .layer(DefaultBodyLimit::max(config.max_body_bytes));
     if let Some(cors) = cors {

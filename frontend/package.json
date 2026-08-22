@@ -15,6 +15,7 @@
     "firebase": "12.17.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.62.1",
     "@sveltejs/adapter-static": "latest",
     "@sveltejs/kit": "latest",
     "@sveltejs/mcp": "0.1.26",
@@ -26,6 +27,7 @@
     "svelte": "latest",
     "svelte-check": "latest",
     "vite": "latest",
-    "vitest": "^4.1.10"
+    "vitest": "^4.1.10",
+    "ws": "^8.21.3"
   }
 }
