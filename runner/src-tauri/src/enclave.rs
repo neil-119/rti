@@ -58,3 +58,17 @@ pub fn get_asset_path(app: &AppHandle, id: &str) -> Result<PathBuf, EnclaveError
     let dir = get_assets_dir(app)?;
     Ok(dir.join(id))
 }
+
+pub fn get_standalone_asset_path(id: &str) -> Option<PathBuf> {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let p = PathBuf::from(&appdata).join("ai.rti.runner").join("assets").join(id);
+        if p.exists() {
+            return Some(p);
+        }
+        let p2 = PathBuf::from(&appdata).join("com.raos.rti.runner").join("assets").join(id);
+        if p2.exists() {
+            return Some(p2);
+        }
+    }
+    None
+}

@@ -362,33 +362,38 @@ async fn send_metadata(
 
 #[cfg(feature = "desktop")]
 pub fn run() {
+    std::thread::spawn(|| {
+        start_asset_server_standalone();
+    });
+
     tauri::Builder::default()
         .manage(AppState::from_environment())
         .setup(|app| {
             let app_handle = app.handle().clone();
-            let state = app.state::<AppState>();
-            let state_clone = state.inner();
             
             append_log(Some(&app_handle), "Runner application initialized.");
             
-            tauri::async_runtime::block_on(async {
+            let app_ctrl = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app_ctrl.state::<AppState>();
+                let state_clone = state.inner();
                 if let Some(provider) = &state_clone.token_provider {
                     if provider.is_authenticated().await {
-                        append_log(Some(&app_handle), "Authenticated session detected. Starting control loops...");
+                        append_log(Some(&app_ctrl), "Authenticated session detected. Starting control loops...");
                         let needs_bootstrap = {
                             let t = state_clone.tenant_id.lock().await;
                             let r = state_clone.runner_id.lock().await;
                             t.is_none() || r.is_none()
                         };
                         if needs_bootstrap {
-                            append_log(Some(&app_handle), "Bootstrapping runner session with backend...");
+                            append_log(Some(&app_ctrl), "Bootstrapping runner session with backend...");
                             if let Err(e) = bootstrap_session(state_clone, provider).await {
-                                append_log(Some(&app_handle), &format!("Bootstrap failed: {}", e));
+                                append_log(Some(&app_ctrl), &format!("Bootstrap failed: {}", e));
                             }
                         }
-                        start_control_loop_with_handle(state_clone, app_handle).await;
+                        start_control_loop_with_handle(state_clone, app_ctrl.clone()).await;
                     } else {
-                        append_log(Some(&app_handle), "No authenticated session. Waiting for user login.");
+                        append_log(Some(&app_ctrl), "No authenticated session. Waiting for user login.");
                     }
                 }
             });
@@ -397,6 +402,147 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![status, login_via_browser, logout, send_metadata, set_runner_name, import_asset, list_assets, get_logs])
         .run(tauri::generate_context!())
         .expect("RTI runner failed to start");
+}
+
+pub fn start_asset_server_standalone() {
+    use std::net::TcpListener;
+    use std::io::{Read, Write, Seek, SeekFrom};
+    use std::fs::File;
+
+    println!("[Asset Server] Attempting to bind 127.0.0.1:13338...");
+    let listener = match TcpListener::bind("127.0.0.1:13338") {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[Asset Server] Failed to bind 127.0.0.1:13338: {}", e);
+            return;
+        }
+    };
+    println!("[Asset Server] Live video range stream server listening on http://127.0.0.1:13338");
+
+    for stream in listener.incoming() {
+        let mut socket = match stream {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let n = match socket.read(&mut buf) {
+                Ok(n) if n > 0 => n,
+                _ => return,
+            };
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req_str.lines().next().unwrap_or("");
+            let parts: Vec<&str> = first_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                return;
+            }
+
+            let path = parts[1];
+            if parts[0] == "OPTIONS" {
+                let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes());
+                return;
+            }
+
+            let raw_name = path.trim_start_matches("/assets/").trim_start_matches('/');
+            let asset_name = raw_name.replace("%20", " ");
+            let file_path = match enclave::get_standalone_asset_path(&asset_name) {
+                Some(p) => p,
+                None => {
+                    let resp = "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes());
+                    return;
+                }
+            };
+
+            let mut file = match File::open(&file_path) {
+                Ok(f) => f,
+                Err(_) => {
+                    let resp = "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes());
+                    return;
+                }
+            };
+
+            let total_len = match file.metadata() {
+                Ok(m) => m.len(),
+                Err(_) => return,
+            };
+
+            let mut range_header = None;
+            for line in req_str.lines() {
+                if line.to_lowercase().starts_with("range:") {
+                    range_header = Some(line[6..].trim().to_string());
+                    break;
+                }
+            }
+
+            let (start, end) = if let Some(range_val) = range_header.as_ref() {
+                if let Some(bytes_range) = range_val.strip_prefix("bytes=") {
+                    let r_parts: Vec<&str> = bytes_range.split('-').collect();
+                    let start = r_parts[0].parse::<u64>().unwrap_or(0);
+                    let end = if r_parts.len() > 1 && !r_parts[1].is_empty() {
+                        r_parts[1].parse::<u64>().unwrap_or(total_len.saturating_sub(1)).min(total_len.saturating_sub(1))
+                    } else {
+                        total_len.saturating_sub(1)
+                    };
+                    (start, end)
+                } else {
+                    (0, total_len.saturating_sub(1))
+                }
+            } else {
+                (0, total_len.saturating_sub(1))
+            };
+
+            let content_len = if total_len == 0 { 0 } else { (end - start) + 1 };
+            let status_line = if range_header.is_some() {
+                "HTTP/1.1 206 Partial Content"
+            } else {
+                "HTTP/1.1 200 OK"
+            };
+
+            let headers = format!(
+                "{}\r\n\
+                 Content-Type: video/mp4\r\n\
+                 Accept-Ranges: bytes\r\n\
+                 Content-Range: bytes {}-{}/{}\r\n\
+                 Content-Length: {}\r\n\
+                 Access-Control-Allow-Origin: *\r\n\
+                 Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n\
+                 \r\n",
+                status_line, start, end, total_len, content_len
+            );
+
+            if socket.write_all(headers.as_bytes()).is_err() {
+                return;
+            }
+
+            if parts[0] == "HEAD" || total_len == 0 {
+                return;
+            }
+
+            if file.seek(SeekFrom::Start(start)).is_err() {
+                return;
+            }
+
+            let mut remaining = content_len;
+            let mut chunk_buf = vec![0u8; 128 * 1024];
+            while remaining > 0 {
+                let to_read = remaining.min(chunk_buf.len() as u64) as usize;
+                match file.read(&mut chunk_buf[..to_read]) {
+                    Ok(0) => break,
+                    Ok(bytes_read) => {
+                        if socket.write_all(&chunk_buf[..bytes_read]).is_err() {
+                            break;
+                        }
+                        remaining -= bytes_read as u64;
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
 }
 
 #[cfg(feature = "desktop")]

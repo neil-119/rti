@@ -84,6 +84,9 @@
   }
 
   let streamProgress = $state('');
+  let isLiveStreaming = $state(false);
+  let isReady = $state(false);
+  let videoElement = $state<HTMLVideoElement | null>(null);
 
   function formatBytes(bytes: number): string {
     if (!bytes || bytes === 0) return '0 B';
@@ -93,28 +96,24 @@
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
   }
 
-  async function loadAsset(id: string) {
-    if (!webRtcClient) return;
-    
+  function loadAsset(id: string, totalExpectedBytes?: number) {
     selectedAssetId = id;
-    loadingAsset = true;
-    streamProgress = '0 MB';
+    isLiveStreaming = true;
+    isReady = false;
+    streamProgress = totalExpectedBytes ? formatBytes(totalExpectedBytes) : '';
     
-    if (assetUrl) {
-      URL.revokeObjectURL(assetUrl);
-      assetUrl = '';
-    }
+    // Direct range-request live stream from runner: 0 JS memory overhead, instant start & seeking
+    assetUrl = `http://127.0.0.1:13338/assets/${encodeURIComponent(id)}`;
     
-    try {
-      const blob = await webRtcClient.getAsset(id, (bytes) => {
-        streamProgress = formatBytes(bytes);
-      });
-      assetUrl = URL.createObjectURL(blob);
-    } catch (err) {
-      console.error('Failed to load asset', err);
-    } finally {
-      loadingAsset = false;
+    if (videoElement) {
+      videoElement.load();
+      videoElement.play().catch(() => {});
     }
+  }
+
+  function handleVideoReady() {
+    isLiveStreaming = false;
+    isReady = true;
   }
 </script>
 
@@ -164,7 +163,7 @@
             <li>
               <button 
                 class="asset-btn" 
-                onclick={() => loadAsset(asset.id || asset)} 
+                onclick={() => loadAsset(asset.id || asset, asset.byte_length)} 
                 disabled={loadingAsset && selectedAssetId === (asset.id || asset)}>
                 <strong>{asset.name || asset.id || asset}</strong>
                 {#if asset.byte_length}
@@ -180,14 +179,38 @@
   
   {#if selectedAssetId}
     <section class="card">
-      <h2>Preview: {selectedAssetId}</h2>
-      {#if loadingAsset}
-        <p style="color: #91a9ff;">Streaming asset over WebRTC DataChannel... {streamProgress}</p>
-      {:else if assetUrl}
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
+        <div>
+          <h2 style="margin: 0 0 4px 0;">Preview: {selectedAssetId}</h2>
+          {#if streamProgress}
+            <span style="color: #91a9ff; font-size: 0.85rem;">File Size: {streamProgress}</span>
+          {/if}
+        </div>
+        {#if isLiveStreaming}
+          <span style="background: #dc2626; color: white; padding: 4px 10px; border-radius: 20px; font-size: 0.8rem; font-weight: bold;">
+            🔴 LIVE STREAMING
+          </span>
+        {:else if isReady}
+          <span style="background: #16a34a; color: white; padding: 4px 10px; border-radius: 20px; font-size: 0.8rem; font-weight: bold;">
+            🟢 LIVE STREAM READY
+          </span>
+        {/if}
+      </div>
+
+      <!-- Live Video Player -->
+      <div style="position: relative; background: #000; border-radius: 10px; overflow: hidden; max-width: 800px; box-shadow: 0 10px 35px rgba(0,0,0,0.6);">
         <!-- svelte-ignore a11y_media_has_caption -->
-        <video src={assetUrl} controls autoplay style="max-width: 100%; max-height: 500px; background: #000; border-radius: 8px;">
+        <video 
+          bind:this={videoElement}
+          src={assetUrl} 
+          controls 
+          autoplay 
+          playsinline
+          onloadeddata={handleVideoReady}
+          onplaying={handleVideoReady}
+          style="width: 100%; max-height: 500px; display: block;">
         </video>
-      {/if}
+      </div>
     </section>
   {/if}
 

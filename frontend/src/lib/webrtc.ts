@@ -162,7 +162,6 @@ export class RtiWebRtcClient {
     const baseUrl = PUBLIC_RTI_API_URL || 'http://localhost:8081';
     const wsUrl = baseUrl.replace(/^http/, 'ws') + `/api/v1/signal/ws?room_id=${encodeURIComponent(tenantId)}&peer_id=${encodeURIComponent(userUid)}`;
     
-    console.log(`[WebRTC Frontend] Connecting to ${wsUrl} for runner ${runnerId}`);
     this.ws = new WebSocket(wsUrl);
     this.pc = new RTCPeerConnection({
       iceServers: [
@@ -173,21 +172,18 @@ export class RtiWebRtcClient {
     this.ws.onmessage = async (event) => {
       try {
         const msg = JSON.parse(event.data);
-        console.log('[WebRTC Frontend] Received WS message:', msg);
         if (msg.from_peer && msg.from_peer !== this.runnerId) return;
 
         const msgType = msg.type || msg.kind;
         const payload = typeof msg.payload === 'string' ? JSON.parse(msg.payload) : msg.payload;
 
         if (msgType === 'answer') {
-          console.log('[WebRTC Frontend] Setting remote description (answer)');
           await this.pc.setRemoteDescription(new RTCSessionDescription(payload));
         } else if (msgType === 'ice') {
-          console.log('[WebRTC Frontend] Adding remote ICE candidate');
           await this.pc.addIceCandidate(new RTCIceCandidate(payload));
         }
       } catch (e) {
-        console.error('[WebRTC Frontend] ws onmessage error:', e);
+        console.error('[WebRTC] ws onmessage error:', e);
       }
     };
 
@@ -195,14 +191,12 @@ export class RtiWebRtcClient {
       if (event.candidate) {
         const candidateJson = event.candidate.toJSON();
         if (this.ws.readyState === WebSocket.OPEN) {
-          console.log('[WebRTC Frontend] Sending local ICE candidate');
           this.ws.send(JSON.stringify({
             target_peer: this.runnerId,
             type: 'ice',
             payload: candidateJson
           }));
         } else {
-          console.log('[WebRTC Frontend] Queueing ICE candidate');
           this.iceCandidatesQueue.push(candidateJson);
         }
       }
@@ -214,11 +208,9 @@ export class RtiWebRtcClient {
       if (typeof event.data === 'string') {
         try {
           const msg = JSON.parse(event.data);
-          console.log('[WebRTC Frontend] Data channel message:', msg);
           if (msg.assets || msg.action === 'asset_list' || Array.isArray(msg)) {
             if (this.pendingListAssets) {
               const list = Array.isArray(msg) ? msg : (msg.assets || []);
-              console.log('[WebRTC Frontend] Resolving listAssets with:', list);
               this.pendingListAssets(list);
               this.pendingListAssets = null;
               this.pendingListReject = null;
@@ -226,7 +218,6 @@ export class RtiWebRtcClient {
           } else if (msg.action === 'asset_complete' || msg.status === 'eof' || msg.type === 'eof') {
             if (this.pendingAssetResolve) {
               const blob = new Blob(this.pendingAssetChunks, { type: 'video/mp4' });
-              console.log('[WebRTC Frontend] Resolving getAsset blob size:', blob.size);
               this.pendingAssetResolve(blob);
               this.pendingAssetResolve = null;
               this.pendingAssetReject = null;
@@ -245,7 +236,7 @@ export class RtiWebRtcClient {
             }
           }
         } catch (e) {
-          console.error('[WebRTC Frontend] Failed to parse WebRTC text message', e);
+          console.error('[WebRTC] Failed to parse WebRTC text message', e);
         }
       } else if (event.data instanceof ArrayBuffer) {
         this.pendingAssetChunks.push(event.data);
@@ -272,7 +263,6 @@ export class RtiWebRtcClient {
       }, 15000);
       
       const onDataChannelOpen = () => {
-        console.log('[WebRTC Frontend] Connected and data channel ready!');
         clearTimeout(timeout);
         resolve();
       };
@@ -285,7 +275,7 @@ export class RtiWebRtcClient {
       if (this.dc) {
         this.dc.onopen = onDataChannelOpen;
         this.dc.onerror = (e) => {
-          console.error('[WebRTC Frontend] DC error:', e);
+          console.error('[WebRTC] DC error:', e);
           clearTimeout(timeout);
           reject(new Error('DataChannel error'));
         };
@@ -293,10 +283,8 @@ export class RtiWebRtcClient {
 
       const sendOffer = async () => {
         try {
-          console.log('[WebRTC Frontend] Creating offer...');
           const offer = await this.pc.createOffer();
           await this.pc.setLocalDescription(offer);
-          console.log('[WebRTC Frontend] Sending offer to', this.runnerId);
           this.ws.send(JSON.stringify({
             target_peer: this.runnerId,
             type: 'offer',
@@ -305,7 +293,6 @@ export class RtiWebRtcClient {
           
           while (this.iceCandidatesQueue.length > 0) {
             const cand = this.iceCandidatesQueue.shift();
-            console.log('[WebRTC Frontend] Sending queued ICE candidate');
             this.ws.send(JSON.stringify({
               target_peer: this.runnerId,
               type: 'ice',
@@ -313,7 +300,6 @@ export class RtiWebRtcClient {
             }));
           }
         } catch (err) {
-          console.error('[WebRTC Frontend] Failed to send offer:', err);
           clearTimeout(timeout);
           reject(err);
         }
@@ -323,11 +309,9 @@ export class RtiWebRtcClient {
         void sendOffer();
       } else {
         this.ws.addEventListener('open', () => {
-          console.log('[WebRTC Frontend] WS open, sending offer...');
           void sendOffer();
         });
         this.ws.addEventListener('error', (e) => {
-          console.error('[WebRTC Frontend] WS error:', e);
           clearTimeout(timeout);
           reject(new Error('Signaling WebSocket error'));
         });
@@ -346,6 +330,31 @@ export class RtiWebRtcClient {
         reject(err);
       }
     });
+  }
+
+  streamAsset(
+    id: string,
+    callbacks: {
+      onChunk?: (chunk: ArrayBuffer, totalReceived: number) => void;
+      onComplete?: (blob: Blob) => void;
+      onError?: (err: Error) => void;
+    }
+  ) {
+    this.pendingAssetChunks = [];
+    this.pendingAssetResolve = (blob) => callbacks.onComplete?.(blob);
+    this.pendingAssetReject = (err) => callbacks.onError?.(err);
+    this.pendingAssetProgress = (total) => {
+      const lastChunk = this.pendingAssetChunks[this.pendingAssetChunks.length - 1];
+      if (lastChunk) {
+        callbacks.onChunk?.(lastChunk, total);
+      }
+    };
+    
+    try {
+      this.dc!.send(JSON.stringify({ action: 'get_asset', id }));
+    } catch (err) {
+      callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   async getAsset(id: string, onProgress?: (bytes: number) => void): Promise<Blob> {
