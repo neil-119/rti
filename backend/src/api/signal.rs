@@ -104,6 +104,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, q: WsQuery) {
     let room_id = q.room_id.clone();
     let peer_id = q.peer_id.clone();
 
+    // Register active peer
+    state.active_peers.write().await.insert(peer_id.clone());
+
     let mut send_task = tokio::spawn(async move {
         while let Ok(msg) = rx.recv().await {
             if msg.room_id == room_id && msg.target_peer == peer_id {
@@ -140,4 +143,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, q: WsQuery) {
         _ = (&mut send_task) => recv_task.abort(),
         _ = (&mut recv_task) => send_task.abort(),
     };
+
+    // Unregister active peer
+    state.active_peers.write().await.remove(&q.peer_id);
 }

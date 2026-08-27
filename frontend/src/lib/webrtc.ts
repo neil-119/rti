@@ -152,6 +152,12 @@ export class RtiWebRtcClient {
   private pendingListAssets: ((assets: any[]) => void) | null = null;
   private pendingListReject: ((err: Error) => void) | null = null;
   
+  private pendingDeleteResolve: ((res: boolean) => void) | null = null;
+  private pendingDeleteReject: ((err: Error) => void) | null = null;
+
+  private pendingUploadResolve: ((res: any) => void) | null = null;
+  private pendingUploadReject: ((err: Error) => void) | null = null;
+
   private pendingAssetChunks: ArrayBuffer[] = [];
   private pendingAssetResolve: ((blob: Blob) => void) | null = null;
   private pendingAssetReject: ((err: Error) => void) | null = null;
@@ -215,6 +221,18 @@ export class RtiWebRtcClient {
               this.pendingListAssets = null;
               this.pendingListReject = null;
             }
+          } else if (msg.action === 'asset_deleted') {
+            if (this.pendingDeleteResolve) {
+              this.pendingDeleteResolve(true);
+              this.pendingDeleteResolve = null;
+              this.pendingDeleteReject = null;
+            }
+          } else if (msg.action === 'asset_uploaded') {
+            if (this.pendingUploadResolve) {
+              this.pendingUploadResolve(msg.asset || true);
+              this.pendingUploadResolve = null;
+              this.pendingUploadReject = null;
+            }
           } else if (msg.action === 'asset_complete' || msg.status === 'eof' || msg.type === 'eof') {
             if (this.pendingAssetResolve) {
               const blob = new Blob(this.pendingAssetChunks, { type: 'video/mp4' });
@@ -224,15 +242,26 @@ export class RtiWebRtcClient {
               this.pendingAssetChunks = [];
             }
           } else if (msg.action === 'error') {
+            const err = new Error(msg.message || 'Unknown error');
             if (this.pendingAssetReject) {
-              this.pendingAssetReject(new Error(msg.message || 'Unknown error'));
+              this.pendingAssetReject(err);
               this.pendingAssetResolve = null;
               this.pendingAssetReject = null;
             }
             if (this.pendingListReject) {
-              this.pendingListReject(new Error(msg.message || 'Unknown error'));
+              this.pendingListReject(err);
               this.pendingListAssets = null;
               this.pendingListReject = null;
+            }
+            if (this.pendingDeleteReject) {
+              this.pendingDeleteReject(err);
+              this.pendingDeleteResolve = null;
+              this.pendingDeleteReject = null;
+            }
+            if (this.pendingUploadReject) {
+              this.pendingUploadReject(err);
+              this.pendingUploadResolve = null;
+              this.pendingUploadReject = null;
             }
           }
         } catch (e) {
@@ -369,6 +398,51 @@ export class RtiWebRtcClient {
       } catch (err) {
         reject(err);
       }
+    });
+  }
+
+  async deleteAsset(id: string): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+      this.pendingDeleteResolve = resolve;
+      this.pendingDeleteReject = reject;
+
+      try {
+        this.dc!.send(JSON.stringify({ action: 'delete_asset', id }));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  async uploadAsset(file: File): Promise<any> {
+    return new Promise((resolve, reject) => {
+      this.pendingUploadResolve = resolve;
+      this.pendingUploadReject = reject;
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const buffer = reader.result as ArrayBuffer;
+          const bytes = new Uint8Array(buffer);
+          let binary = '';
+          for (let i = 0; i < bytes.byteLength; i++) {
+            binary += String.fromCharCode(bytes[i]);
+          }
+          const base64 = btoa(binary);
+
+          this.dc!.send(
+            JSON.stringify({
+              action: 'upload_asset',
+              id: file.name,
+              data_base64: base64,
+            })
+          );
+        } catch (err) {
+          reject(err);
+        }
+      };
+      reader.onerror = () => reject(reader.error || new Error('Failed to read file'));
+      reader.readAsArrayBuffer(file);
     });
   }
 

@@ -15,10 +15,14 @@ mod tests {
         let repo = Arc::new(InMemoryRepository::new());
         let mut config = Config::test();
         config.allow_test_auth = allow_test_auth;
+        let (signal_tx, _) = tokio::sync::broadcast::channel(100);
+        let active_peers = Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new()));
         let state = AppState {
             repo: repo.clone(),
             config: config,
             auth: std::sync::Arc::new(crate::auth::TestAuthVerifier), // No firebase verifier for these tests
+            signal_tx,
+            active_peers,
         };
         (crate::api::router(state), repo)
     }
@@ -213,8 +217,40 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::CREATED);
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let reg: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        let runner_id = reg["runner"]["id"].as_str().unwrap();
 
-        // TODO: test polling inbox, checking metadata limits, receiving jobs.
-        // We know from E2E that these routes are wired up and testable.
+        // 2. Delete the runner
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/runners/{}", runner_id))
+                    .method("DELETE")
+                    .header("Authorization", format!("Bearer {}:{}", tenant, uid))
+                    .header("X-RTI-Tenant-Id", tenant)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+        // 3. Confirm 404 when querying stats on deleted runner
+        let stats_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/runners/{}/stats", runner_id))
+                    .method("GET")
+                    .header("Authorization", format!("Bearer {}:{}", tenant, uid))
+                    .header("X-RTI-Tenant-Id", tenant)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_resp.status(), StatusCode::NOT_FOUND);
     }
 }

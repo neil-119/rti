@@ -77,12 +77,22 @@ pub async fn register(
 
 pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<Runner>>> {
     let claims = resolve_claims(&state, &headers).await?;
-    let items = state
+    let active_peers = state.active_peers.read().await;
+    let items: Vec<Runner> = state
         .repo
         .list_runners(&claims.tenant_id)
         .await?
         .into_iter()
         .filter(|runner| runner.firebase_uid == claims.uid)
+        .map(|mut runner| {
+            let is_online = active_peers.contains(&runner.id);
+            runner.status = if is_online {
+                crate::models::RunnerStatus::Active
+            } else {
+                crate::models::RunnerStatus::Idle
+            };
+            runner
+        })
         .collect();
     Ok(Json(items))
 }
@@ -105,6 +115,97 @@ pub async fn update(
     let r = crate::models::apply_runner(r, u)?;
     state.repo.upsert_runner(&r).await?;
     Ok(Json(r))
+}
+
+pub async fn delete_runner(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(runner_id): Path<String>,
+) -> Result<StatusCode> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let r = state
+        .repo
+        .get_runner(&claims.tenant_id, &runner_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if r.firebase_uid != claims.uid {
+        return Err(ApiError::NotFound);
+    }
+    state.repo.delete_runner(&claims.tenant_id, &runner_id).await?;
+    
+    // Broadcast delete notification to signaling channel
+    let msg = crate::state::BroadcastMsg {
+        room_id: claims.tenant_id.clone(),
+        target_peer: runner_id.clone(),
+        payload: serde_json::json!({
+            "target_peer": runner_id,
+            "type": "runner_deleted",
+            "payload": { "runner_id": runner_id }
+        }).to_string(),
+    };
+    let _ = state.signal_tx.send(msg);
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunnerStats {
+    pub runner_id: String,
+    pub name: String,
+    pub status: crate::models::RunnerStatus,
+    pub inventory_count: usize,
+    pub active_jobs_count: usize,
+    pub completed_takes_count: usize,
+    pub last_seen_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub async fn stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(runner_id): Path<String>,
+) -> Result<Json<RunnerStats>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let runner = state
+        .repo
+        .get_runner(&claims.tenant_id, &runner_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if runner.firebase_uid != claims.uid {
+        return Err(ApiError::NotFound);
+    }
+    let jobs = state
+        .repo
+        .list_jobs(&claims.tenant_id, Some(&runner_id))
+        .await?;
+    let active_jobs_count = jobs
+        .iter()
+        .filter(|j| {
+            j.status == crate::models::JobStatus::InProgress
+                || j.status == crate::models::JobStatus::Received
+        })
+        .count();
+    let takes = state.repo.list_takes(&claims.tenant_id, None).await?;
+    let completed_takes_count = takes
+        .iter()
+        .filter(|t| t.status == crate::models::TakeStatus::Completed)
+        .count();
+
+    let is_online = state.active_peers.read().await.contains(&runner_id);
+    let dynamic_status = if is_online {
+        crate::models::RunnerStatus::Active
+    } else {
+        crate::models::RunnerStatus::Idle
+    };
+
+    Ok(Json(RunnerStats {
+        runner_id: runner.id,
+        name: runner.name,
+        status: dynamic_status,
+        inventory_count: runner.inventory.len(),
+        active_jobs_count,
+        completed_takes_count,
+        last_seen_at: runner.last_seen_at,
+    }))
 }
 
 pub async fn heartbeat(

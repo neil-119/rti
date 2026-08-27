@@ -13,11 +13,15 @@ pub struct BroadcastMsg {
     pub payload: String,
 }
 
+use std::collections::HashSet;
+use tokio::sync::RwLock;
+
 #[derive(Clone)]
 pub struct AppState {
     pub repo: Arc<dyn Repository>,
     pub auth: Arc<dyn AuthVerifier>,
     pub config: Config,
     pub signal_tx: broadcast::Sender<BroadcastMsg>,
+    pub active_peers: Arc<RwLock<HashSet<String>>>,
 }
 

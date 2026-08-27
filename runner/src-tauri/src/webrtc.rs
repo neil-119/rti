@@ -468,6 +468,42 @@ pub async fn start_signaling_loop(
                                                                     crate::append_log(Some(&app), &format!("[WebRTC DC] Asset not found: {}", id));
                                                                 }
                                                             }
+                                                        } else if action == "delete_asset" {
+                                                            if let Some(id) = json.get("id").and_then(|v| v.as_str()) {
+                                                                crate::append_log(Some(&app), &format!("[WebRTC DC] Deleting asset: {}", id));
+                                                                match crate::enclave::delete_asset(&app, id) {
+                                                                    Ok(()) => {
+                                                                        let resp = serde_json::json!({ "action": "asset_deleted", "id": id, "success": true }).to_string();
+                                                                        let _ = d2.send_text(resp).await;
+                                                                        crate::append_log(Some(&app), &format!("[WebRTC DC] Asset deleted: {}", id));
+                                                                    }
+                                                                    Err(e) => {
+                                                                        let resp = serde_json::json!({ "action": "error", "message": format!("{}", e) }).to_string();
+                                                                        let _ = d2.send_text(resp).await;
+                                                                    }
+                                                                }
+                                                            }
+                                                        } else if action == "upload_asset" {
+                                                            if let (Some(id), Some(b64)) = (json.get("id").and_then(|v| v.as_str()), json.get("data_base64").and_then(|v| v.as_str())) {
+                                                                crate::append_log(Some(&app), &format!("[WebRTC DC] Uploading asset: {}", id));
+                                                                use base64::Engine;
+                                                                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                                                                    match crate::enclave::save_asset_bytes(&app, id, &bytes) {
+                                                                        Ok(meta) => {
+                                                                            let resp = serde_json::json!({ "action": "asset_uploaded", "asset": meta, "success": true }).to_string();
+                                                                            let _ = d2.send_text(resp).await;
+                                                                            crate::append_log(Some(&app), &format!("[WebRTC DC] Asset uploaded: {} ({} bytes)", id, bytes.len()));
+                                                                        }
+                                                                        Err(e) => {
+                                                                            let resp = serde_json::json!({ "action": "error", "message": format!("{}", e) }).to_string();
+                                                                            let _ = d2.send_text(resp).await;
+                                                                        }
+                                                                    }
+                                                                } else {
+                                                                    let resp = serde_json::json!({ "action": "error", "message": "Invalid base64 payload" }).to_string();
+                                                                    let _ = d2.send_text(resp).await;
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -511,6 +547,10 @@ pub async fn start_signaling_loop(
                                     let _ = pc.add_ice_candidate(candidate).await;
                                 }
                             }
+                        } else if signal.msg_type == "runner_deleted" {
+                            crate::append_log(Some(&app), "[Signaling] Runner was deleted from the control plane. Cancelling loops...");
+                            cancel.cancel();
+                            break;
                         }
                     }
                 }

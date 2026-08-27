@@ -81,6 +81,7 @@ pub trait Repository: Send + Sync {
     async fn get_runner(&self, tenant_id: &str, id: &str) -> Result<Option<Runner>>;
     async fn list_runners(&self, tenant_id: &str) -> Result<Vec<Runner>>;
     async fn touch_runner(&self, tenant_id: &str, id: &str) -> Result<bool>;
+    async fn delete_runner(&self, tenant_id: &str, id: &str) -> Result<bool>;
 
     // jobs
     async fn create_job(&self, j: &Job) -> Result<()>;

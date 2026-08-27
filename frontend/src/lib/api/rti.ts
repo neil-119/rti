@@ -113,6 +113,16 @@ export interface Runner {
   created_at: string;
 }
 
+export interface RunnerStats {
+  runner_id: string;
+  name: string;
+  status: 'active' | 'idle';
+  inventory_count: number;
+  active_jobs_count: number;
+  completed_takes_count: number;
+  last_seen_at: string;
+}
+
 export class RtiApiError extends Error {
   constructor(public readonly status: number) {
     super(`RTI API request failed (${status})`);
@@ -188,6 +198,16 @@ export class RtiApiClient {
 
   async listRunners(): Promise<Runner[]> {
     return this.request<Runner[]>('/runners');
+  }
+
+  async getRunnerStats(runnerId: string): Promise<RunnerStats> {
+    return this.request<RunnerStats>(`/runners/${encodeURIComponent(runnerId)}/stats`);
+  }
+
+  async deleteRunner(runnerId: string): Promise<void> {
+    return this.request(`/runners/${encodeURIComponent(runnerId)}`, {
+      method: 'DELETE',
+    });
   }
 
   async acknowledgeRunner(

@@ -137,7 +137,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/runners/register", post(runner::register))
         .route("/runners", get(runner::list))
-        .route("/runners/:id", axum::routing::patch(runner::update))
+        .route(
+            "/runners/:id",
+            axum::routing::patch(runner::update).delete(runner::delete_runner),
+        )
+        .route("/runners/:id/stats", get(runner::stats))
         .route("/runners/:id/heartbeat", post(runner::heartbeat))
         .route("/runners/:id/inbox", get(runner::inbox))
         .route("/runners/:id/ack", post(runner::ack))

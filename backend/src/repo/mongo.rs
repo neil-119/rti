@@ -397,6 +397,9 @@ impl Repository for MongoRepository {
             .await?;
         Ok(r.matched_count > 0)
     }
+    async fn delete_runner(&self, tenant_id: &str, id: &str) -> Result<bool> {
+        self.delete(COLL_RUNNERS, tenant_id, id).await
+    }
 
     async fn create_job(&self, j: &Job) -> Result<()> {
         self.set(COLL_JOBS, &j.id, j).await

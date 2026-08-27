@@ -12,7 +12,7 @@
       <div class="login-card">
         <p class="eyebrow">RTI RUNNER</p>
         <h1>Runner Login</h1>
-        <p class="intro">Connect this runner to your RTI Studio workspace.</p>
+        <p class="intro">Connect this desktop runner to your RTI Studio workspace.</p>
         <button type="button" id="login-btn" class="submit">Login with Browser</button>
         <p id="login-error" class="error" style="display: none; margin-top: 12px;"></p>
       </div>
@@ -21,7 +21,10 @@
     <!-- Runner Dashboard -->
     <main class="dashboard-shell" id="runner-container" style="display: none;">
       <aside class="sidebar">
-        <div class="brand">RTI Runner</div>
+        <div class="brand">
+          <span class="brand-dot"></span>
+          RTI Runner
+        </div>
         <div class="tabs">
           <div class="tab active" data-target="tab-status">Status</div>
           <div class="tab" data-target="tab-assets">Assets</div>
@@ -36,17 +39,52 @@
         <div id="tab-status" class="tab-content active card">
           <h2>Runner Status</h2>
           <div class="status-row"><span>State</span><strong id="state">loading</strong></div>
-          <div class="status-row"><span>Tenant</span><span id="tenant">-</span></div>
-          <div class="status-row"><span>Runner ID</span><span id="runner">-</span></div>
-          <div class="status-row"><span>Backend API</span><span id="backend">-</span></div>
+          <div class="status-row"><span>Tenant</span><span id="tenant" class="mono">-</span></div>
+          <div class="status-row"><span>Runner ID</span><span id="runner" class="mono">-</span></div>
+          <div class="status-row"><span>Backend API</span><span id="backend" class="mono">-</span></div>
+          <div class="status-row"><span>Working Directory</span><span id="status-working-dir" class="mono">-</span></div>
           <pre id="detail"></pre>
         </div>
 
         <!-- Assets -->
         <div id="tab-assets" class="tab-content card">
-          <h2>Storage Enclave Assets</h2>
-          <p class="intro">Assets stored securely in this runner's local enclave.</p>
-          <button id="import-asset-btn" class="submit" style="width: auto; margin-bottom: 24px;">Import File</button>
+          <div class="assets-header">
+            <div>
+              <h2>Storage Enclave Assets</h2>
+              <p class="intro">Local media and project assets stored on this runner.</p>
+            </div>
+            <div class="assets-header-actions">
+              <button id="import-asset-btn" class="submit btn-sm">📤 Import Local File</button>
+              <button id="refresh-assets-btn" class="btn-secondary btn-sm">🔄 Refresh</button>
+            </div>
+          </div>
+
+          <div class="working-dir-badge">
+            <span class="badge-label">Active Directory:</span>
+            <span id="assets-working-dir-display" class="mono">Loading...</span>
+            <button type="button" id="goto-settings-btn" class="link-btn">Change in Settings</button>
+          </div>
+
+          <!-- Video Preview Player -->
+          <div id="video-preview-card" class="video-preview-card" style="display: none;">
+            <div class="preview-header">
+              <span id="preview-title">Playing Asset</span>
+              <button type="button" id="close-preview-btn" class="close-btn">✕ Close</button>
+            </div>
+            <video id="preview-video-el" controls playsinline class="preview-player"></video>
+          </div>
+
+          <div id="assets-loading" class="assets-empty" style="display: none;">
+            <div class="spinner"></div>
+            <p>Scanning enclave directory...</p>
+          </div>
+
+          <div id="assets-empty" class="assets-empty" style="display: none;">
+            <span class="empty-icon">📁</span>
+            <h3>No Assets in Working Directory</h3>
+            <p>Import a video or image file to make it available for WebRTC streaming.</p>
+          </div>
+
           <ul id="assets-list" class="asset-list"></ul>
         </div>
 
@@ -60,23 +98,48 @@
         <div id="tab-logs" class="tab-content card">
           <h2>Runner Logs</h2>
           <p class="intro">Live diagnostic logs from the runner (max 1000 lines).</p>
-          <div style="background: #111; padding: 12px; border-radius: 8px; border: 1px solid #3d455d; max-height: 400px; overflow-y: auto;">
+          <div style="background: #070a14; padding: 12px; border-radius: 8px; border: 1px solid var(--border); max-height: 440px; overflow-y: auto;">
             <pre id="logs-output" style="margin: 0; font-size: 12px; font-family: monospace; white-space: pre-wrap; word-break: break-all; color: #dce5ff;"></pre>
           </div>
         </div>
 
         <!-- Settings -->
         <div id="tab-settings" class="tab-content card">
-          <h2>Settings</h2>
-          <form id="settings-form" style="margin-bottom: 32px;">
-            <label style="display: block; margin-bottom: 8px;">
-              Runner Display Name
-              <input type="text" id="runner-name" placeholder="e.g. RTX 4090 Workstation" />
+          <h2>Runner Settings</h2>
+
+          <form id="settings-form" style="margin-bottom: 24px;">
+            <label style="display: block; margin-bottom: 16px;">
+              <span class="field-title">Runner Display Name</span>
+              <span class="field-desc">The human-readable label shown to users in the web dashboard.</span>
+              <input type="text" id="runner-name" placeholder="e.g. RTX 5090 PC" />
             </label>
-            <button type="submit" class="submit" style="width: auto;">Save Settings</button>
+            <button type="submit" class="submit" style="width: auto;">Save Runner Name</button>
           </form>
+
           <div class="divider"></div>
-          <button type="button" id="logout-btn" class="danger">Sign Out</button>
+
+          <!-- Working Directory Config -->
+          <div class="settings-section">
+            <h3>Enclave Working Directory</h3>
+            <p class="field-desc">
+              All asset storage, streaming, and imports are strictly sandboxed inside this local directory.
+              <br/>
+              <strong>Note:</strong> This setting is configured locally on this desktop machine and is never managed remotely.
+            </p>
+
+            <div class="working-dir-input-group">
+              <input type="text" id="working-dir-input" placeholder="e.g. C:\RTI\Assets" />
+              <div class="working-dir-btn-row">
+                <button type="button" id="save-working-dir-btn" class="submit" style="width: auto;">Save Directory</button>
+                <button type="button" id="reset-working-dir-btn" class="btn-secondary" style="width: auto;">Reset to Default</button>
+              </div>
+            </div>
+            <p id="working-dir-status" class="field-status"></p>
+          </div>
+
+          <div class="divider"></div>
+
+          <button type="button" id="logout-btn" class="danger">Sign Out Runner</button>
         </div>
       </section>
     </main>

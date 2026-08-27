@@ -122,7 +122,8 @@ pub async fn poll_until_cancelled(
             }
             Err(ControlError::Unauthenticated)
             | Err(ControlError::Rejected(401))
-            | Err(ControlError::Rejected(403)) => {
+            | Err(ControlError::Rejected(403))
+            | Err(ControlError::Rejected(404)) => {
                 return Err(ControlError::Unauthenticated);
             }
             Err(_e) => {

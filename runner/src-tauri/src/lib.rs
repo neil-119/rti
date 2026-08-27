@@ -57,14 +57,15 @@ async fn get_logs() -> Result<Vec<String>, String> {
 }
 
 #[cfg(feature = "desktop")]
+#[derive(Clone)]
 pub struct AppState {
     config: Option<RunnerConfig>,
     config_error: Option<String>,
     token_provider: Option<Arc<FirebaseTokenProvider>>,
-    control_cancel: Mutex<Option<CancellationToken>>,
-    tenant_id: Mutex<Option<String>>,
-    runner_id: Mutex<Option<String>>,
-    runner_name: Mutex<Option<String>>,
+    control_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    tenant_id: Arc<Mutex<Option<String>>>,
+    runner_id: Arc<Mutex<Option<String>>>,
+    runner_name: Arc<Mutex<Option<String>>>,
 }
 
 #[cfg(feature = "desktop")]
@@ -93,23 +94,23 @@ impl AppState {
                 }
                 
                 Self {
-                    tenant_id: Mutex::new(session_tenant),
-                    runner_id: Mutex::new(session_runner),
-                    runner_name: Mutex::new(session_runner_name),
+                    tenant_id: Arc::new(Mutex::new(session_tenant)),
+                    runner_id: Arc::new(Mutex::new(session_runner)),
+                    runner_name: Arc::new(Mutex::new(session_runner_name)),
                     config: Some(config),
                     config_error: None,
                     token_provider: Some(provider),
-                    control_cancel: Mutex::new(None),
+                    control_cancel: Arc::new(Mutex::new(None)),
                 }
             }
             Err(error) => Self {
                 config: None,
                 config_error: Some(error.to_string()),
                 token_provider: None,
-                control_cancel: Mutex::new(None),
-                tenant_id: Mutex::new(None),
-                runner_id: Mutex::new(None),
-                runner_name: Mutex::new(None),
+                control_cancel: Arc::new(Mutex::new(None)),
+                tenant_id: Arc::new(Mutex::new(None)),
+                runner_id: Arc::new(Mutex::new(None)),
+                runner_name: Arc::new(Mutex::new(None)),
             },
         }
     }
@@ -203,19 +204,42 @@ async fn bootstrap_session(state: &AppState, provider: &FirebaseTokenProvider) -
     
     let runner_name = state.runner_name.lock().await.clone().unwrap_or_else(|| "Desktop Runner".to_string());
 
-    // Register Runner
-    let register_url = format!("{}/runners/register", config.backend_url.as_str().trim_end_matches('/'));
-    let register_resp = client.post(&register_url)
-        .header("Authorization", format!("Bearer {}", token))
-        .header("x-rti-tenant-id", &tenant_id)
-        .json(&serde_json::json!({ "name": runner_name }))
-        .send().await.map_err(|e| e.to_string())?;
-    
-    if !register_resp.status().is_success() {
-        return Err(format!("Failed to register runner: {}", register_resp.status()));
+    // Check if an existing runner_id is still valid
+    let existing_runner_id = state.runner_id.lock().await.clone();
+    let mut resolved_runner_id = None;
+
+    if let Some(ref r_id) = existing_runner_id {
+        let patch_url = format!("{}/runners/{}", config.backend_url.as_str().trim_end_matches('/'), r_id);
+        let patch_resp = client.patch(&patch_url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("x-rti-tenant-id", &tenant_id)
+            .json(&serde_json::json!({ "name": runner_name }))
+            .send().await;
+        if let Ok(resp) = patch_resp {
+            if resp.status().is_success() {
+                resolved_runner_id = Some(r_id.clone());
+            }
+        }
     }
-    let register_data: RegisterResponse = register_resp.json().await.map_err(|e| e.to_string())?;
-    let runner_id = register_data.runner.id;
+
+    let runner_id = match resolved_runner_id {
+        Some(id) => id,
+        None => {
+            // Register new Runner
+            let register_url = format!("{}/runners/register", config.backend_url.as_str().trim_end_matches('/'));
+            let register_resp = client.post(&register_url)
+                .header("Authorization", format!("Bearer {}", token))
+                .header("x-rti-tenant-id", &tenant_id)
+                .json(&serde_json::json!({ "name": runner_name }))
+                .send().await.map_err(|e| e.to_string())?;
+            
+            if !register_resp.status().is_success() {
+                return Err(format!("Failed to register runner: {}", register_resp.status()));
+            }
+            let register_data: RegisterResponse = register_resp.json().await.map_err(|e| e.to_string())?;
+            register_data.runner.id
+        }
+    };
 
     // Store in keyring
     let session_data = serde_json::json!({ "tenant_id": tenant_id, "runner_id": runner_id, "runner_name": runner_name }).to_string();
@@ -232,10 +256,38 @@ async fn bootstrap_session(state: &AppState, provider: &FirebaseTokenProvider) -
 #[cfg(feature = "desktop")]
 #[tauri::command]
 async fn set_runner_name(state: tauri::State<'_, AppState>, name: String) -> Result<(), String> {
-    *state.runner_name.lock().await = Some(name.clone());
-    if let Some(provider) = &state.token_provider {
+    let trimmed = name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Runner name cannot be empty".to_string());
+    }
+    *state.runner_name.lock().await = Some(trimmed.clone());
+    
+    let runner_id_opt = state.runner_id.lock().await.clone();
+    let tenant_id_opt = state.tenant_id.lock().await.clone();
+    let config_opt = state.config.clone();
+    let provider_opt = state.token_provider.clone();
+
+    if let (Some(runner_id), Some(tenant_id), Some(config), Some(provider)) = (runner_id_opt, tenant_id_opt, config_opt, provider_opt) {
         if provider.is_authenticated().await {
-            let _ = bootstrap_session(&state, provider).await?;
+            if let Ok(token) = provider.fresh_token().await {
+                let client = reqwest::Client::new();
+                let patch_url = format!("{}/runners/{}", config.backend_url.as_str().trim_end_matches('/'), runner_id);
+                let resp = client.patch(&patch_url)
+                    .header("Authorization", format!("Bearer {}", token))
+                    .header("x-rti-tenant-id", &tenant_id)
+                    .json(&serde_json::json!({ "name": trimmed }))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !resp.status().is_success() {
+                    return Err(format!("Failed to update runner name: {}", resp.status()));
+                }
+                // Update keyring
+                let session_data = serde_json::json!({ "tenant_id": tenant_id, "runner_id": runner_id, "runner_name": trimmed }).to_string();
+                if let Ok(entry) = keyring::Entry::new("rti_runner", "session") {
+                    let _ = entry.set_password(&session_data);
+                }
+            }
         }
     }
     Ok(())
@@ -243,8 +295,38 @@ async fn set_runner_name(state: tauri::State<'_, AppState>, name: String) -> Res
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-async fn import_asset(app: tauri::AppHandle, path: String) -> Result<(), String> {
+async fn get_working_dir(app: tauri::AppHandle) -> Result<String, String> {
+    enclave::get_assets_dir(&app)
+        .map(|p| p.to_string_lossy().to_string())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn set_working_dir(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    enclave::set_working_dir(&app, &path)
+        .map(|p| p.to_string_lossy().to_string())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn reset_working_dir(app: tauri::AppHandle) -> Result<String, String> {
+    enclave::reset_working_dir(&app)
+        .map(|p| p.to_string_lossy().to_string())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn import_asset(app: tauri::AppHandle, path: String) -> Result<enclave::AssetMetadata, String> {
     enclave::import_asset(&app, Path::new(&path)).map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn delete_asset(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    enclave::delete_asset(&app, &id).map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "desktop")]
@@ -308,8 +390,7 @@ async fn login_via_browser(state: tauri::State<'_, AppState>, app: tauri::AppHan
 }
 
 #[cfg(feature = "desktop")]
-#[tauri::command]
-async fn logout(state: tauri::State<'_, AppState>) -> Result<(), String> {
+pub async fn logout_internal(state: &AppState, app: Option<&tauri::AppHandle>) {
     if let Some(provider) = &state.token_provider {
         provider.logout().await;
     }
@@ -323,6 +404,16 @@ async fn logout(state: tauri::State<'_, AppState>) -> Result<(), String> {
     if let Some(cancel) = cancel_lock.take() {
         cancel.cancel();
     }
+    if let Some(app) = app {
+        use tauri::Emitter;
+        let _ = app.emit("session_invalidated", ());
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn logout(state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
+    logout_internal(&state, Some(&app)).await;
     Ok(())
 }
 
@@ -399,7 +490,20 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![status, login_via_browser, logout, send_metadata, set_runner_name, import_asset, list_assets, get_logs])
+        .invoke_handler(tauri::generate_handler![
+            status,
+            login_via_browser,
+            logout,
+            send_metadata,
+            set_runner_name,
+            get_working_dir,
+            set_working_dir,
+            reset_working_dir,
+            import_asset,
+            delete_asset,
+            list_assets,
+            get_logs
+        ])
         .run(tauri::generate_context!())
         .expect("RTI runner failed to start");
 }
@@ -562,16 +666,25 @@ async fn start_control_loop_with_handle(state: &AppState, app: tauri::AppHandle)
         let plane = Arc::new(HttpControlPlane::new(config, provider.clone() as Arc<dyn TokenProvider>, tenant_id.clone(), runner_id.clone()));
         
         let cancel_http = cancel.clone();
+        let state_http = state.clone();
+        let app_http = app.clone();
         tokio::spawn(async move {
-            let _ = poll_until_cancelled(plane, cancel_http).await;
+            if let Err(gateway::ControlError::Unauthenticated) = poll_until_cancelled(plane, cancel_http).await {
+                append_log(Some(&app_http), "Runner authentication revoked or deleted from cloud. Logging out...");
+                logout_internal(&state_http, Some(&app_http)).await;
+            }
         });
         
         let cancel_sig = cancel.clone();
         let tenant_id_clone = tenant_id.clone();
         let runner_id_clone = runner_id.clone();
         let app_sig = app.clone();
+        let state_sig = state.clone();
         tokio::spawn(async move {
-            let _ = webrtc::start_signaling_loop(app_sig, tenant_id_clone, runner_id_clone, cancel_sig).await;
+            let _ = webrtc::start_signaling_loop(app_sig.clone(), tenant_id_clone, runner_id_clone, cancel_sig.clone()).await;
+            if cancel_sig.cancelled() {
+                logout_internal(&state_sig, Some(&app_sig)).await;
+            }
         });
     }
 }

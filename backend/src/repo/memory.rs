@@ -333,6 +333,9 @@ impl Repository for InMemoryRepository {
             None => Ok(false),
         }
     }
+    async fn delete_runner(&self, tenant_id: &str, id: &str) -> Result<bool> {
+        self.delete(COLL_RUNNERS, tenant_id, id).await
+    }
 
     async fn create_job(&self, j: &Job) -> Result<()> {
         self.set(COLL_JOBS, j).await
