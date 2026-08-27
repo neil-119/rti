@@ -155,6 +155,7 @@ export class RtiWebRtcClient {
   private pendingDeleteResolve: ((res: boolean) => void) | null = null;
   private pendingDeleteReject: ((err: Error) => void) | null = null;
 
+  private pendingUploadReady: (() => void) | null = null;
   private pendingUploadResolve: ((res: any) => void) | null = null;
   private pendingUploadReject: ((err: Error) => void) | null = null;
 
@@ -226,6 +227,11 @@ export class RtiWebRtcClient {
               this.pendingDeleteResolve(true);
               this.pendingDeleteResolve = null;
               this.pendingDeleteReject = null;
+            }
+          } else if (msg.action === 'upload_ready') {
+            if (this.pendingUploadReady) {
+              this.pendingUploadReady();
+              this.pendingUploadReady = null;
             }
           } else if (msg.action === 'asset_uploaded') {
             if (this.pendingUploadResolve) {
@@ -414,35 +420,101 @@ export class RtiWebRtcClient {
     });
   }
 
-  async uploadAsset(file: File): Promise<any> {
-    return new Promise((resolve, reject) => {
+  isOpen(): boolean {
+    return !!this.dc && this.dc.readyState === 'open';
+  }
+
+  async uploadAsset(
+    file: File,
+    onProgress?: (uploaded: number, total: number) => void
+  ): Promise<any> {
+    if (!isAllowedMediaFile(file)) {
+      throw new Error('Unsupported file format. Only images, videos, and audio files are permitted.');
+    }
+
+    const dc = this.dc;
+    if (!dc || dc.readyState !== 'open') {
+      throw new Error('WebRTC DataChannel is not open. Please reconnect.');
+    }
+
+    return new Promise(async (resolve, reject) => {
       this.pendingUploadResolve = resolve;
       this.pendingUploadReject = reject;
 
-      const reader = new FileReader();
-      reader.onload = () => {
-        try {
-          const buffer = reader.result as ArrayBuffer;
-          const bytes = new Uint8Array(buffer);
-          let binary = '';
-          for (let i = 0; i < bytes.byteLength; i++) {
-            binary += String.fromCharCode(bytes[i]);
-          }
-          const base64 = btoa(binary);
+      try {
+        const readyPromise = new Promise<void>((res, rej) => {
+          this.pendingUploadReady = res;
+          setTimeout(() => rej(new Error('Runner did not acknowledge upload start in time')), 10000);
+        });
 
-          this.dc!.send(
-            JSON.stringify({
-              action: 'upload_asset',
-              id: file.name,
-              data_base64: base64,
-            })
-          );
-        } catch (err) {
-          reject(err);
+        // Step 1: Tell runner to prepare temporary file
+        dc.send(
+          JSON.stringify({
+            action: 'upload_start',
+            id: file.name,
+            size: file.size,
+          })
+        );
+
+        // Await runner acknowledgment
+        await readyPromise;
+
+        // Step 2: Stream chunks (16KB each for maximum WebRTC SCTP stability)
+        const CHUNK_SIZE = 16 * 1024;
+        let offset = 0;
+        const total = file.size;
+
+        while (offset < total) {
+          if (dc.readyState !== 'open') {
+            throw new Error('WebRTC connection dropped during upload');
+          }
+
+          const slice = file.slice(offset, offset + CHUNK_SIZE);
+          const chunkBuffer = await slice.arrayBuffer();
+
+          // Apply backpressure if DataChannel buffer is congested
+          while (dc.bufferedAmount > 64 * 1024) {
+            if (dc.readyState !== 'open') {
+              throw new Error('WebRTC connection dropped during upload');
+            }
+            await new Promise((r) => setTimeout(r, 10));
+          }
+
+          dc.send(chunkBuffer);
+          offset += chunkBuffer.byteLength;
+          if (onProgress) {
+            onProgress(offset, total);
+          }
+
+          // Yield to event loop so SCTP buffer transmits cleanly
+          await new Promise((r) => setTimeout(r, 2));
         }
-      };
-      reader.onerror = () => reject(reader.error || new Error('Failed to read file'));
-      reader.readAsArrayBuffer(file);
+
+        // Wait for buffer to drain
+        while (dc.bufferedAmount > 0) {
+          if (dc.readyState !== 'open') {
+            throw new Error('WebRTC connection dropped while flushing data');
+          }
+          await new Promise((r) => setTimeout(r, 10));
+        }
+
+        // Small pause before sending final upload_finish control message
+        await new Promise((r) => setTimeout(r, 30));
+
+        if (dc.readyState !== 'open') {
+          throw new Error('WebRTC connection dropped before completing upload');
+        }
+
+        // Step 3: Tell runner upload is finished
+        dc.send(
+          JSON.stringify({
+            action: 'upload_finish',
+            id: file.name,
+          })
+        );
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -454,5 +526,22 @@ export class RtiWebRtcClient {
     this.pc.close();
     this.ws.close();
   }
+}
+
+export const ALLOWED_MEDIA_EXTENSIONS = [
+  // Video
+  '.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.flv', '.wmv', '.ts', '.3gp',
+  // Image
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.ico', '.tiff', '.tif', '.avif',
+  // Audio
+  '.mp3', '.wav', '.ogg', '.flac', '.aac', '.m4a', '.wma', '.opus', '.mka'
+];
+
+export function isAllowedMediaFile(file: File): boolean {
+  if (file.type && (file.type.startsWith('image/') || file.type.startsWith('video/') || file.type.startsWith('audio/'))) {
+    return true;
+  }
+  const lower = file.name.toLowerCase();
+  return ALLOWED_MEDIA_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 

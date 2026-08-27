@@ -61,7 +61,7 @@
             RTI can be self-hosted with no runner limit completely for free, released under the permissive Apache v2 license.
           </p>
         </div>
-        <a class="github-link" href="https://github.com/raos-io/rti" target="_blank" rel="noopener noreferrer">
+        <a class="github-link" href="https://github.com/neil-119/rti" target="_blank" rel="noopener noreferrer">
           <Icon name="github" size={18} /><span>View on GitHub</span>
         </a>
       </div>

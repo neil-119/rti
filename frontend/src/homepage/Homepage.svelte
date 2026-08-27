@@ -240,8 +240,14 @@
 
   <footer class="site-footer">
     <div class="brand footer-brand"><span class="brand-mark">RTI</span><span>Your machine. Your studio. Your world.</span></div>
-    <div class="footer-links"><a href="#product">Product</a><a href="#showcase">Showcase</a><a href="#how">How it works</a><a href="#pricing">Pricing</a></div>
-    <div class="footer-meta">© 2026 RTI</div>
+    <div class="footer-links">
+      <a href="#product">Product</a>
+      <a href="#showcase">Showcase</a>
+      <a href="#how">How it works</a>
+      <a href="#pricing">Pricing</a>
+      <a href="https://github.com/neil-119/rti" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+    <div class="footer-meta">© 2026 RTI · Free & Open Source</div>
   </footer>
 </div>
 

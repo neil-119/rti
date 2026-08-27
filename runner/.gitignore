@@ -1,4 +1,6 @@
 /src-tauri/target/
+/src-tauri/target*/
+/src-tauri/target_check/
 /src-tauri/gen/schemas/
 /src-tauri/.test-tmp/
 /.env

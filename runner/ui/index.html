@@ -54,6 +54,12 @@
               <p class="intro">Local media and project assets stored on this runner.</p>
             </div>
             <div class="assets-header-actions">
+              <input
+                type="file"
+                id="asset-file-input"
+                accept="image/*,video/*,audio/*,.mp4,.mov,.avi,.mkv,.webm,.m4v,.flv,.wmv,.ts,.3gp,.png,.jpg,.jpeg,.gif,.webp,.svg,.bmp,.ico,.tiff,.tif,.avif,.mp3,.wav,.ogg,.flac,.aac,.m4a,.wma,.opus,.mka"
+                style="display: none;"
+              />
               <button id="import-asset-btn" class="submit btn-sm">📤 Import Local File</button>
               <button id="refresh-assets-btn" class="btn-secondary btn-sm">🔄 Refresh</button>
             </div>
@@ -65,13 +71,21 @@
             <button type="button" id="goto-settings-btn" class="link-btn">Change in Settings</button>
           </div>
 
-          <!-- Video Preview Player -->
+          <!-- Media Preview Player -->
           <div id="video-preview-card" class="video-preview-card" style="display: none;">
             <div class="preview-header">
               <span id="preview-title">Playing Asset</span>
               <button type="button" id="close-preview-btn" class="close-btn">✕ Close</button>
             </div>
-            <video id="preview-video-el" controls playsinline class="preview-player"></video>
+            <video id="preview-video-el" controls playsinline class="preview-player" style="display: none;"></video>
+            <audio id="preview-audio-el" controls class="preview-player" style="display: none; width: 100%; margin: 12px 0;"></audio>
+            <div id="preview-image-container" style="display: none; text-align: center; padding: 12px; background: #000; border-radius: 8px;">
+              <img id="preview-image-el" alt="Asset Preview" style="max-width: 100%; max-height: 400px; border-radius: 4px; object-fit: contain;" />
+            </div>
+            <div id="preview-path-container" style="margin-top: 12px; padding: 8px 12px; background: #080c18; border: 1px solid #1e2844; border-radius: 6px; display: flex; align-items: center; justify-content: space-between; font-family: monospace; font-size: 12px; color: #91a9ff;">
+              <span id="preview-path-text" style="word-break: break-all; flex: 1;"></span>
+              <button type="button" id="copy-preview-path-btn" class="link-btn" style="margin-left: 8px; white-space: nowrap; font-size: 11px;">📋 Copy Path</button>
+            </div>
           </div>
 
           <div id="assets-loading" class="assets-empty" style="display: none;">
@@ -79,10 +93,20 @@
             <p>Scanning enclave directory...</p>
           </div>
 
+          <div class="search-box-wrapper" style="margin: 12px 0;">
+            <input
+              type="text"
+              id="asset-search-input"
+              placeholder="🔍 Search assets by name (e.g. hello world)..."
+              class="asset-search-input"
+              style="width: 100%; padding: 8px 12px; background: #0c101c; border: 1px solid #232d44; border-radius: 6px; color: #fff; font-size: 13px; box-sizing: border-box;"
+            />
+          </div>
+
           <div id="assets-empty" class="assets-empty" style="display: none;">
             <span class="empty-icon">📁</span>
-            <h3>No Assets in Working Directory</h3>
-            <p>Import a video or image file to make it available for WebRTC streaming.</p>
+            <h3>No Assets Found</h3>
+            <p>No files match your search criteria or working directory is empty.</p>
           </div>
 
           <ul id="assets-list" class="asset-list"></ul>

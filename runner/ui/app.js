@@ -82,89 +82,219 @@ async function refreshWorkingDir() {
   }
 }
 
+let cachedRunnerAssets = [];
+
+function normalizeSearchText(text) {
+  return (text || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function intelligentMatch(target, query) {
+  if (!query || !query.trim()) return true;
+  if (!target) return false;
+
+  const rawTarget = target.toLowerCase();
+  const rawQuery = query.toLowerCase().trim();
+
+  // 1. Direct raw substring
+  if (rawTarget.includes(rawQuery)) return true;
+
+  // 2. Normalized space/symbol separated match
+  const normTarget = normalizeSearchText(target);
+  const normQuery = normalizeSearchText(query);
+  if (normTarget.includes(normQuery)) return true;
+
+  // 3. Compact match (ignoring all symbols and spaces)
+  const compactTarget = rawTarget.replace(/[^a-z0-9]/g, '');
+  const compactQuery = rawQuery.replace(/[^a-z0-9]/g, '');
+  if (compactTarget && compactQuery && compactTarget.includes(compactQuery)) return true;
+
+  // 4. Token match: all query words exist in target
+  const tokens = normQuery.split(/\s+/).filter(Boolean);
+  if (tokens.length > 0 && tokens.every((tok) => normTarget.includes(tok) || compactTarget.includes(tok))) {
+    return true;
+  }
+
+  // 5. Fuzzy character sequence in order
+  if (compactQuery.length >= 2) {
+    let qIdx = 0;
+    for (let tIdx = 0; tIdx < compactTarget.length && qIdx < compactQuery.length; tIdx++) {
+      if (compactTarget[tIdx] === compactQuery[qIdx]) {
+        qIdx++;
+      }
+    }
+    if (qIdx === compactQuery.length) return true;
+  }
+
+  return false;
+}
+
+function renderAssetList() {
+  const list = document.getElementById("assets-list");
+  const emptyEl = document.getElementById("assets-empty");
+  const searchInput = document.getElementById("asset-search-input");
+  if (!list) return;
+
+  const query = searchInput ? searchInput.value.trim() : "";
+  const filtered = cachedRunnerAssets.filter((a) => intelligentMatch(a.id, query));
+
+  list.innerHTML = "";
+
+  if (filtered.length === 0) {
+    if (emptyEl) emptyEl.style.display = "block";
+    return;
+  }
+  if (emptyEl) emptyEl.style.display = "none";
+
+  for (const asset of filtered) {
+    const li = document.createElement("li");
+    li.className = "asset-item";
+
+    const infoDiv = document.createElement("div");
+    infoDiv.className = "asset-item-info";
+
+    const mediaType = getMediaType(asset.id);
+    const icon = mediaType === "image" ? "🖼️ " : mediaType === "audio" ? "🎵 " : "🎬 ";
+
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "asset-item-title";
+    titleSpan.textContent = icon + asset.id;
+
+    const metaSpan = document.createElement("span");
+    metaSpan.className = "asset-item-meta";
+    metaSpan.textContent = formatBytes(asset.byte_length) + " · Modified: " + formatDate(asset.modified_at);
+
+    infoDiv.appendChild(titleSpan);
+    infoDiv.appendChild(metaSpan);
+
+    const actionsDiv = document.createElement("div");
+    actionsDiv.className = "asset-item-actions";
+
+    const playBtn = document.createElement("button");
+    playBtn.className = "asset-play-btn";
+    playBtn.textContent = "▶ Preview";
+    playBtn.onclick = () => playAsset(asset);
+    actionsDiv.appendChild(playBtn);
+
+    const deleteBtn = document.createElement("button");
+    deleteBtn.className = "asset-delete-btn";
+    deleteBtn.textContent = "🗑️ Delete";
+    deleteBtn.onclick = () => deleteAsset(asset.id);
+    actionsDiv.appendChild(deleteBtn);
+
+    li.appendChild(infoDiv);
+    li.appendChild(actionsDiv);
+    list.appendChild(li);
+  }
+}
+
+document.getElementById("asset-search-input")?.addEventListener("input", () => {
+  renderAssetList();
+});
+
 async function refreshAssets() {
   if (!invoke) return;
-  const list = document.getElementById("assets-list");
   const loadingEl = document.getElementById("assets-loading");
-  const emptyEl = document.getElementById("assets-empty");
-  if (!list) return;
 
   try {
     const assets = await invoke("list_assets");
     if (loadingEl) loadingEl.style.display = "none";
-    list.innerHTML = "";
-
-    if (!assets || assets.length === 0) {
-      if (emptyEl) emptyEl.style.display = "block";
-      return;
-    }
-    if (emptyEl) emptyEl.style.display = "none";
-
-    for (const asset of assets) {
-      const li = document.createElement("li");
-      li.className = "asset-item";
-
-      const infoDiv = document.createElement("div");
-      infoDiv.className = "asset-item-info";
-
-      const titleSpan = document.createElement("span");
-      titleSpan.className = "asset-item-title";
-      titleSpan.textContent = (asset.mime_type?.startsWith("video") ? "🎬 " : "📦 ") + asset.id;
-
-      const metaSpan = document.createElement("span");
-      metaSpan.className = "asset-item-meta";
-      metaSpan.textContent = formatBytes(asset.byte_length) + " · Modified: " + formatDate(asset.modified_at);
-
-      infoDiv.appendChild(titleSpan);
-      infoDiv.appendChild(metaSpan);
-
-      const actionsDiv = document.createElement("div");
-      actionsDiv.className = "asset-item-actions";
-
-      if (asset.mime_type?.startsWith("video") || asset.id.endsWith(".mp4") || asset.id.endsWith(".webm") || asset.id.endsWith(".mov")) {
-        const playBtn = document.createElement("button");
-        playBtn.className = "asset-play-btn";
-        playBtn.textContent = "▶ Preview";
-        playBtn.onclick = () => playAsset(asset);
-        actionsDiv.appendChild(playBtn);
-      }
-
-      const deleteBtn = document.createElement("button");
-      deleteBtn.className = "asset-delete-btn";
-      deleteBtn.textContent = "🗑️ Delete";
-      deleteBtn.onclick = () => deleteAsset(asset.id);
-      actionsDiv.appendChild(deleteBtn);
-
-      li.appendChild(infoDiv);
-      li.appendChild(actionsDiv);
-      list.appendChild(li);
-    }
+    cachedRunnerAssets = assets || [];
+    renderAssetList();
   } catch (err) {
     console.error("Failed to list assets:", err);
   }
 }
 
+function getMediaType(filename) {
+  const lower = (filename || '').toLowerCase();
+  if (['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.bmp', '.ico', '.tiff', '.tif', '.avif'].some(ext => lower.endsWith(ext))) {
+    return 'image';
+  }
+  if (['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.flv', '.wmv', '.ts', '.3gp'].some(ext => lower.endsWith(ext))) {
+    return 'video';
+  }
+  if (['.mp3', '.wav', '.ogg', '.flac', '.aac', '.m4a', '.wma', '.opus', '.mka'].some(ext => lower.endsWith(ext))) {
+    return 'audio';
+  }
+  return 'other';
+}
+
 function playAsset(asset) {
   const card = document.getElementById("video-preview-card");
   const video = document.getElementById("preview-video-el");
+  const audio = document.getElementById("preview-audio-el");
+  const imgContainer = document.getElementById("preview-image-container");
+  const img = document.getElementById("preview-image-el");
   const title = document.getElementById("preview-title");
-  if (!card || !video) return;
+  if (!card) return;
 
+  const type = getMediaType(asset.id);
   const url = "http://127.0.0.1:13338/assets/" + encodeURIComponent(asset.id);
-  title.textContent = "Preview: " + asset.id;
-  video.src = url;
+  title.textContent = (type === 'image' ? "🖼️ Image: " : type === 'audio' ? "🎵 Audio: " : "🎬 Video: ") + asset.id;
+
+  if (video) { video.pause(); video.src = ""; video.style.display = "none"; }
+  if (audio) { audio.pause(); audio.src = ""; audio.style.display = "none"; }
+  if (imgContainer) { imgContainer.style.display = "none"; }
+  if (img) { img.src = ""; }
+
+  if (type === 'image') {
+    if (img && imgContainer) {
+      img.src = url;
+      imgContainer.style.display = "block";
+    }
+  } else if (type === 'audio') {
+    if (audio) {
+      audio.src = url;
+      audio.style.display = "block";
+      audio.load();
+      audio.play().catch(() => {});
+    }
+    if (video) {
+      video.src = url;
+      video.style.display = "block";
+      video.load();
+      video.play().catch(() => {});
+    }
+  }
+
+  const pathContainer = document.getElementById("preview-path-container");
+  const pathText = document.getElementById("preview-path-text");
+  const copyBtn = document.getElementById("copy-preview-path-btn");
+  if (pathText) {
+    const fullPath = asset.path || ("[Working Directory]/" + asset.id);
+    pathText.textContent = "📍 " + fullPath;
+    if (copyBtn) {
+      copyBtn.onclick = () => {
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(fullPath);
+        }
+        copyBtn.textContent = "✓ Copied!";
+        setTimeout(() => (copyBtn.textContent = "📋 Copy Path"), 2000);
+      };
+    }
+  }
+
   card.style.display = "block";
-  video.load();
-  video.play().catch(() => {});
 }
 
 document.getElementById("close-preview-btn")?.addEventListener("click", () => {
   const card = document.getElementById("video-preview-card");
   const video = document.getElementById("preview-video-el");
+  const audio = document.getElementById("preview-audio-el");
+  const imgContainer = document.getElementById("preview-image-container");
+  const img = document.getElementById("preview-image-el");
   if (video) {
     video.pause();
     video.src = "";
+    video.style.display = "none";
   }
+  if (audio) {
+    audio.pause();
+    audio.src = "";
+    audio.style.display = "none";
+  }
+  if (imgContainer) imgContainer.style.display = "none";
+  if (img) img.src = "";
   if (card) card.style.display = "none";
 });
 
@@ -246,15 +376,50 @@ document.getElementById("reset-working-dir-btn")?.addEventListener("click", asyn
   }
 });
 
-document.getElementById("import-asset-btn")?.addEventListener("click", async () => {
+const assetFileInput = document.getElementById("asset-file-input");
+
+document.getElementById("import-asset-btn")?.addEventListener("click", () => {
+  if (assetFileInput) {
+    assetFileInput.value = "";
+    assetFileInput.click();
+  }
+});
+
+assetFileInput?.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+
+  const allowedExts = [
+    ".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".flv", ".wmv", ".ts", ".3gp",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".tiff", ".tif", ".avif",
+    ".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a", ".wma", ".opus", ".mka"
+  ];
+  const isMedia = (file.type && (file.type.startsWith("image/") || file.type.startsWith("video/") || file.type.startsWith("audio/"))) ||
+    allowedExts.some(ext => file.name.toLowerCase().endsWith(ext));
+
+  if (!isMedia) {
+    alert("Invalid file format. Only images, videos, and audio files are permitted.");
+    e.target.value = "";
+    return;
+  }
+
   try {
-    const file = prompt("Enter full absolute path to the local media file to import:");
-    if (!file) return;
-    const res = await invoke("import_asset", { path: file.trim() });
-    alert(`Imported "${res.id}" (${formatBytes(res.byte_length)}) into enclave.`);
+    // If Tauri provides the path property on the File object, do fast zero-copy disk import
+    if (file.path) {
+      const res = await invoke("import_asset", { path: file.path });
+      alert(`Imported "${res.id}" (${formatBytes(res.byte_length)}) into enclave.`);
+    } else {
+      // Read array buffer and write directly to enclave
+      const buffer = await file.arrayBuffer();
+      const bytes = Array.from(new Uint8Array(buffer));
+      const res = await invoke("save_asset_bytes", { id: file.name, data: bytes });
+      alert(`Imported "${res.id}" (${formatBytes(res.byte_length)}) into enclave.`);
+    }
     refreshAssets();
   } catch (err) {
     alert("Import failed: " + err);
+  } finally {
+    e.target.value = "";
   }
 });
 

@@ -92,6 +92,13 @@ impl AppState {
                         }
                     }
                 }
+
+                if session_runner_name.is_none() {
+                    let default_name = std::env::var("COMPUTERNAME")
+                        .or_else(|_| std::env::var("HOSTNAME"))
+                        .unwrap_or_else(|_| "Desktop Runner".to_string());
+                    session_runner_name = Some(default_name);
+                }
                 
                 Self {
                     tenant_id: Arc::new(Mutex::new(session_tenant)),
@@ -180,6 +187,8 @@ struct RegisterResponse {
 #[derive(Deserialize)]
 struct RunnerModel {
     id: String,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[cfg(feature = "desktop")]
@@ -202,7 +211,11 @@ async fn bootstrap_session(state: &AppState, provider: &FirebaseTokenProvider) -
     }
     let tenant_id = session.memberships[0].tenant_id.clone();
     
-    let runner_name = state.runner_name.lock().await.clone().unwrap_or_else(|| "Desktop Runner".to_string());
+    let default_hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Desktop Runner".to_string());
+
+    let mut runner_name = state.runner_name.lock().await.clone().unwrap_or(default_hostname.clone());
 
     // Check if an existing runner_id is still valid
     let existing_runner_id = state.runner_id.lock().await.clone();
@@ -218,6 +231,32 @@ async fn bootstrap_session(state: &AppState, provider: &FirebaseTokenProvider) -
         if let Ok(resp) = patch_resp {
             if resp.status().is_success() {
                 resolved_runner_id = Some(r_id.clone());
+            }
+        }
+    }
+
+    // If no active runner_id or previous was invalid, list runners to reuse an existing runner on this machine
+    if resolved_runner_id.is_none() {
+        let list_url = format!("{}/runners", config.backend_url.as_str().trim_end_matches('/'));
+        let list_resp = client.get(&list_url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("x-rti-tenant-id", &tenant_id)
+            .send().await;
+        
+        if let Ok(resp) = list_resp {
+            if resp.status().is_success() {
+                if let Ok(runners) = resp.json::<Vec<RunnerModel>>().await {
+                    if let Some(matched) = runners.iter().find(|r| {
+                        r.name.as_deref() == Some(&runner_name)
+                            || r.name.as_deref() == Some(&default_hostname)
+                            || r.name.as_deref() == Some("Desktop Runner")
+                    }) {
+                        resolved_runner_id = Some(matched.id.clone());
+                        if let Some(ref n) = matched.name {
+                            runner_name = n.clone();
+                        }
+                    }
+                }
             }
         }
     }
@@ -249,6 +288,7 @@ async fn bootstrap_session(state: &AppState, provider: &FirebaseTokenProvider) -
     
     *state.tenant_id.lock().await = Some(tenant_id);
     *state.runner_id.lock().await = Some(runner_id);
+    *state.runner_name.lock().await = Some(runner_name);
 
     Ok(())
 }
@@ -325,6 +365,12 @@ async fn import_asset(app: tauri::AppHandle, path: String) -> Result<enclave::As
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
+async fn save_asset_bytes(app: tauri::AppHandle, id: String, data: Vec<u8>) -> Result<enclave::AssetMetadata, String> {
+    enclave::save_asset_bytes(&app, &id, &data).map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
 async fn delete_asset(app: tauri::AppHandle, id: String) -> Result<(), String> {
     enclave::delete_asset(&app, &id).map_err(|e| e.to_string())
 }
@@ -336,16 +382,26 @@ async fn list_assets(app: tauri::AppHandle) -> Result<Vec<enclave::AssetMetadata
 }
 
 #[cfg(feature = "desktop")]
-#[tauri::command]
-async fn login_via_browser(state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
+pub async fn login_via_browser_internal(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<(), String> {
     use tokio::net::TcpListener;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let listener = TcpListener::bind("127.0.0.1:13337").await.map_err(|e| e.to_string())?;
+    let listener = match TcpListener::bind("127.0.0.1:13337").await {
+        Ok(l) => l,
+        Err(e) => return Err(format!("Could not bind auth callback port 13337: {}", e)),
+    };
     
     let url = "http://localhost:8080/login?runner_callback=http://127.0.0.1:13337/callback";
+    println!("\n=======================================================");
+    println!(" [Auth] Runner Authentication Required");
+    println!(" Opening default browser for authentication...");
+    println!(" If your browser does not open automatically, visit:");
+    println!("   {}", url);
+    println!(" Waiting for browser login to complete...");
+    println!("=======================================================\n");
+
     if let Err(e) = open::that(url) {
-        println!("Failed to open browser: {}", e);
+        println!("Note: Could not open browser automatically ({}), please open the URL manually.", e);
     }
 
     let (mut stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
@@ -358,8 +414,8 @@ async fn login_via_browser(state: tauri::State<'_, AppState>, app: tauri::AppHan
     let mut refresh_token = String::new();
     if let Some(line) = req.lines().next() {
         if line.starts_with("GET ") {
-            let url = line.split_whitespace().nth(1).unwrap_or("");
-            if let Some(query) = url.split('?').nth(1) {
+            let url_path = line.split_whitespace().nth(1).unwrap_or("");
+            if let Some(query) = url_path.split('?').nth(1) {
                 for pair in query.split('&') {
                     let mut parts = pair.split('=');
                     if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
@@ -381,12 +437,53 @@ async fn login_via_browser(state: tauri::State<'_, AppState>, app: tauri::AppHan
         return Err("Tokens missing in callback".into());
     }
     
-    let provider = state.token_provider.as_ref().ok_or_else(|| "Not configured".to_string())?;
+    let provider = state.token_provider.as_ref().ok_or_else(|| "Token provider not configured".to_string())?;
     provider.set_tokens(&id_token, &refresh_token).await;
-    bootstrap_session(&state, provider).await?;
-    start_control_loop_with_handle(&state, app).await;
+    bootstrap_session(state, provider).await?;
+    
+    println!("\n[Auth] Authentication successful! Credentials stored in OS keyring.");
+    append_log(app, "Authenticated successfully via browser loopback.");
+    
+    if let Some(app_handle) = app {
+        start_control_loop_with_handle(state, app_handle.clone()).await;
+    }
     
     Ok(())
+}
+
+#[tauri::command]
+async fn login_via_browser(state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
+    login_via_browser_internal(state.inner(), Some(&app)).await
+}
+
+#[cfg(feature = "desktop")]
+pub fn run_login_cli() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to build tokio runtime");
+    rt.block_on(async {
+        let state = AppState::from_environment();
+        if let Err(e) = login_via_browser_internal(&state, None).await {
+            eprintln!("[Auth Error] {}", e);
+            std::process::exit(1);
+        } else {
+            println!("[Auth] Done. You can now start the runner with: .\\scripts\\run-tauri.ps1 -Headless");
+        }
+    });
+}
+
+#[cfg(feature = "desktop")]
+pub fn run_logout_cli() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to build tokio runtime");
+    rt.block_on(async {
+        let state = AppState::from_environment();
+        logout_internal(&state, None).await;
+        println!("[Auth] Stored credentials and session cleared from OS keyring.");
+    });
 }
 
 #[cfg(feature = "desktop")]
@@ -461,8 +558,17 @@ pub fn run() {
         .manage(AppState::from_environment())
         .setup(|app| {
             let app_handle = app.handle().clone();
+            let is_headless = std::env::args().any(|arg| arg == "--headless" || arg == "-headless" || arg == "--no-gui");
             
-            append_log(Some(&app_handle), "Runner application initialized.");
+            if is_headless {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                println!("[RTI Runner] Running in HEADLESS mode (no UI window).");
+                append_log(Some(&app_handle), "Runner initialized in HEADLESS mode (UI hidden).");
+            } else {
+                append_log(Some(&app_handle), "Runner application initialized.");
+            }
             
             let app_ctrl = app_handle.clone();
             tauri::async_runtime::spawn(async move {
@@ -483,6 +589,11 @@ pub fn run() {
                             }
                         }
                         start_control_loop_with_handle(state_clone, app_ctrl.clone()).await;
+                    } else if is_headless {
+                        append_log(Some(&app_ctrl), "[Auth] Headless mode: no stored session found. Initiating browser authentication...");
+                        if let Err(e) = login_via_browser_internal(state_clone, Some(&app_ctrl)).await {
+                            append_log(Some(&app_ctrl), &format!("[Auth] Headless login failed: {}", e));
+                        }
                     } else {
                         append_log(Some(&app_ctrl), "No authenticated session. Waiting for user login.");
                     }
@@ -500,6 +611,7 @@ pub fn run() {
             set_working_dir,
             reset_working_dir,
             import_asset,
+            save_asset_bytes,
             delete_asset,
             list_assets,
             get_logs
@@ -544,7 +656,34 @@ pub fn start_asset_server_standalone() {
 
             let path = parts[1];
             if parts[0] == "OPTIONS" {
-                let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\n\r\n";
+                let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, X-Asset-Full-Path\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes());
+                return;
+            }
+
+            if path.starts_with("/assets-meta/") {
+                let raw_name = path.trim_start_matches("/assets-meta/").trim_start_matches('/');
+                let asset_name = raw_name.replace("%20", " ");
+                let file_path = enclave::get_standalone_asset_path(&asset_name);
+                let (status, body) = match file_path {
+                    Some(p) => {
+                        let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        let json = serde_json::json!({
+                            "id": asset_name,
+                            "path": p.to_string_lossy().to_string(),
+                            "byte_length": len,
+                            "mime_type": enclave::infer_mime(&asset_name)
+                        }).to_string();
+                        ("HTTP/1.1 200 OK", json)
+                    }
+                    None => {
+                        ("HTTP/1.1 404 Not Found", serde_json::json!({"error": "not found"}).to_string())
+                    }
+                };
+                let resp = format!(
+                    "{}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, X-Asset-Full-Path\r\nContent-Length: {}\r\n\r\n{}",
+                    status, body.len(), body
+                );
                 let _ = socket.write_all(resp.as_bytes());
                 return;
             }
@@ -606,16 +745,19 @@ pub fn start_asset_server_standalone() {
                 "HTTP/1.1 200 OK"
             };
 
+            let mime = enclave::infer_mime(&asset_name);
+            let full_path_str = file_path.to_string_lossy().to_string();
             let headers = format!(
                 "{}\r\n\
-                 Content-Type: video/mp4\r\n\
+                 Content-Type: {}\r\n\
                  Accept-Ranges: bytes\r\n\
                  Content-Range: bytes {}-{}/{}\r\n\
                  Content-Length: {}\r\n\
                  Access-Control-Allow-Origin: *\r\n\
-                 Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n\
+                 Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, X-Asset-Full-Path\r\n\
+                 X-Asset-Full-Path: {}\r\n\
                  \r\n",
-                status_line, start, end, total_len, content_len
+                status_line, mime, start, end, total_len, content_len, full_path_str
             );
 
             if socket.write_all(headers.as_bytes()).is_err() {

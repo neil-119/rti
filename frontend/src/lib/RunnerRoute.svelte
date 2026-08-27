@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import { resolve } from '$app/paths';
   import AppShell from '$lib/components/AppShell.svelte';
   import Footer from '$lib/components/Footer.svelte';
@@ -11,15 +11,19 @@
   let error = $state('');
   let deletingId = $state<string | null>(null);
   let confirmRunner = $state<Runner | null>(null);
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
 
   const api = createRtiApiClient();
 
-  async function loadRunners() {
-    loading = true;
+  async function loadRunners(isInitial = false) {
+    if (isInitial && runners.length === 0) {
+      loading = true;
+    }
     error = '';
     try {
-      runners = await api.listRunners();
-      for (const r of runners) {
+      const freshRunners = await api.listRunners();
+      runners = freshRunners;
+      for (const r of freshRunners) {
         try {
           const stats = await api.getRunnerStats(r.id);
           runnerStatsMap[r.id] = stats;
@@ -28,7 +32,9 @@
         }
       }
     } catch (err) {
-      error = err instanceof Error ? err.message : 'Failed to fetch runners';
+      if (isInitial) {
+        error = err instanceof Error ? err.message : 'Failed to fetch runners';
+      }
     } finally {
       loading = false;
     }
@@ -49,7 +55,7 @@
     try {
       await api.deleteRunner(id);
       confirmRunner = null;
-      await loadRunners();
+      await loadRunners(true);
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to delete runner';
     } finally {
@@ -58,7 +64,20 @@
   }
 
   onMount(async () => {
-    await loadRunners();
+    await loadRunners(true);
+    pollTimer = setInterval(() => {
+      // Avoid interrupting active confirmation dialogs
+      if (!confirmRunner && !deletingId) {
+        void loadRunners(false);
+      }
+    }, 4000);
+  });
+
+  onDestroy(() => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
   });
 </script>
 
@@ -70,11 +89,6 @@
       <p class="intro">
         Manage desktop execution runners connected to your tenant workspace. Deleting a runner immediately revokes its credentials and logs out the desktop application.
       </p>
-    </div>
-    <div class="actions">
-      <button class="button refresh-btn" onclick={loadRunners} disabled={loading}>
-        {loading ? 'Refreshing...' : '🔄 Refresh Runners'}
-      </button>
     </div>
   </div>
 

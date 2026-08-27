@@ -13,6 +13,8 @@ pub enum EnclaveError {
     AppDataDirNotFound,
     #[error("Invalid filename or illegal characters")]
     InvalidFilename,
+    #[error("Access denied: only media files (images, videos, audio) are permitted")]
+    DisallowedFileType,
     #[error("Access denied: path traversal outside of working directory")]
     PathTraversal,
     #[error("Working directory is not a valid directory")]
@@ -27,6 +29,8 @@ pub struct AssetMetadata {
     pub byte_length: u64,
     pub modified_at: Option<u64>,
     pub mime_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Helper to get default assets directory `<app_data_dir>/assets`
@@ -85,8 +89,23 @@ pub fn reset_working_dir(app: &AppHandle) -> Result<PathBuf, EnclaveError> {
     get_default_assets_dir(app)
 }
 
+/// Check if a filename is an allowed media asset (image, video, or audio)
+pub fn is_allowed_media_file(filename: &str) -> bool {
+    let lower = filename.to_lowercase();
+    let allowed_exts = [
+        // Video
+        ".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".flv", ".wmv", ".ts", ".3gp",
+        // Image
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".tiff", ".tif", ".avif",
+        // Audio
+        ".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a", ".wma", ".opus", ".mka"
+    ];
+    allowed_exts.iter().any(|ext| lower.ends_with(ext))
+}
+
 /// Strictly resolve and sandbox a filename inside the given working directory.
-/// Rejects path traversal attempts (e.g. `..`, `/`, `\`, null bytes, absolute paths).
+/// Rejects path traversal attempts (e.g. `..`, `/`, `\`, null bytes, absolute paths)
+/// and non-media file formats.
 pub fn resolve_safe_path(base_dir: &Path, file_name: &str) -> Result<PathBuf, EnclaveError> {
     let trimmed = file_name.trim();
     if trimmed.is_empty() || trimmed.len() > 255 {
@@ -101,6 +120,11 @@ pub fn resolve_safe_path(base_dir: &Path, file_name: &str) -> Result<PathBuf, En
         || trimmed.contains(':')
     {
         return Err(EnclaveError::InvalidFilename);
+    }
+
+    // Validate that the file is an allowed media type (or an in-progress .part file)
+    if !is_allowed_media_file(trimmed) && !trimmed.ends_with(".part") {
+        return Err(EnclaveError::DisallowedFileType);
     }
 
     // Ensure base directory exists
@@ -132,22 +156,40 @@ pub fn resolve_safe_path(base_dir: &Path, file_name: &str) -> Result<PathBuf, En
 }
 
 /// Infer MIME type from file extension
-fn infer_mime(filename: &str) -> String {
+pub fn infer_mime(filename: &str) -> String {
     let lower = filename.to_lowercase();
-    if lower.ends_with(".mp4") {
+    if lower.ends_with(".mp4") || lower.ends_with(".m4v") {
         "video/mp4".to_string()
     } else if lower.ends_with(".webm") {
         "video/webm".to_string()
     } else if lower.ends_with(".mov") {
         "video/quicktime".to_string()
+    } else if lower.ends_with(".mkv") {
+        "video/x-matroska".to_string()
+    } else if lower.ends_with(".avi") {
+        "video/x-msvideo".to_string()
     } else if lower.ends_with(".png") {
         "image/png".to_string()
     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg".to_string()
     } else if lower.ends_with(".gif") {
         "image/gif".to_string()
-    } else if lower.ends_with(".json") {
-        "application/json".to_string()
+    } else if lower.ends_with(".webp") {
+        "image/webp".to_string()
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml".to_string()
+    } else if lower.ends_with(".bmp") {
+        "image/bmp".to_string()
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg".to_string()
+    } else if lower.ends_with(".wav") {
+        "audio/wav".to_string()
+    } else if lower.ends_with(".ogg") || lower.ends_with(".opus") {
+        "audio/ogg".to_string()
+    } else if lower.ends_with(".flac") {
+        "audio/flac".to_string()
+    } else if lower.ends_with(".aac") || lower.ends_with(".m4a") {
+        "audio/aac".to_string()
     } else {
         "application/octet-stream".to_string()
     }
@@ -174,16 +216,18 @@ pub fn list_assets(app: &AppHandle) -> Result<Vec<AssetMetadata>, EnclaveError> 
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_secs());
 
+                let full_path = entry.path().to_string_lossy().to_string();
                 assets.push(AssetMetadata {
                     id: name.to_string(),
                     byte_length: metadata.len(),
                     modified_at,
                     mime_type: infer_mime(name),
+                    path: Some(full_path),
                 });
             }
         }
     }
-    assets.sort_by(|a, b| a.id.to_lowercase().cmp(&b.id.to_lowercase()));
+    assets.sort_by(|a, b| b.modified_at.unwrap_or(0).cmp(&a.modified_at.unwrap_or(0)));
     Ok(assets)
 }
 
@@ -209,6 +253,7 @@ pub fn import_asset(app: &AppHandle, source_path: &Path) -> Result<AssetMetadata
         byte_length: meta.len(),
         modified_at,
         mime_type: infer_mime(raw_name),
+        path: Some(dest_path.to_string_lossy().to_string()),
     })
 }
 
@@ -239,6 +284,7 @@ pub fn save_asset_bytes(app: &AppHandle, id: &str, data: &[u8]) -> Result<AssetM
         byte_length: data.len() as u64,
         modified_at,
         mime_type: infer_mime(id),
+        path: Some(target.to_string_lossy().to_string()),
     })
 }
 
@@ -260,16 +306,22 @@ pub fn get_standalone_asset_path(id: &str) -> Option<PathBuf> {
         }
     }
     if let Ok(appdata) = std::env::var("APPDATA") {
-        let p = PathBuf::from(&appdata).join("ai.rti.runner").join("assets");
-        if let Ok(safe_p) = resolve_safe_path(&p, id) {
-            if safe_p.exists() {
-                return Some(safe_p);
+        for prefix in &["ai.rti.runner", "com.raos.rti.runner", "rti-runner", "rti_runner"] {
+            let p = PathBuf::from(&appdata).join(prefix).join("assets");
+            if let Ok(safe_p) = resolve_safe_path(&p, id) {
+                if safe_p.exists() {
+                    return Some(safe_p);
+                }
             }
         }
-        let p2 = PathBuf::from(&appdata).join("com.raos.rti.runner").join("assets");
-        if let Ok(safe_p2) = resolve_safe_path(&p2, id) {
-            if safe_p2.exists() {
-                return Some(safe_p2);
+    }
+    if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
+        for prefix in &["ai.rti.runner", "com.raos.rti.runner", "rti-runner", "rti_runner"] {
+            let p = PathBuf::from(&localappdata).join(prefix).join("assets");
+            if let Ok(safe_p) = resolve_safe_path(&p, id) {
+                if safe_p.exists() {
+                    return Some(safe_p);
+                }
             }
         }
     }

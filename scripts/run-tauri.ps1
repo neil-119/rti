@@ -9,7 +9,16 @@ bypassing the MSVC linking errors.
 
 .EXAMPLE
 .\scripts\run-tauri.ps1
+.\scripts\run-tauri.ps1 -Headless
+.\scripts\run-tauri.ps1 --headless
 #>
+
+[CmdletBinding()]
+param (
+    [switch]$Headless,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$AdditionalArgs
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -36,5 +45,28 @@ $env:RTI_FIREBASE_PROJECT_ID = "rti-app-f76da"
 $env:RTI_FIREBASE_AUTH_DOMAIN = "rti-app-f76da.firebaseapp.com"
 $env:RTI_FIREBASE_API_KEY = "AIzaSyC2p-g2XzY3Uo6fVWzWKWyMLWjUMJ-kKuk"
 
-Write-Host "Starting Tauri Runner..." -ForegroundColor Cyan
-cargo run --manifest-path runner/src-tauri/Cargo.toml
+$cargoArgs = @("run", "--manifest-path", "runner/src-tauri/Cargo.toml")
+$appArgs = @()
+
+if ($Headless) {
+    $appArgs += "--headless"
+}
+if ($AdditionalArgs) {
+    foreach ($arg in $AdditionalArgs) {
+        if ($arg -eq "--headless" -or $arg -eq "-headless") {
+            if (-not ($appArgs -contains "--headless")) {
+                $appArgs += "--headless"
+            }
+        } else {
+            $appArgs += $arg
+        }
+    }
+}
+
+if ($appArgs.Count -gt 0) {
+    Write-Host "Starting Tauri Runner with arguments: $($appArgs -join ' ')..." -ForegroundColor Cyan
+    cargo @cargoArgs -- @appArgs
+} else {
+    Write-Host "Starting Tauri Runner..." -ForegroundColor Cyan
+    cargo @cargoArgs
+}

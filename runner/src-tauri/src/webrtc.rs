@@ -426,19 +426,34 @@ pub async fn start_signaling_loop(
                                 })
                             }));
                             
+                            #[allow(dead_code)]
+                            struct ActiveUpload {
+                                id: String,
+                                expected_size: u64,
+                                received_size: u64,
+                                temp_path: PathBuf,
+                                target_path: PathBuf,
+                                file: std::fs::File,
+                            }
+                            let active_upload: Arc<tokio::sync::Mutex<Option<ActiveUpload>>> = Arc::new(tokio::sync::Mutex::new(None));
+
                             let app_clone = app.clone();
                             transport.connection.on_data_channel(Box::new(move |d: Arc<RTCDataChannel>| {
                                 let d_clone = Arc::clone(&d);
                                 let app = app_clone.clone();
+                                let active_upload_dc = active_upload.clone();
                                 crate::append_log(Some(&app), "[WebRTC] Remote peer opened DataChannel");
                                 Box::pin(async move {
                                     let d2 = d_clone.clone();
+                                    let active_upload_msg = active_upload_dc.clone();
                                     d_clone.on_message(Box::new(move |msg: DataChannelMessage| {
                                         let app = app.clone();
                                         let d2 = d2.clone();
+                                        let active_upload = active_upload_msg.clone();
                                         Box::pin(async move {
-                                            if let Ok(text) = String::from_utf8(msg.data.to_vec()) {
-                                                crate::append_log(Some(&app), &format!("[WebRTC DC] Request: {}", text));
+                                            if msg.is_string {
+                                                if let Ok(text) = String::from_utf8(msg.data.to_vec()) {
+                                                    crate::append_log(Some(&app), &format!("[WebRTC DC] Request: {}", text));
                                                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                                                     if let Some(action) = json.get("action").and_then(|v| v.as_str()) {
                                                         if action == "list_assets" {
@@ -483,6 +498,79 @@ pub async fn start_signaling_loop(
                                                                     }
                                                                 }
                                                             }
+                                                        } else if action == "upload_start" {
+                                                            if let (Some(id), Some(size)) = (json.get("id").and_then(|v| v.as_str()), json.get("size").and_then(|v| v.as_u64())) {
+                                                                let dir = match crate::enclave::get_assets_dir(&app) {
+                                                                    Ok(d) => d,
+                                                                    Err(e) => {
+                                                                        let _ = d2.send_text(serde_json::json!({ "action": "error", "message": e.to_string() }).to_string()).await;
+                                                                        return;
+                                                                    }
+                                                                };
+                                                                let target_path = match crate::enclave::resolve_safe_path(&dir, id) {
+                                                                    Ok(p) => p,
+                                                                    Err(e) => {
+                                                                        let _ = d2.send_text(serde_json::json!({ "action": "error", "message": e.to_string() }).to_string()).await;
+                                                                        return;
+                                                                    }
+                                                                };
+                                                                let temp_name = format!("{}.part", id);
+                                                                let temp_path = match crate::enclave::resolve_safe_path(&dir, &temp_name) {
+                                                                    Ok(p) => p,
+                                                                    Err(e) => {
+                                                                        let _ = d2.send_text(serde_json::json!({ "action": "error", "message": e.to_string() }).to_string()).await;
+                                                                        return;
+                                                                    }
+                                                                };
+                                                                match std::fs::File::create(&temp_path) {
+                                                                    Ok(f) => {
+                                                                        let mut lock = active_upload.lock().await;
+                                                                        *lock = Some(ActiveUpload {
+                                                                            id: id.to_string(),
+                                                                            expected_size: size,
+                                                                            received_size: 0,
+                                                                            temp_path,
+                                                                            target_path,
+                                                                            file: f,
+                                                                        });
+                                                                        let _ = d2.send_text(serde_json::json!({ "action": "upload_ready", "id": id }).to_string()).await;
+                                                                        crate::append_log(Some(&app), &format!("[WebRTC DC] Chunked upload started: {} ({} bytes)", id, size));
+                                                                    }
+                                                                    Err(e) => {
+                                                                        let _ = d2.send_text(serde_json::json!({ "action": "error", "message": format!("File create error: {}", e) }).to_string()).await;
+                                                                    }
+                                                                }
+                                                            }
+                                                        } else if action == "upload_finish" {
+                                                            if let Some(id) = json.get("id").and_then(|v| v.as_str()) {
+                                                                let mut lock = active_upload.lock().await;
+                                                                if let Some(upload) = lock.take() {
+                                                                    if upload.id == id {
+                                                                        drop(upload.file);
+                                                                        if let Err(e) = std::fs::rename(&upload.temp_path, &upload.target_path) {
+                                                                            let _ = d2.send_text(serde_json::json!({ "action": "error", "message": format!("Rename error: {}", e) }).to_string()).await;
+                                                                        } else {
+                                                                            match crate::enclave::list_assets(&app) {
+                                                                                Ok(assets) => {
+                                                                                    let meta = assets.into_iter().find(|a| a.id == id);
+                                                                                    let resp = serde_json::json!({ "action": "asset_uploaded", "asset": meta, "success": true }).to_string();
+                                                                                    let _ = d2.send_text(resp).await;
+                                                                                    crate::append_log(Some(&app), &format!("[WebRTC DC] Chunked upload finished: {}", id));
+                                                                                }
+                                                                                Err(e) => {
+                                                                                    let _ = d2.send_text(serde_json::json!({ "action": "error", "message": e.to_string() }).to_string()).await;
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        } else if action == "upload_cancel" {
+                                                            let mut lock = active_upload.lock().await;
+                                                            if let Some(upload) = lock.take() {
+                                                                let _ = std::fs::remove_file(&upload.temp_path);
+                                                                crate::append_log(Some(&app), &format!("[WebRTC DC] Upload cancelled: {}", upload.id));
+                                                            }
                                                         } else if action == "upload_asset" {
                                                             if let (Some(id), Some(b64)) = (json.get("id").and_then(|v| v.as_str()), json.get("data_base64").and_then(|v| v.as_str())) {
                                                                 crate::append_log(Some(&app), &format!("[WebRTC DC] Uploading asset: {}", id));
@@ -506,6 +594,15 @@ pub async fn start_signaling_loop(
                                                             }
                                                         }
                                                     }
+                                                }
+                                            }
+                                        } else {
+                                                // Handle binary upload chunk
+                                                let mut lock = active_upload.lock().await;
+                                                if let Some(ref mut upload) = *lock {
+                                                    use std::io::Write;
+                                                    let _ = upload.file.write_all(&msg.data);
+                                                    upload.received_size += msg.data.len() as u64;
                                                 }
                                             }
                                         })
