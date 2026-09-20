@@ -24,7 +24,7 @@
   </nav>
   <div class="sidebar-spacer"></div>
   <div class="plan-mini">
-    <span>Plan</span><strong>2-Runner Unlimited</strong><p>Up to 2 runners</p>
+    <span>Plan</span><strong>Single Unlimited</strong><p>1 active runner</p>
     <a class="button secondary small" href="/settings">Upgrade Plan</a>
   </div>
 </aside>

@@ -4,7 +4,7 @@
 
   const features = [
     'Unlimited local AI generation',
-    'Up to 2 active runners',
+    '1 active runner',
     'Zero cloud hosting required',
   ];
 
@@ -13,10 +13,10 @@
 
 <section class="panel compact-panel plan-panel" aria-labelledby="plan-heading">
   <div class="compact-heading">
-    <div><span class="section-kicker">Current Plan</span><h2 id="plan-heading">2-Runner Unlimited</h2></div>
+    <div><span class="section-kicker">Current Plan</span><h2 id="plan-heading">Single Unlimited</h2></div>
     <span class="plan-pill active-pill">Active</span>
   </div>
-  <p class="plan-copy">Unlimited local AI generation for up to two runners.</p>
+  <p class="plan-copy">Unlimited local AI generation for 1 active runner. Subject to fair-use policy.</p>
   <ul class="feature-list">
     {#each features as feature (feature)}
       <li><Icon name="check" size={16} /><span>{feature}</span></li>

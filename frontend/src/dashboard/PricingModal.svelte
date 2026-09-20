@@ -24,13 +24,13 @@
       <div class="pricing-grid">
         <div class="pricing-card current">
           <div class="card-kicker">Current Plan</div>
-          <h3>2-Runner Unlimited</h3>
+          <h3>Single Unlimited</h3>
           <div class="price">Free</div>
           <p class="solo-dev-note" style="background: transparent; border: none; padding: 0; margin-bottom: 24px;">
-            Unlimited local AI generation for up to two runners and zero hosting cloud.
+            Unlimited local AI generation for 1 active runner. Subject to fair-use policy.
           </p>
           <ul class="features">
-            <li><Icon name="check" size={16} /><span>Up to 2 active runners</span></li>
+            <li><Icon name="check" size={16} /><span>1 active runner</span></li>
             <li><Icon name="check" size={16} /><span>Unlimited local generation</span></li>
             <li><Icon name="check" size={16} /><span>Zero cloud hosting required</span></li>
             <li><Icon name="check" size={16} /><span>BYOK (bring your own keys) for premium models</span></li>

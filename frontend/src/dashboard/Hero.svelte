@@ -34,6 +34,6 @@
   </div>
   <div class="hero-badge">
     <span class="status-dot"></span>
-    <div><strong>2-Runner Unlimited</strong><span>Active up to 2 runners</span></div>
+    <div><strong>Single Unlimited</strong><span>1 active runner</span></div>
   </div>
 </section>

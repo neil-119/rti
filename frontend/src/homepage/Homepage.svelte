@@ -194,12 +194,12 @@
       <div class="choice-card">
         <div class="choice-side local-side">
           <div class="choice-heading">
-            <span class="choice-kicker">2-Runner Unlimited</span>
+            <span class="choice-kicker">Single Unlimited</span>
             <strong>Included</strong>
           </div>
           <h3>Use the hardware you already own.</h3>
           <ul>
-            <li>Up to 2 active runners</li>
+            <li>1 active runner</li>
             <li>Unlimited local generation</li>
             <li>Zero cloud hosting required</li>
             <li>BYOK (bring your own keys) for premium models</li>
