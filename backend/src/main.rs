@@ -31,15 +31,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
     };
     let auth = make_verifier(&config).await?;
-    let (signal_tx, _) = tokio::sync::broadcast::channel(1024);
-    let active_peers = Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new()));
-    let state = AppState {
-        repo,
-        auth,
-        config: config.clone(),
-        signal_tx,
-        active_peers,
-    };
+    let state = AppState::new(repo, auth, config.clone());
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     tracing::info!("rti-backend listening on {}", config.bind_addr);

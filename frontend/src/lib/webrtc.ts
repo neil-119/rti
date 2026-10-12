@@ -144,11 +144,12 @@ function isTransferMetadata(value: unknown): value is TransferMetadata {
   );
 }
 import { PUBLIC_RTI_API_URL } from '$env/static/public';
+import { createRtiApiClient, validateApiUrl } from '$lib/api/rti';
 
 export class RtiWebRtcClient {
   private pc: RTCPeerConnection;
   private dc: RTCDataChannel | null = null;
-  private ws: WebSocket;
+  private ws: WebSocket | null = null;
   private pendingListAssets: ((assets: any[]) => void) | null = null;
   private pendingListReject: ((err: Error) => void) | null = null;
   
@@ -165,39 +166,17 @@ export class RtiWebRtcClient {
   private pendingAssetProgress: ((bytes: number) => void) | null = null;
   private iceCandidatesQueue: any[] = [];
 
-  constructor(tenantId: string, userUid: string, private runnerId: string) {
-    const baseUrl = PUBLIC_RTI_API_URL || 'http://localhost:8081';
-    const wsUrl = baseUrl.replace(/^http/, 'ws') + `/api/v1/signal/ws?room_id=${encodeURIComponent(tenantId)}&peer_id=${encodeURIComponent(userUid)}`;
-    
-    this.ws = new WebSocket(wsUrl);
+  constructor(private tenantId: string, private userUid: string, private runnerId: string) {
     this.pc = new RTCPeerConnection({
       iceServers: [
-        { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }
+        { urls: ['stun:stun.cloudflare.com:3478'] }
       ],
     });
-
-    this.ws.onmessage = async (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.from_peer && msg.from_peer !== this.runnerId) return;
-
-        const msgType = msg.type || msg.kind;
-        const payload = typeof msg.payload === 'string' ? JSON.parse(msg.payload) : msg.payload;
-
-        if (msgType === 'answer') {
-          await this.pc.setRemoteDescription(new RTCSessionDescription(payload));
-        } else if (msgType === 'ice') {
-          await this.pc.addIceCandidate(new RTCIceCandidate(payload));
-        }
-      } catch (e) {
-        console.error('[WebRTC] ws onmessage error:', e);
-      }
-    };
 
     this.pc.onicecandidate = (event) => {
       if (event.candidate) {
         const candidateJson = event.candidate.toJSON();
-        if (this.ws.readyState === WebSocket.OPEN) {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
           this.ws.send(JSON.stringify({
             target_peer: this.runnerId,
             type: 'ice',
@@ -206,6 +185,12 @@ export class RtiWebRtcClient {
         } else {
           this.iceCandidatesQueue.push(candidateJson);
         }
+      }
+    };
+
+    this.pc.onconnectionstatechange = () => {
+      if (this.pc.connectionState === 'failed' || this.pc.connectionState === 'closed') {
+        this.close(`Peer connection state: ${this.pc.connectionState}`);
       }
     };
 
@@ -292,12 +277,61 @@ export class RtiWebRtcClient {
   }
 
   async connect(): Promise<void> {
+    if (this.dc?.readyState === 'open') {
+      return;
+    }
+
+    let ws: WebSocket;
+    try {
+      const api = createRtiApiClient();
+      const { ticket } = await api.createSignalTicket();
+      const baseUrl = validateApiUrl(PUBLIC_RTI_API_URL);
+      const wsUrl = baseUrl.replace(/^http/, 'ws') + `/api/v1/signal/ws?ticket=${encodeURIComponent(ticket)}`;
+
+      ws = new WebSocket(wsUrl);
+      this.ws = ws;
+    } catch (err) {
+      this.close('Failed to initialize signaling connection');
+      throw err;
+    }
+
+    ws.onclose = () => {
+      this.close('Signaling WebSocket closed');
+    };
+    ws.onerror = () => {
+      this.close('Signaling WebSocket error');
+    };
+
+    ws.onmessage = async (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.from_peer && msg.from_peer !== this.runnerId) return;
+
+        const msgType = msg.type || msg.kind;
+        const payload = typeof msg.payload === 'string' ? JSON.parse(msg.payload) : msg.payload;
+
+        if (msgType === 'answer') {
+          await this.pc.setRemoteDescription(new RTCSessionDescription(payload));
+        } else if (msgType === 'ice') {
+          await this.pc.addIceCandidate(new RTCIceCandidate(payload));
+        }
+      } catch (e) {
+        console.error('[WebRTC] ws onmessage error:', e);
+      }
+    };
+
     return new Promise((resolve, reject) => {
+      let settled = false;
       const timeout = setTimeout(() => {
-        reject(new Error(`WebRTC connect timeout (WS: ${this.ws.readyState}, ICE: ${this.pc.iceConnectionState})`));
+        if (settled) return;
+        settled = true;
+        this.close('WebRTC connection timed out');
+        reject(new Error(`WebRTC connect timeout (WS: ${ws.readyState}, ICE: ${this.pc.iceConnectionState})`));
       }, 15000);
       
       const onDataChannelOpen = () => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timeout);
         resolve();
       };
@@ -309,10 +343,19 @@ export class RtiWebRtcClient {
 
       if (this.dc) {
         this.dc.onopen = onDataChannelOpen;
+        this.dc.onclose = () => {
+          this.close('DataChannel closed');
+        };
         this.dc.onerror = (e) => {
           console.error('[WebRTC] DC error:', e);
-          clearTimeout(timeout);
-          reject(new Error('DataChannel error'));
+          if (!settled) {
+            settled = true;
+            clearTimeout(timeout);
+            this.close('DataChannel error');
+            reject(new Error('DataChannel error'));
+          } else {
+            this.close('DataChannel error');
+          }
         };
       }
 
@@ -320,7 +363,7 @@ export class RtiWebRtcClient {
         try {
           const offer = await this.pc.createOffer();
           await this.pc.setLocalDescription(offer);
-          this.ws.send(JSON.stringify({
+          ws.send(JSON.stringify({
             target_peer: this.runnerId,
             type: 'offer',
             payload: offer
@@ -328,27 +371,45 @@ export class RtiWebRtcClient {
           
           while (this.iceCandidatesQueue.length > 0) {
             const cand = this.iceCandidatesQueue.shift();
-            this.ws.send(JSON.stringify({
+            ws.send(JSON.stringify({
               target_peer: this.runnerId,
               type: 'ice',
               payload: cand
             }));
           }
         } catch (err) {
-          clearTimeout(timeout);
-          reject(err);
+          if (!settled) {
+            settled = true;
+            clearTimeout(timeout);
+            this.close('Offer creation failed');
+            reject(err);
+          } else {
+            this.close('Offer creation failed');
+          }
         }
       };
 
-      if (this.ws.readyState === WebSocket.OPEN) {
+      if (ws.readyState === WebSocket.OPEN) {
         void sendOffer();
       } else {
-        this.ws.addEventListener('open', () => {
+        ws.addEventListener('open', () => {
           void sendOffer();
         });
-        this.ws.addEventListener('error', (e) => {
-          clearTimeout(timeout);
-          reject(new Error('Signaling WebSocket error'));
+        ws.addEventListener('error', () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timeout);
+            this.close('Signaling WebSocket error');
+            reject(new Error('Signaling WebSocket error'));
+          }
+        });
+        ws.addEventListener('close', () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timeout);
+            this.close('Signaling WebSocket closed');
+            reject(new Error('Signaling WebSocket closed'));
+          }
         });
       }
     });
@@ -447,12 +508,19 @@ export class RtiWebRtcClient {
           setTimeout(() => rej(new Error('Runner did not acknowledge upload start in time')), 10000);
         });
 
+        const fileBuffer = await file.arrayBuffer();
+        const hashBuffer = await crypto.subtle.digest('SHA-256', fileBuffer);
+        const sha256 = Array.from(new Uint8Array(hashBuffer))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+
         // Step 1: Tell runner to prepare temporary file
         dc.send(
           JSON.stringify({
             action: 'upload_start',
             id: file.name,
             size: file.size,
+            sha256,
           })
         );
 
@@ -510,21 +578,73 @@ export class RtiWebRtcClient {
           JSON.stringify({
             action: 'upload_finish',
             id: file.name,
+            sha256,
           })
         );
       } catch (err) {
+        try {
+          if (dc.readyState === 'open') {
+            dc.send(JSON.stringify({ action: 'upload_cancel', id: file.name }));
+          }
+        } catch {}
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
 
-  close() {
-    this.pendingAssetChunks = [];
-    if (this.dc) {
-      this.dc.close();
+  close(reason?: string) {
+    const err = new Error(reason || 'WebRTC connection closed');
+    if (this.pendingListReject) {
+      this.pendingListReject(err);
+      this.pendingListAssets = null;
+      this.pendingListReject = null;
     }
-    this.pc.close();
-    this.ws.close();
+    if (this.pendingDeleteReject) {
+      this.pendingDeleteReject(err);
+      this.pendingDeleteResolve = null;
+      this.pendingDeleteReject = null;
+    }
+    if (this.pendingUploadReject) {
+      this.pendingUploadReject(err);
+      this.pendingUploadResolve = null;
+      this.pendingUploadReject = null;
+    }
+    if (this.pendingAssetReject) {
+      this.pendingAssetReject(err);
+      this.pendingAssetResolve = null;
+      this.pendingAssetReject = null;
+    }
+    this.pendingAssetChunks = [];
+
+    // Detach all listeners before closing to prevent re-entrant callbacks
+    if (this.dc) {
+      this.dc.onopen = null;
+      this.dc.onclose = null;
+      this.dc.onerror = null;
+      this.dc.onmessage = null;
+      try {
+        this.dc.close();
+      } catch {}
+      this.dc = null;
+    }
+
+    this.pc.onicecandidate = null;
+    this.pc.ondatachannel = null;
+    this.pc.onconnectionstatechange = null;
+    try {
+      this.pc.close();
+    } catch {}
+
+    if (this.ws) {
+      this.ws.onopen = null;
+      this.ws.onclose = null;
+      this.ws.onerror = null;
+      this.ws.onmessage = null;
+      try {
+        this.ws.close();
+      } catch {}
+      this.ws = null;
+    }
   }
 }
 

@@ -1,14 +1,16 @@
 <script lang="ts">
   import { fade } from 'svelte/transition';
   import Icon from '$lib/components/Icon.svelte';
-  import { sessionState } from '$lib/auth/session.svelte';
+  import { sessionState, supporterState } from '$lib/auth/session.svelte';
   import { authState, logout } from '$lib/auth/firebase.svelte';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
+  import PricingModal from '../../dashboard/PricingModal.svelte';
 
   let displayName = $derived(authState.user?.displayName || authState.user?.email?.split('@')[0] || 'User');
 
   let open = $state(false);
+  let showSupportModal = $state(false);
 
   function toggle() {
     open = !open;
@@ -21,6 +23,7 @@
   async function handleSignOut() {
     close();
     try {
+      supporterState.reset();
       await logout();
       goto(resolve('/login'));
     } catch (err) {
@@ -30,8 +33,12 @@
 </script>
 
 <div class="account-menu-container">
-  <button class="account-button" type="button" aria-label="Open account menu" aria-expanded={open} onclick={toggle}>
-    <span>{displayName}</span><Icon name="chevron" size={15} />
+  <button class="account-button {supporterState.isSupporter ? 'is-supporter' : ''}" type="button" aria-label="Open account menu" aria-expanded={open} onclick={toggle}>
+    <span>{displayName}</span>
+    {#if supporterState.isSupporter}
+      <span class="supporter-pill" title="Local preview only (Patreon verification not connected)"><Icon name="crown" size={12} /> Supporter (Preview)</span>
+    {/if}
+    <Icon name="chevron" size={15} />
   </button>
 
   {#if open}
@@ -41,8 +48,26 @@
       <div class="account-menu">
         <div class="account-menu-header">
           <span class="account-name">{displayName}</span>
+          {#if supporterState.isSupporter}
+            <div class="supporter-badge-card">
+              <Icon name="crown" size={15} />
+              <div>
+                <strong>Supporter Badge Preview</strong>
+                <p>Local preview only (Patreon verification not connected)</p>
+              </div>
+            </div>
+          {/if}
         </div>
         <div class="account-menu-items">
+          <button class="account-menu-item" type="button" onclick={() => { close(); showSupportModal = true; }}>
+            <Icon name="heart" size={16} />
+            <span>{supporterState.isSupporter ? 'Supporter Perks & Discord' : 'Support on Patreon'}</span>
+          </button>
+          <button class="account-menu-item" type="button" onclick={() => supporterState.toggle()}>
+            <Icon name="crown" size={16} />
+            <span>{supporterState.isSupporter ? 'Simulate Standard User' : 'Simulate Patreon Supporter'}</span>
+          </button>
+          <div class="dropdown-divider"></div>
           <button class="account-menu-item" type="button" onclick={handleSignOut}>
             <Icon name="close" size={16} />
             <span>Sign out</span>
@@ -52,6 +77,8 @@
     </div>
   {/if}
 </div>
+
+<PricingModal open={showSupportModal} onClose={() => showSupportModal = false} />
 
 <style>
   .account-menu-container {
@@ -132,5 +159,48 @@
   .account-menu-item:hover {
     background: rgba(255, 255, 255, 0.06);
     color: #fff;
+  }
+  .is-supporter {
+    border-color: rgba(234, 179, 8, 0.4);
+    background: rgba(234, 179, 8, 0.08);
+  }
+  .supporter-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    background: linear-gradient(135deg, rgba(234, 179, 8, 0.25), rgba(249, 115, 22, 0.25));
+    border: 1px solid rgba(234, 179, 8, 0.5);
+    border-radius: 10px;
+    color: #fde047;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+  }
+  .supporter-badge-card {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    padding: 8px 10px;
+    background: linear-gradient(135deg, rgba(234, 179, 8, 0.15), rgba(249, 115, 22, 0.15));
+    border: 1px solid rgba(234, 179, 8, 0.3);
+    border-radius: 8px;
+    color: #fef08a;
+  }
+  .supporter-badge-card strong {
+    display: block;
+    font-size: 11px;
+    color: #fef08a;
+  }
+  .supporter-badge-card p {
+    margin: 0;
+    font-size: 10px;
+    color: rgba(254, 240, 138, 0.8);
+  }
+  .dropdown-divider {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.07);
+    margin: 4px 0;
   }
 </style>

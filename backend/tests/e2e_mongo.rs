@@ -125,11 +125,7 @@ async fn mongo_e2e_full_crud_runner_flow() {
             .await
             .expect("MongoRepository::connect failed"),
     );
-    let state = AppState {
-        repo: repo.clone(),
-        auth: make_verifier(&config).await.unwrap(),
-        config,
-    };
+    let auth_verifier = make_verifier(&config).await.unwrap(); let state = AppState::new(repo.clone(), auth_verifier, config);
     let app = router(state);
 
     let tenant_a = "tenant-a";

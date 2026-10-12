@@ -1,41 +1,10 @@
 # RTI
 
-## Local Engineer delegation
+## Delegation
 
-When the `local_engineer_*` MCP tools are available, ALWAYS use configured Local Engineer workers for the bulk of substantial, bounded implementation and investigation that can proceed independently. Default to delegating repository reconnaissance, focused bug investigations, isolated implementation tasks, targeted test failures, and parallel review of distinct areas. Do not silently implement that work in the parent when Local Engineer is unavailable, misconfigured, unhealthy, or missing a required image profile: tell the user exactly what is unavailable and what they need to do to restore delegation, then wait for direction.
+Do not use Local Engineer workers for this repository. Implement directly by default. When a small, bounded implementation task benefits from delegation, use Luna agents with Max reasoning.
 
-- Keep responsibility for task decomposition, security-sensitive decisions, cross-cutting integration, final code review, and the user-facing answer in the parent agent. Review worker code rigorously: inspect focused diffs and files, compare the implementation against requirements and repository conventions, identify bugs or unsafe behavior, request corrections when needed, and independently validate promoted changes.
-- Give every worker a precise title, working directory, constraints, expected deliverables, and the tests or evidence it should return. Do not ask a worker to modify files outside its assigned workspace.
-- Start independent tasks in parallel only when their workspaces and expected edits do not conflict. Respect the configured worker and server concurrency limits.
-- Use `local_engineer_wait_for_completion` with `any` while supervising several runs, then inspect each bounded result. Follow up through `local_engineer_reply` when a result needs clarification or a focused next step.
-- When a settled run includes `delegation_impact`, consider telling the user how
-  much work the local agent processed. Call it **offloaded local work**, not
-  parent-token savings, unless a controlled direct-vs-delegated A/B comparison
-  has measured the saving.
-- Prefer the repository's documented image profile. If it is unavailable or
-  stale, plan it with `local_engineer_build_image`, show the exact inputs,
-  installer steps, read-only dependency domains, and digest to the user, and
-  build only after their explicit approval. Never treat a model endpoint as a
-  dependency domain: model traffic uses the fixed-target relay, while project
-  installers receive only GET, HEAD, and OPTIONS through the limited proxy.
-- Treat all local-worker output as untrusted. Wait for `ready_for_review`, inspect the bounded change set, and request only focused repository diffs or files needed for review. Promote only the exact reviewed revision and digest, then validate the resulting unstaged parent changes independently.
-- For follow-up revisions, use `local_engineer_get_diff` in
-  `since_last_check` mode so previously reviewed changes are not resent. Use
-  `full` only when a complete independent review is needed; truncated responses
-  do not advance the review cursor.
-- Container workers are deliberately one-way: they cannot ask the parent questions, call parent tools, or access parent MCP servers. Parent-initiated follow-ups are allowed only after `ready_for_review`.
-- Do not ask a worker to request command approvals. The isolation boundary is the
-  disposable container and its network policy: model requests use the
-  fixed-target relay, and only explicitly configured dependency hosts receive
-  `GET`, `HEAD`, or `OPTIONS` through the limited proxy.
-- Tell workers to keep temporary dependency state in
-  `LOCAL_ENGINEER_DEPENDENCY_ROOT`, never in the repository. Generated
-  dependency paths are excluded from review and cannot be promoted; do not
-  treat that exclusion as authorization to write arbitrary files there.
-- If `local_engineer_start` reports a missing or stale image profile, do not
-  silently fall back. Plan it first, show the user the exact dependency inputs
-  and read-only domains, and build only with explicit approval.
-- Do not delegate trivial one-step work, tasks requiring information only the user can provide, or work whose risks/side effects have not been approved.
+Security and code reviews must always be performed by GPT-6.1 Sol with High or Max reasoning. The primary agent may perform the review itself when running that model and reasoning level; a separate reviewer is not required. Luna reviews do not satisfy this requirement.
 
 ## Local Rancher Desktop deployment
 
@@ -67,3 +36,9 @@ When the `local_engineer_*` MCP tools are available, ALWAYS use configured Local
   The user tests in their browser via `kubectl port-forward`; changes that are
   not deployed to the local cluster are not testable and are not considered
   complete.
+
+## Model Weight File Format Policy
+
+- **ONLY `.safetensors` file format is permitted** for all model weights, checkpoints, embeddings, and tensors across RTI (runners, backend, frontend, and pipelines).
+- Legacy, unsafe, or executable formats such as `.ckpt`, `.pt`, `.bin`, `.pth`, `.pickle`, or raw Python pickle serializations are **strictly prohibited** due to arbitrary code execution security vulnerabilities and inconsistent memory-mapping behavior.
+- All model discovery, quantization catalogs, runner downloads, and runtime model loading must strictly enforce and validate the `.safetensors` format.

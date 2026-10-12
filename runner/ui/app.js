@@ -229,33 +229,12 @@ function playAsset(asset) {
   if (!card) return;
 
   const type = getMediaType(asset.id);
-  const url = "http://127.0.0.1:13338/assets/" + encodeURIComponent(asset.id);
   title.textContent = (type === 'image' ? "🖼️ Image: " : type === 'audio' ? "🎵 Audio: " : "🎬 Video: ") + asset.id;
 
   if (video) { video.pause(); video.src = ""; video.style.display = "none"; }
   if (audio) { audio.pause(); audio.src = ""; audio.style.display = "none"; }
   if (imgContainer) { imgContainer.style.display = "none"; }
   if (img) { img.src = ""; }
-
-  if (type === 'image') {
-    if (img && imgContainer) {
-      img.src = url;
-      imgContainer.style.display = "block";
-    }
-  } else if (type === 'audio') {
-    if (audio) {
-      audio.src = url;
-      audio.style.display = "block";
-      audio.load();
-      audio.play().catch(() => {});
-    }
-    if (video) {
-      video.src = url;
-      video.style.display = "block";
-      video.load();
-      video.play().catch(() => {});
-    }
-  }
 
   const pathContainer = document.getElementById("preview-path-container");
   const pathText = document.getElementById("preview-path-text");
@@ -446,6 +425,248 @@ async function refreshLogs() {
   }
 }
 
+// --- Hardware and Models Management ---
+let cachedSpecs = null;
+let cachedCatalog = null;
+let activeModalityFilter = "all";
+
+async function refreshHardware() {
+  let specs = null;
+  if (invoke) {
+    try {
+      specs = await invoke("get_system_info");
+    } catch (e) {
+      console.warn("Tauri invoke get_system_info failed:", e);
+    }
+  }
+
+  if (specs) {
+    cachedSpecs = specs;
+    const gpuEl = document.getElementById("hw-gpu");
+    const vramEl = document.getElementById("hw-vram");
+    const cpuEl = document.getElementById("hw-cpu");
+    const coresEl = document.getElementById("hw-cores");
+    const ramEl = document.getElementById("hw-ram");
+    const diskEl = document.getElementById("hw-disk");
+    const autoGpuEl = document.getElementById("auto-gpu-label");
+
+    if (gpuEl) gpuEl.textContent = specs.gpu_name;
+    if (vramEl) vramEl.textContent = specs.gpu_vram_formatted;
+    if (cpuEl) cpuEl.textContent = specs.cpu_name;
+    if (coresEl) coresEl.textContent = `${specs.cpu_cores} Cores available`;
+    if (ramEl) ramEl.textContent = specs.ram_formatted;
+    if (diskEl) diskEl.textContent = specs.disk_formatted;
+    if (autoGpuEl) autoGpuEl.textContent = `${specs.gpu_name} (${specs.gpu_vram_formatted})`;
+  }
+}
+
+async function refreshModels() {
+  let catalog = null;
+  if (invoke) {
+    try {
+      catalog = await invoke("get_model_catalog");
+    } catch (e) {
+      console.warn("Tauri invoke get_model_catalog failed:", e);
+    }
+  }
+
+  if (catalog) {
+    cachedCatalog = catalog;
+    renderModelCatalog(catalog);
+  }
+}
+
+function renderModelCatalog(catalog) {
+  const container = document.getElementById("models-list");
+  if (!container) return;
+
+  const poolCoordText = document.getElementById("pool-coordination-text");
+  if (poolCoordText && catalog.pool_summary) {
+    poolCoordText.textContent = catalog.pool_summary;
+  }
+
+  container.innerHTML = "";
+
+  const filteredModels = catalog.models.filter(m => {
+    if (activeModalityFilter === "all") return true;
+    return m.modality.toLowerCase() === activeModalityFilter.toLowerCase();
+  });
+
+  if (filteredModels.length === 0) {
+    container.innerHTML = `<div class="assets-empty" style="padding: 24px;"><p>No models found for modality: ${activeModalityFilter}</p></div>`;
+    return;
+  }
+
+  filteredModels.forEach(model => {
+    const card = document.createElement("div");
+    card.className = "model-card";
+    card.style = "padding: 18px; background: #0c101c; border: 1px solid #232d44; border-radius: 12px;";
+
+    const header = document.createElement("div");
+    header.style = "display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 12px;";
+    header.innerHTML = `
+      <div>
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <h3 style="margin: 0; font-size: 16px; color: #fff;">${model.name}</h3>
+          <span style="font-size: 11px; padding: 2px 7px; border-radius: 6px; font-weight: 700; background: #1e2844; color: #91a9ff;">${model.modality}</span>
+        </div>
+        <span style="font-size: 12px; color: #8da4d8;">By ${model.author}</span>
+      </div>
+      <span style="font-size: 11px; color: #64748b;">${model.quants.length} Quants</span>
+    `;
+
+    const desc = document.createElement("p");
+    desc.style = "margin: 0 0 14px 0; font-size: 12px; line-height: 1.45; color: #9aa4be;";
+    desc.textContent = model.description;
+
+    const quantsContainer = document.createElement("div");
+    quantsContainer.style = "display: flex; flex-direction: column; gap: 10px;";
+
+    model.quants.forEach(q => {
+      const row = document.createElement("div");
+      row.style = `display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; background: #070a14; border: 1px solid ${q.is_compatible ? "rgba(82, 229, 141, 0.2)" : "rgba(239, 68, 68, 0.2)"}; border-radius: 8px; flex-wrap: wrap; gap: 8px;`;
+
+      const info = document.createElement("div");
+      info.style = "display: flex; flex-direction: column; gap: 2px;";
+      info.innerHTML = `
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <strong style="color: #fff; font-size: 13px;">${q.precision}</strong>
+          <span style="font-size: 11px; font-family: monospace; color: #a5b4fc; background: rgba(99, 102, 241, 0.15); padding: 1px 6px; border-radius: 4px;">${q.filename}</span>
+          ${q.recommended_for === "parallelism" ? '<span style="font-size: 10px; background: rgba(56, 189, 248, 0.2); color: #38bdf8; padding: 1px 6px; border-radius: 4px; font-weight: 700;">⚡ Best for Parallelism</span>' : ""}
+          ${q.recommended_for === "quality" ? '<span style="font-size: 10px; background: rgba(245, 158, 11, 0.2); color: #f59e0b; padding: 1px 6px; border-radius: 4px; font-weight: 700;">🎨 Best for Quality</span>' : ""}
+        </div>
+        <div style="font-size: 11px; color: #8da4d8;">
+          Size: <strong>${q.size_gb.toFixed(1)} GB</strong> · Min VRAM Required: <strong>${q.min_vram_gb.toFixed(0)} GB</strong>
+        </div>
+      `;
+
+      const actions = document.createElement("div");
+      actions.style = "display: flex; align-items: center; gap: 8px;";
+
+      // Compatibility Badge
+      const badge = document.createElement("span");
+      badge.style = `font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px; ${
+        q.is_compatible
+          ? "background: rgba(82, 229, 141, 0.15); color: #52e58d; border: 1px solid rgba(82, 229, 141, 0.3);"
+          : "background: rgba(239, 68, 68, 0.15); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.3);"
+      }`;
+      badge.textContent = q.is_compatible ? "✓ Compatible" : `Requires ${q.min_vram_gb.toFixed(0)} GB VRAM`;
+      actions.appendChild(badge);
+
+      // Download Button
+      const btn = document.createElement("button");
+      btn.type = "button";
+      if (q.is_downloaded) {
+        btn.className = "btn-secondary btn-sm";
+        btn.style = "background: rgba(82, 229, 141, 0.2); border-color: rgba(82, 229, 141, 0.4); color: #52e58d; cursor: default;";
+        btn.textContent = "✓ Downloaded";
+        btn.disabled = true;
+      } else if (!q.is_compatible) {
+        btn.className = "btn-secondary btn-sm";
+        btn.style = "opacity: 0.5; cursor: not-allowed;";
+        btn.textContent = "Insufficient VRAM";
+        btn.disabled = true;
+      } else {
+        btn.className = "btn-secondary btn-sm";
+        btn.style = "opacity: 0.7; cursor: not-allowed;";
+        btn.textContent = "Recommendation Only (Acquisition Coming Soon)";
+        btn.disabled = true;
+      }
+      actions.appendChild(btn);
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      quantsContainer.appendChild(row);
+    });
+
+    card.appendChild(header);
+    card.appendChild(desc);
+    card.appendChild(quantsContainer);
+    container.appendChild(card);
+  });
+}
+
+async function downloadModel(modelId, quantId, buttonEl) {
+  alert("Direct model acquisition is not currently available in this release. Models are shown for hardware compatibility planning only.");
+}
+
+async function applyAutoMode(strategy) {
+  const resultBox = document.getElementById("auto-mode-result-box");
+  const badge = document.getElementById("current-auto-mode-badge");
+  if (!resultBox) return;
+
+  resultBox.style.display = "block";
+  resultBox.innerHTML = `<div class="spinner" style="display: inline-block; margin-right: 8px;"></div> Analyzing hardware and calculating optimal weights...`;
+
+  try {
+    let rec = null;
+    if (invoke) {
+      rec = await invoke("get_auto_recommendations", { strategy });
+    }
+    if (!rec) {
+      resultBox.innerHTML = `<span style="color: #94a3b8; font-size: 13px;">Auto-recommendations require desktop Tauri runtime connectivity.</span>`;
+      return;
+    }
+
+    if (badge) {
+      badge.textContent = `Auto: ${strategy === "quality" ? "Quality" : "Parallelism"} (Recommendation Only)`;
+      badge.style.background = strategy === "quality" ? "rgba(245, 158, 11, 0.2)" : "rgba(56, 189, 248, 0.2)";
+      badge.style.color = strategy === "quality" ? "#fbbf24" : "#38bdf8";
+    }
+
+    let html = `
+      <strong style="color: #fff; font-size: 14px; display: block; margin-bottom: 4px;">✓ ${rec.title} (Recommendation Only)</strong>
+      <p style="margin: 0 0 10px 0; font-size: 12px; color: #94a3b8; line-height: 1.4;">${rec.description}</p>
+      <div style="font-size: 12px; margin-bottom: 8px;">Total VRAM Allocation: <strong>${rec.total_vram_required_gb} GB</strong></div>
+      <div style="display: flex; flex-direction: column; gap: 4px;">
+    `;
+
+    for (const m of rec.selected_models) {
+      html += `
+        <div style="display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; background: #070a14; border-radius: 6px; font-size: 12px;">
+          <span><strong>${m.model_name}</strong> · ${m.filename}</span>
+          <span style="color: #52e58d;">${m.size_gb.toFixed(1)} GB</span>
+        </div>
+      `;
+    }
+
+    html += `</div>`;
+    resultBox.innerHTML = html;
+  } catch (err) {
+    resultBox.innerHTML = `<span style="color: #ef4444;">Error calculating auto mode: ${err}</span>`;
+  }
+}
+
+// Modality filter buttons
+document.querySelectorAll(".modality-filter-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".modality-filter-btn").forEach(b => {
+      b.classList.remove("active");
+      b.style.background = "";
+      b.style.color = "";
+    });
+    btn.classList.add("active");
+    btn.style.background = "#38bdf8";
+    btn.style.color = "#000";
+    activeModalityFilter = btn.getAttribute("data-filter") || "all";
+    if (cachedCatalog) {
+      renderModelCatalog(cachedCatalog);
+    }
+  });
+});
+
+document.getElementById("btn-auto-parallelism")?.addEventListener("click", () => {
+  applyAutoMode("parallelism");
+});
+
+document.getElementById("btn-auto-quality")?.addEventListener("click", () => {
+  applyAutoMode("quality");
+});
+
+document.getElementById("refresh-models-btn")?.addEventListener("click", () => {
+  refreshModels();
+});
+
 // Tab switching
 document.querySelectorAll(".tab").forEach(tab => {
   tab.addEventListener("click", () => {
@@ -459,12 +680,19 @@ document.querySelectorAll(".tab").forEach(tab => {
       refreshLogs();
     } else if (targetId === "tab-assets") {
       refreshAssets();
+    } else if (targetId === "tab-status") {
+      refreshHardware();
+    } else if (targetId === "tab-models") {
+      refreshHardware();
+      refreshModels();
     }
   });
 });
 
 window.addEventListener("load", () => {
   refresh();
+  refreshHardware();
+  refreshModels();
   refreshLogs();
   setInterval(refreshLogs, 1500);
   setInterval(refresh, 3000);

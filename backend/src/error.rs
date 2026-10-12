@@ -15,6 +15,8 @@ pub enum ApiError {
     Forbidden(String),
     #[error("bad request: {0}")]
     BadRequest(String),
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -33,6 +35,7 @@ impl IntoResponse for ApiError {
             ApiError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ApiError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let (error, message) = match &self {
@@ -41,6 +44,7 @@ impl IntoResponse for ApiError {
             ApiError::Unauthorized(m) => ("unauthorized", m.clone()),
             ApiError::Forbidden(m) => ("forbidden", m.clone()),
             ApiError::BadRequest(m) => ("bad_request", m.clone()),
+            ApiError::TooManyRequests(m) => ("too_many_requests", m.clone()),
             ApiError::Internal(m) => {
                 tracing::error!(error = %m, "internal API error");
                 ("internal", "internal server error".to_string())

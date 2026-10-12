@@ -67,7 +67,7 @@ async fn test_state(config: Config) -> AppState {
         .await;
 
     let auth = make_verifier(&config).await.unwrap();
-    AppState { repo, auth, config }
+    AppState::new(repo, auth, config)
 }
 
 fn auth_bearer(tenant: &str) -> String {

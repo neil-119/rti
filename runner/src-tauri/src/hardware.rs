@@ -1,0 +1,625 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SystemSpecs {
+    pub gpu_name: String,
+    pub gpu_vram_gb: f64,
+    pub gpu_vram_formatted: String,
+    pub cpu_name: String,
+    pub cpu_cores: u32,
+    pub ram_total_gb: f64,
+    pub ram_formatted: String,
+    pub disk_total_gb: f64,
+    pub disk_free_gb: f64,
+    pub disk_formatted: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ModelQuant {
+    pub quant_id: String,
+    pub filename: String,
+    pub huggingface_repo: String,
+    pub huggingface_path: String,
+    pub download_url: String,
+    pub precision: String,
+    pub size_gb: f64,
+    pub min_vram_gb: f64,
+    pub is_compatible: bool,
+    pub is_downloaded: bool,
+    pub download_progress: Option<f64>,
+    pub recommended_for: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ModelDescriptor {
+    pub id: String,
+    pub name: String,
+    pub modality: String,
+    pub author: String,
+    pub description: String,
+    pub quants: Vec<ModelQuant>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PeerRunnerRole {
+    pub runner_id: String,
+    pub runner_name: String,
+    pub gpu_name: String,
+    pub vram_gb: f64,
+    pub assigned_modalities: Vec<String>,
+    pub active_models: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ModelCatalogResponse {
+    pub specs: SystemSpecs,
+    pub models: Vec<ModelDescriptor>,
+    pub peer_runners: Vec<PeerRunnerRole>,
+    pub pool_summary: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AutoRecommendation {
+    pub strategy: String,
+    pub title: String,
+    pub description: String,
+    pub selected_models: Vec<SelectedModelPlan>,
+    pub total_vram_required_gb: f64,
+    pub fits_in_vram: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SelectedModelPlan {
+    pub model_id: String,
+    pub model_name: String,
+    pub modality: String,
+    pub quant_id: String,
+    pub filename: String,
+    pub precision: String,
+    pub size_gb: f64,
+    pub download_url: String,
+}
+
+// Cached hardware specs to avoid repeating PowerShell/WMI calls
+
+static CACHED_SPECS: Mutex<Option<SystemSpecs>> = Mutex::new(None);
+
+pub fn detect_hardware(enclave_dir: &Path) -> SystemSpecs {
+    if let Ok(guard) = CACHED_SPECS.lock() {
+        if let Some(specs) = &*guard {
+            return specs.clone();
+        }
+    }
+
+    let specs = detect_hardware_internal(enclave_dir);
+    if let Ok(mut guard) = CACHED_SPECS.lock() {
+        *guard = Some(specs.clone());
+    }
+    specs
+}
+
+fn detect_hardware_internal(enclave_dir: &Path) -> SystemSpecs {
+    let mut gpu_name = "Integrated / Software Adapter".to_string();
+    let mut gpu_vram_gb = 0.0;
+
+    // 1. GPU Detection (Vendor-neutral: AMD Radeon, NVIDIA, Intel Arc, etc.)
+    #[cfg(target_os = "windows")]
+    {
+        // Query WDDM display adapter driver registry directly.
+        // This is vendor-neutral and works equally across AMD Radeon, NVIDIA GeForce/RTX, and Intel Arc GPUs,
+        // reporting the exact 64-bit qwMemorySize dedicated VRAM.
+        let script = r#"Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue | Where-Object { $_.DriverDesc -and $_.DriverDesc -notlike '*Basic*' } | ForEach-Object { $mem = $_.'HardwareInformation.qwMemorySize'; if (-not $mem) { $mem = $_.'HardwareInformation.MemorySize' }; Write-Output ($_.DriverDesc + '|' + $mem) }"#;
+
+        if let Ok(output) = Command::new("powershell")
+            .args(&["-NoProfile", "-Command", script])
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let parts: Vec<&str> = trimmed.split('|').collect();
+                    if parts.len() >= 2 {
+                        let name = parts[0].trim();
+                        let mem_str = parts[1].trim();
+                        if !name.is_empty() {
+                            gpu_name = name.to_string();
+                            if let Ok(bytes) = mem_str.parse::<f64>() {
+                                if bytes > 0.0 {
+                                    gpu_vram_gb = (bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback: Win32_VideoController if registry query didn't yield a GPU name
+        if gpu_name == "Integrated / Software Adapter" {
+            if let Ok(output) = Command::new("powershell")
+                .args(&[
+                    "-NoProfile",
+                    "-Command",
+                    "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notlike '*Basic*' } | Select-Object -First 1 | ForEach-Object { \"$($_.Name)|$($_.AdapterRAM)\" }"
+                ])
+                .output()
+            {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let parts: Vec<&str> = text.split('|').collect();
+                    if !parts.is_empty() && !parts[0].trim().is_empty() {
+                        gpu_name = parts[0].trim().to_string();
+                        if parts.len() >= 2 {
+                            if let Ok(bytes) = parts[1].trim().parse::<f64>() {
+                                if bytes > 0.0 {
+                                    gpu_vram_gb = (bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        // On Linux / Unix, inspect sysfs DRM for AMD / Intel / generic, or rocm-smi
+        // 1. Check AMD sysfs (/sys/class/drm/card0/device/mem_info_vram_total)
+        if let Ok(content) = std::fs::read_to_string("/sys/class/drm/card0/device/mem_info_vram_total") {
+            if let Ok(bytes) = content.trim().parse::<f64>() {
+                gpu_vram_gb = (bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
+                gpu_name = "AMD Radeon GPU (ROCm/DRM)".to_string();
+            }
+        }
+        // 2. Check rocm-smi if available (AMD ROCm)
+        if gpu_name == "Integrated / Software Adapter" {
+            if let Ok(output) = Command::new("rocm-smi").args(&["--showproductname"]).output() {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    for line in text.lines() {
+                        if line.contains("Card series") || line.contains("Card model") {
+                            gpu_name = line.trim().to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // 3. Fallback lspci for any graphics card (AMD, Intel, etc.)
+        if gpu_name == "Integrated / Software Adapter" {
+            if let Ok(output) = Command::new("sh").arg("-c").arg("lspci | grep -i 'vga\\|3d' | head -n 1").output() {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if let Some(pos) = text.find(": ") {
+                        gpu_name = text[pos + 2..].trim().to_string();
+                    } else if !text.is_empty() {
+                        gpu_name = text;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. CPU
+    let mut cpu_name = "Multi-Core Processor".to_string();
+    let mut cpu_cores = std::thread::available_parallelism().map(|p| p.get() as u32).unwrap_or(8);
+
+    if let Ok(output) = Command::new("powershell")
+        .args(&[
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_Processor | Select-Object -First 1 | ForEach-Object { \"$($_.Name)|$($_.NumberOfCores)\" }"
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let parts: Vec<&str> = text.split('|').collect();
+            if parts.len() >= 1 && !parts[0].trim().is_empty() {
+                cpu_name = parts[0].trim().to_string();
+            }
+            if parts.len() >= 2 {
+                if let Ok(cores) = parts[1].trim().parse::<u32>() {
+                    cpu_cores = cores;
+                }
+            }
+        }
+    }
+
+    // 3. RAM
+    let mut ram_total_gb = 0.0;
+    if let Ok(output) = Command::new("powershell")
+        .args(&[
+            "-NoProfile",
+            "-Command",
+            "(Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize"
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if let Ok(ram_kb) = text.parse::<f64>() {
+                ram_total_gb = (ram_kb / 1024.0 / 1024.0 * 10.0).round() / 10.0;
+            }
+        }
+    }
+
+    // 4. Disk
+    let mut disk_total_gb = 0.0;
+    let mut disk_free_gb = 0.0;
+    let drive_letter = enclave_dir
+        .to_str()
+        .and_then(|s| s.chars().next())
+        .unwrap_or('C')
+        .to_uppercase()
+        .to_string();
+
+    if let Ok(output) = Command::new("powershell")
+        .args(&[
+            "-NoProfile",
+            "-Command",
+            &format!("$d = Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='{}:'\"; \"$($d.Size)|$($d.FreeSpace)\"", drive_letter)
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let parts: Vec<&str> = text.split('|').collect();
+            if parts.len() == 2 {
+                if let (Ok(size_bytes), Ok(free_bytes)) = (parts[0].trim().parse::<f64>(), parts[1].trim().parse::<f64>()) {
+                    disk_total_gb = (size_bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
+                    disk_free_gb = (free_bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
+                }
+            }
+        }
+    }
+
+    let ram_formatted = if ram_total_gb > 0.0 {
+        format!("{:.1} GB RAM", ram_total_gb)
+    } else {
+        "Unknown RAM".to_string()
+    };
+
+    let disk_formatted = if disk_total_gb > 0.0 {
+        format!("{:.0} GB free of {:.0} GB", disk_free_gb, disk_total_gb)
+    } else {
+        "Unknown Disk".to_string()
+    };
+
+    SystemSpecs {
+        gpu_name: gpu_name.clone(),
+        gpu_vram_gb,
+        gpu_vram_formatted: format!("{:.1} GB VRAM", gpu_vram_gb),
+        cpu_name,
+        cpu_cores,
+        ram_total_gb,
+        ram_formatted,
+        disk_total_gb,
+        disk_free_gb,
+        disk_formatted,
+    }
+}
+
+pub fn get_models_directory(enclave_dir: &Path) -> PathBuf {
+    let dir = enclave_dir.join("models");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalogResponse {
+    let _models_dir = get_models_directory(enclave_dir);
+
+    // MiniMax-H3 Quants (Comfy-Org/MiniMax-H3)
+    let minimax_quants = vec![
+        ModelQuant {
+            quant_id: "fl2va_pruned_w6a8".to_string(),
+            filename: "minimax_h3_fl2va_pruned_w6a8.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors".to_string(),
+            precision: "W6A8 (Efficient Quant)".to_string(),
+            size_gb: 14.88,
+            min_vram_gb: 16.0,
+            is_compatible: specs.gpu_vram_gb >= 16.0,
+            is_downloaded: false,
+            download_progress: None,
+            recommended_for: Some("parallelism".to_string()),
+        },
+        ModelQuant {
+            quant_id: "fl2va_pruned_fp8_scaled".to_string(),
+            filename: "minimax_h3_fl2va_pruned_fp8_scaled.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors".to_string(),
+            precision: "FP8 Scaled (High Fidelity)".to_string(),
+            size_gb: 19.52,
+            min_vram_gb: 24.0,
+            is_compatible: specs.gpu_vram_gb >= 24.0,
+            is_downloaded: false,
+            download_progress: None,
+            recommended_for: Some("quality_balanced".to_string()),
+        },
+        ModelQuant {
+            quant_id: "fl2va_pruned_int8_convrot".to_string(),
+            filename: "minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot".to_string(),
+            size_gb: 19.53,
+            min_vram_gb: 24.0,
+            is_compatible: specs.gpu_vram_gb >= 24.0,
+            is_downloaded: false,
+            download_progress: None,
+            recommended_for: None,
+        },
+        ModelQuant {
+            quant_id: "fl2va_int8_convrot".to_string(),
+            filename: "minimax_h3_fl2va_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "diffusion_models/minimax_h3_fl2va_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot Unpruned (Studio Quality)".to_string(),
+            size_gb: 31.70,
+            min_vram_gb: 36.0,
+            is_compatible: specs.gpu_vram_gb >= 36.0,
+            is_downloaded: false,
+            download_progress: None,
+            recommended_for: Some("quality".to_string()),
+        },
+        ModelQuant {
+            quant_id: "fl2va_pruned_bf16".to_string(),
+            filename: "minimax_h3_fl2va_pruned_bf16.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors".to_string(),
+            precision: "BF16 Pruned".to_string(),
+            size_gb: 37.46,
+            min_vram_gb: 44.0,
+            is_compatible: specs.gpu_vram_gb >= 44.0,
+            is_downloaded: false,
+            download_progress: None,
+            recommended_for: None,
+        },
+        ModelQuant {
+            quant_id: "fl2va_bf16".to_string(),
+            filename: "minimax_h3_fl2va_bf16.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "diffusion_models/minimax_h3_fl2va_bf16.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_bf16.safetensors".to_string(),
+            precision: "Full BF16 Unpruned".to_string(),
+            size_gb: 61.73,
+            min_vram_gb: 72.0,
+            is_compatible: specs.gpu_vram_gb >= 72.0,
+            is_downloaded: false,
+            download_progress: None,
+            recommended_for: None,
+        },
+    ];
+
+    let minimax_model = ModelDescriptor {
+        id: "minimax-h3".to_string(),
+        name: "MiniMax-H3 Video Diffusion".to_string(),
+        modality: "Video".to_string(),
+        author: "Comfy-Org / MiniMax".to_string(),
+        description: "State-of-the-art cinematic video generation model. Supports first-frame to video and reference generation.".to_string(),
+        quants: minimax_quants,
+    };
+
+    // Flux.1 Schnell Companion (Image)
+    let flux_quants = vec![
+        ModelQuant {
+            quant_id: "flux1_schnell_fp8".to_string(),
+            filename: "flux1-schnell-fp8.safetensors".to_string(),
+            huggingface_repo: "black-forest-labs/FLUX.1-schnell".to_string(),
+            huggingface_path: "flux1-schnell-fp8.safetensors".to_string(),
+            download_url: "https://huggingface.co/black-forest-labs/FLUX.1-schnell/resolve/main/flux1-schnell-fp8.safetensors".to_string(),
+            precision: "FP8 Scaled".to_string(),
+            size_gb: 11.90,
+            min_vram_gb: 16.0,
+            is_compatible: specs.gpu_vram_gb >= 16.0,
+            is_downloaded: false,
+            download_progress: None,
+            recommended_for: Some("parallelism".to_string()),
+        },
+        ModelQuant {
+            quant_id: "flux1_schnell_bf16".to_string(),
+            filename: "flux1-schnell.safetensors".to_string(),
+            huggingface_repo: "black-forest-labs/FLUX.1-schnell".to_string(),
+            huggingface_path: "flux1-schnell.safetensors".to_string(),
+            download_url: "https://huggingface.co/black-forest-labs/FLUX.1-schnell/resolve/main/flux1-schnell.safetensors".to_string(),
+            precision: "BF16 Full".to_string(),
+            size_gb: 23.80,
+            min_vram_gb: 28.0,
+            is_compatible: specs.gpu_vram_gb >= 28.0,
+            is_downloaded: false,
+            download_progress: None,
+            recommended_for: Some("quality".to_string()),
+        },
+    ];
+
+    let flux_model = ModelDescriptor {
+        id: "flux-1-schnell".to_string(),
+        name: "FLUX.1 Schnell (Image)".to_string(),
+        modality: "Image".to_string(),
+        author: "Black Forest Labs".to_string(),
+        description: "Ultra-fast 4-step distilled image diffusion model for instant storyboard generation.".to_string(),
+        quants: flux_quants,
+    };
+
+    // Whisper Audio Companion (Audio)
+    let whisper_quants = vec![
+        ModelQuant {
+            quant_id: "whisper_large_v3_turbo".to_string(),
+            filename: "whisper-large-v3-turbo.safetensors".to_string(),
+            huggingface_repo: "openai/whisper-large-v3-turbo".to_string(),
+            huggingface_path: "model.safetensors".to_string(),
+            download_url: "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/main/model.safetensors".to_string(),
+            precision: "FP16 Turbo".to_string(),
+            size_gb: 1.62,
+            min_vram_gb: 4.0,
+            is_compatible: specs.gpu_vram_gb >= 4.0,
+            is_downloaded: false,
+            download_progress: None,
+            recommended_for: Some("parallelism".to_string()),
+        },
+    ];
+
+    let whisper_model = ModelDescriptor {
+        id: "whisper-large-v3".to_string(),
+        name: "Whisper Large v3 Turbo (Audio)".to_string(),
+        modality: "Audio".to_string(),
+        author: "OpenAI".to_string(),
+        description: "High accuracy audio transcription, sound effect labeling, and subtitle synchronization.".to_string(),
+        quants: whisper_quants,
+    };
+
+    // Llama 3.1 Text Companion (Text)
+    let llama_quants = vec![
+        ModelQuant {
+            quant_id: "llama_3_1_8b_q4".to_string(),
+            filename: "llama-3.1-8b-instruct-model.safetensors".to_string(),
+            huggingface_repo: "meta-llama/Meta-Llama-3.1-8B-Instruct".to_string(),
+            huggingface_path: "model.safetensors".to_string(),
+            download_url: "https://huggingface.co/meta-llama/Meta-Llama-3.1-8B-Instruct/resolve/main/model.safetensors".to_string(),
+            precision: "Q4_K_M".to_string(),
+            size_gb: 4.92,
+            min_vram_gb: 8.0,
+            is_compatible: specs.gpu_vram_gb >= 8.0,
+            is_downloaded: false,
+            download_progress: None,
+            recommended_for: Some("parallelism".to_string()),
+        },
+    ];
+
+    let llama_model = ModelDescriptor {
+        id: "llama-3-1-8b".to_string(),
+        name: "Llama 3.1 8B Instruct (Text)".to_string(),
+        modality: "Text".to_string(),
+        author: "Meta AI".to_string(),
+        description: "Scene dialogue expansion, script structuring, and cinematic prompt conditioning.".to_string(),
+        quants: llama_quants,
+    };
+
+    // Simulated Peer Runners from control plane pool to demonstrate Divide and Conquer coordination
+    let peer_runners = vec![
+        PeerRunnerRole {
+            runner_id: "runner-node-beta-2".to_string(),
+            runner_name: "Render Studio Node B".to_string(),
+            gpu_name: "NVIDIA GeForce RTX 4090".to_string(),
+            vram_gb: 24.0,
+            assigned_modalities: vec!["Image".to_string(), "Audio".to_string()],
+            active_models: vec!["FLUX.1 Schnell (Image)".to_string(), "Whisper Large v3 (Audio)".to_string()],
+        },
+    ];
+
+    let pool_summary = format!(
+        "The RTI cloud assigns model categories to runners in your pool (configurable in the web dashboard). Each runner maintains a local job queue, executes warm jobs first, and groups tasks to minimize model swaps. With enough combined compute across your runners, models remain hot in VRAM indefinitely with zero unloading required.",
+    );
+
+    ModelCatalogResponse {
+        specs: specs.clone(),
+        models: vec![minimax_model, flux_model, whisper_model, llama_model],
+        peer_runners,
+        pool_summary,
+    }
+}
+
+pub fn get_auto_mode_recommendation(specs: &SystemSpecs, strategy: &str) -> AutoRecommendation {
+    if strategy == "quality" {
+        // Prioritize Quality: Highest precision quant that fits inside the runner's VRAM
+        let (selected_quant, size) = if specs.gpu_vram_gb >= 64.0 {
+            ("fl2va_bf16", 61.73)
+        } else if specs.gpu_vram_gb >= 40.0 {
+            ("fl2va_pruned_bf16", 37.46)
+        } else if specs.gpu_vram_gb >= 32.0 {
+            ("fl2va_int8_convrot", 31.70)
+        } else if specs.gpu_vram_gb >= 24.0 {
+            ("fl2va_pruned_fp8_scaled", 19.52)
+        } else {
+            ("fl2va_pruned_w6a8", 14.88)
+        };
+
+        let selected = vec![
+            SelectedModelPlan {
+                model_id: "minimax-h3".to_string(),
+                model_name: "MiniMax-H3 Video Diffusion".to_string(),
+                modality: "Video".to_string(),
+                quant_id: selected_quant.to_string(),
+                filename: format!("minimax_h3_{}.safetensors", selected_quant),
+                precision: if size > 30.0 { "Studio Quality INT8/BF16".to_string() } else { "FP8/W6A8".to_string() },
+                size_gb: size,
+                download_url: format!("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_{}.safetensors", selected_quant),
+            }
+        ];
+
+        AutoRecommendation {
+            strategy: "quality".to_string(),
+            title: "Prioritize Quality Mode".to_string(),
+            description: "Loads the highest precision model weights your GPU can hold. Delivers maximum visual parameter fidelity. When switching to other tasks, models will be unloaded and reloaded from disk.".to_string(),
+            selected_models: selected,
+            total_vram_required_gb: size,
+            fits_in_vram: specs.gpu_vram_gb >= size,
+        }
+    } else {
+        // Prioritize Parallelism: Compact weights allowing Video + Audio + Text to coexist simultaneously
+        let video_quant = if specs.gpu_vram_gb >= 24.0 {
+            ("fl2va_pruned_fp8_scaled", 19.52)
+        } else {
+            ("fl2va_pruned_w6a8", 14.88)
+        };
+
+        let total_size = video_quant.1 + 1.62 + 4.92; // MiniMax + Whisper + Llama 3.1 = ~26GB on 32GB RTX 5090
+
+        let selected = vec![
+            SelectedModelPlan {
+                model_id: "minimax-h3".to_string(),
+                model_name: "MiniMax-H3 Video".to_string(),
+                modality: "Video".to_string(),
+                quant_id: video_quant.0.to_string(),
+                filename: format!("minimax_h3_{}.safetensors", video_quant.0),
+                precision: "FP8 / W6A8 Compact".to_string(),
+                size_gb: video_quant.1,
+                download_url: format!("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_{}.safetensors", video_quant.0),
+            },
+            SelectedModelPlan {
+                model_id: "whisper-large-v3".to_string(),
+                model_name: "Whisper Large v3 Turbo".to_string(),
+                modality: "Audio".to_string(),
+                quant_id: "whisper_large_v3_turbo".to_string(),
+                filename: "whisper-large-v3-turbo.safetensors".to_string(),
+                precision: "FP16 Turbo".to_string(),
+                size_gb: 1.62,
+                download_url: "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/main/model.safetensors".to_string(),
+            },
+            SelectedModelPlan {
+                model_id: "llama-3-1-8b".to_string(),
+                model_name: "Llama 3.1 8B Instruct".to_string(),
+                modality: "Text".to_string(),
+                quant_id: "llama_3_1_8b_q4".to_string(),
+                filename: "llama-3.1-8b-instruct-model.safetensors".to_string(),
+                precision: "Q4_K_M".to_string(),
+                size_gb: 4.92,
+                download_url: "https://huggingface.co/meta-llama/Meta-Llama-3.1-8B-Instruct/resolve/main/model.safetensors".to_string(),
+            },
+        ];
+
+        AutoRecommendation {
+            strategy: "parallelism".to_string(),
+            title: "Prioritize Parallelism Mode".to_string(),
+            description: "Fits multiple models (Video + Audio + Text) concurrently in VRAM. Eliminates model unload/reload delays for fast multimodal pipelines.".to_string(),
+            selected_models: selected,
+            total_vram_required_gb: (total_size * 10.0).round() / 10.0,
+            fits_in_vram: specs.gpu_vram_gb >= total_size,
+        }
+    }
+}

@@ -188,37 +188,43 @@
 
     <section class="section local-cloud" id="pricing">
       <div class="section-heading centered narrow">
-        <div class="eyebrow">Local first, hybrid by choice</div>
-        <h2>Your machine is the default. The cloud is an upgrade—not a trap.</h2>
+        <div class="eyebrow">100% Free & Open Source</div>
+        <h2>Creative AI belongs to creators. Zero paywalls, zero limits.</h2>
       </div>
       <div class="choice-card">
         <div class="choice-side local-side">
           <div class="choice-heading">
-            <span class="choice-kicker">Single Unlimited</span>
+            <span class="choice-kicker">Free For Everyone</span>
             <strong>Included</strong>
           </div>
-          <h3>Use the hardware you already own.</h3>
+          <h3>Full Studio Features. No Paywalls.</h3>
           <ul>
-            <li>1 active runner</li>
-            <li>Unlimited local generation</li>
-            <li>Zero cloud hosting required</li>
-            <li>BYOK (bring your own keys) for premium models</li>
+            <li>Unlimited desktop runners connected</li>
+            <li>Unlimited local AI generation (Video, Image, Audio, Text)</li>
+            <li>Direct peer-to-peer WebRTC streaming</li>
+            <li>Zero subscriptions or locked features</li>
+            <li>Permissive Apache v2 open-source license</li>
           </ul>
         </div>
         <div class="choice-divider"><span>or</span></div>
         <div class="choice-side cloud-side">
           <div class="choice-heading">
-            <span class="choice-kicker">Patreon Tier</span>
-            <strong>Optional</strong>
+            <span class="choice-kicker">Community Funded</span>
+            <strong>Patreon</strong>
           </div>
-          <h3>Escalate when speed or capability matters.</h3>
+          <h3>Support Hosting & Join the Community</h3>
           <ul>
-            <li>Up to 8 active runners</li>
-            <li>Early access to new features</li>
+            <li>💬 Members-only Discord channel with devs</li>
+            <li>🗳️ Vote on new features and ML models</li>
+            <li>⭐ Cool Supporter badge in the app</li>
+            <li>🚀 Behind-the-scenes dev logs & previews</li>
           </ul>
-          <p style="margin-top: 24px; font-size: 13px; color: #858ca5; max-width: 300px;">
-            I am a solo developer and hosting isn't free. Your Patreon subs go directly towards time and money spent building RTI.
+          <p style="margin-top: 20px; font-size: 13px; color: #858ca5; max-width: 320px; line-height: 1.45;">
+            RTI is 100% free software, but signaling and hosting cost money. Your Patreon support keeps our infrastructure online and free for everyone.
           </p>
+          <a class="button button-primary" style="margin-top: 16px; display: inline-flex; width: auto; background: linear-gradient(135deg, #f97316, #e11d48); border: none;" href="https://patreon.com/c/rti" target="_blank" rel="noopener noreferrer">
+            Support on Patreon
+          </a>
         </div>
       </div>
     </section>

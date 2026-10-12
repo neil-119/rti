@@ -6,13 +6,14 @@ pub mod gateway;
 pub mod model;
 pub mod transport;
 pub mod webrtc;
+pub mod hardware;
+pub mod session_lifecycle;
 
-#[cfg(feature = "desktop")]
 use std::sync::Arc;
 
+use auth::FirebaseTokenProvider;
 #[cfg(feature = "desktop")]
-use auth::{FirebaseTokenProvider, TokenProvider};
-#[cfg(feature = "desktop")]
+use auth::TokenProvider;
 use config::RunnerConfig;
 #[cfg(feature = "desktop")]
 use gateway::HttpControlPlane;
@@ -20,15 +21,15 @@ use gateway::HttpControlPlane;
 use model::{RunnerMessageRequest, RunnerMessageResponse};
 #[cfg(feature = "desktop")]
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "desktop")]
 use tokio::sync::Mutex;
+use control::CancellationToken;
 #[cfg(feature = "desktop")]
-use control::{poll_until_cancelled, CancellationToken};
-#[cfg(feature = "desktop")]
-#[cfg(feature = "desktop")]
-use std::path::Path;
+use control::poll_until_cancelled;
+use session_lifecycle::SessionLifecycle;
 #[cfg(feature = "desktop")]
 use tauri::{Emitter, Manager};
+#[cfg(feature = "desktop")]
+use std::path::Path;
 
 #[cfg(feature = "desktop")]
 static LOG_BUFFER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -56,70 +57,244 @@ async fn get_logs() -> Result<Vec<String>, String> {
     Ok(logs)
 }
 
-#[cfg(feature = "desktop")]
+pub trait SessionStore: Send + Sync {
+    fn load_session(&self) -> Result<Option<String>, String>;
+    fn save_session(&self, data: &str) -> Result<(), String>;
+    fn clear_session(&self) -> Result<(), String>;
+}
+
+pub struct KeyringSessionStore;
+
+impl SessionStore for KeyringSessionStore {
+    fn load_session(&self) -> Result<Option<String>, String> {
+        match keyring::Entry::new("rti_runner", "session") {
+            Ok(entry) => match entry.get_password() {
+                Ok(data) => Ok(Some(data)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            },
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn save_session(&self, data: &str) -> Result<(), String> {
+        let entry = keyring::Entry::new("rti_runner", "session").map_err(|e| e.to_string())?;
+        entry.set_password(data).map_err(|e| e.to_string())
+    }
+
+    fn clear_session(&self) -> Result<(), String> {
+        match keyring::Entry::new("rti_runner", "session") {
+            Ok(entry) => match entry.delete_credential() {
+                Ok(()) => Ok(()),
+                Err(keyring::Error::NoEntry) => Ok(()),
+                Err(e) => Err(e.to_string()),
+            },
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct MockSessionStore {
+    pub stored: std::sync::Mutex<Option<String>>,
+    pub fail_saves: std::sync::atomic::AtomicBool,
+    pub fail_clears: std::sync::atomic::AtomicBool,
+}
+
+impl MockSessionStore {
+    pub fn new(initial: Option<String>) -> Self {
+        Self {
+            stored: std::sync::Mutex::new(initial),
+            fail_saves: std::sync::atomic::AtomicBool::new(false),
+            fail_clears: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl SessionStore for MockSessionStore {
+    fn load_session(&self) -> Result<Option<String>, String> {
+        Ok(self.stored.lock().unwrap().clone())
+    }
+
+    fn save_session(&self, data: &str) -> Result<(), String> {
+        if self.fail_saves.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Mock session save error".to_string());
+        }
+        *self.stored.lock().unwrap() = Some(data.to_string());
+        Ok(())
+    }
+
+    fn clear_session(&self) -> Result<(), String> {
+        if self.fail_clears.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Mock session clear error".to_string());
+        }
+        *self.stored.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     config: Option<RunnerConfig>,
     config_error: Option<String>,
     token_provider: Option<Arc<FirebaseTokenProvider>>,
-    control_cancel: Arc<Mutex<Option<CancellationToken>>>,
     tenant_id: Arc<Mutex<Option<String>>>,
     runner_id: Arc<Mutex<Option<String>>>,
     runner_name: Arc<Mutex<Option<String>>>,
+    owner_uid: Arc<Mutex<Option<String>>>,
+    pub session_store: Arc<dyn SessionStore>,
+    pub lifecycle: SessionLifecycle,
 }
 
-#[cfg(feature = "desktop")]
 impl AppState {
+    pub fn new_with_store(
+        config: Option<RunnerConfig>,
+        token_provider: Option<Arc<FirebaseTokenProvider>>,
+        session_store: Arc<dyn SessionStore>,
+    ) -> Self {
+        let mut session_tenant = config.as_ref().and_then(|c| c.tenant_id.clone());
+        let mut session_runner = config.as_ref().and_then(|c| c.runner_id.clone());
+        let mut session_runner_name = None;
+        let mut session_owner_uid = None;
+
+        if let Ok(Some(data)) = session_store.load_session() {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&data) {
+                if let Some(t) = json.get("tenant_id").and_then(|v| v.as_str()) {
+                    session_tenant = Some(t.to_string());
+                }
+                if let Some(r) = json.get("runner_id").and_then(|v| v.as_str()) {
+                    session_runner = Some(r.to_string());
+                }
+                if let Some(n) = json.get("runner_name").and_then(|v| v.as_str()) {
+                    session_runner_name = Some(n.to_string());
+                }
+                if let Some(u) = json.get("owner_uid").and_then(|v| v.as_str()) {
+                    session_owner_uid = Some(u.to_string());
+                }
+            }
+        }
+
+        if session_runner_name.is_none() {
+            let default_name = std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "Desktop Runner".to_string());
+            session_runner_name = Some(default_name);
+        }
+
+        Self {
+            tenant_id: Arc::new(Mutex::new(session_tenant)),
+            runner_id: Arc::new(Mutex::new(session_runner)),
+            runner_name: Arc::new(Mutex::new(session_runner_name)),
+            owner_uid: Arc::new(Mutex::new(session_owner_uid)),
+            config,
+            config_error: None,
+            token_provider,
+            session_store,
+            lifecycle: SessionLifecycle::new(1),
+        }
+    }
+
     fn from_environment() -> Self {
         match RunnerConfig::from_env() {
             Ok(config) => {
                 let provider = Arc::new(FirebaseTokenProvider::new(&config));
-                let mut session_tenant = config.tenant_id.clone();
-                let mut session_runner = config.runner_id.clone();
-                let mut session_runner_name = None;
-                if let Ok(entry) = keyring::Entry::new("rti_runner", "session") {
-                    if let Ok(data) = entry.get_password() {
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&data) {
-                            if let Some(t) = json.get("tenant_id").and_then(|v| v.as_str()) {
-                                session_tenant = Some(t.to_string());
-                            }
-                            if let Some(r) = json.get("runner_id").and_then(|v| v.as_str()) {
-                                session_runner = Some(r.to_string());
-                            }
-                            if let Some(n) = json.get("runner_name").and_then(|v| v.as_str()) {
-                                session_runner_name = Some(n.to_string());
-                            }
-                        }
-                    }
-                }
-
-                if session_runner_name.is_none() {
-                    let default_name = std::env::var("COMPUTERNAME")
-                        .or_else(|_| std::env::var("HOSTNAME"))
-                        .unwrap_or_else(|_| "Desktop Runner".to_string());
-                    session_runner_name = Some(default_name);
-                }
-                
-                Self {
-                    tenant_id: Arc::new(Mutex::new(session_tenant)),
-                    runner_id: Arc::new(Mutex::new(session_runner)),
-                    runner_name: Arc::new(Mutex::new(session_runner_name)),
-                    config: Some(config),
-                    config_error: None,
-                    token_provider: Some(provider),
-                    control_cancel: Arc::new(Mutex::new(None)),
-                }
+                Self::new_with_store(Some(config), Some(provider), Arc::new(KeyringSessionStore))
             }
-            Err(error) => Self {
-                config: None,
-                config_error: Some(error.to_string()),
-                token_provider: None,
-                control_cancel: Arc::new(Mutex::new(None)),
-                tenant_id: Arc::new(Mutex::new(None)),
-                runner_id: Arc::new(Mutex::new(None)),
-                runner_name: Arc::new(Mutex::new(None)),
-            },
+            Err(error) => {
+                let mut state = Self::new_with_store(None, None, Arc::new(KeyringSessionStore));
+                state.config_error = Some(error.to_string());
+                state
+            }
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StagedSessionCommit {
+    pub tenant_id: String,
+    pub runner_id: String,
+    pub runner_name: String,
+    pub owner_uid: String,
+    pub id_token: String,
+    pub refresh_token: String,
+}
+
+pub async fn commit_staged_session(
+    state: &AppState,
+    provider: Arc<FirebaseTokenProvider>,
+    lease: session_lifecycle::SessionLease,
+    staged: StagedSessionCommit,
+) -> Result<CancellationToken, String> {
+    let state_commit = state.clone();
+    let provider_commit = provider.clone();
+
+    let commit_res = state.lifecycle.commit_login(lease, |_epoch| async move {
+        provider_commit
+            .validate_and_persist_credentials(&staged.id_token, &staged.refresh_token, &staged.owner_uid)
+            .await
+            .map_err(|e| format!("Failed to validate and persist runner credentials: {}", e))?;
+
+        let session_data = serde_json::json!({
+            "tenant_id": staged.tenant_id,
+            "runner_id": staged.runner_id,
+            "runner_name": staged.runner_name,
+            "owner_uid": staged.owner_uid,
+        }).to_string();
+
+        if let Err(save_err) = state_commit.session_store.save_session(&session_data) {
+            // Roll back credentials if session store save fails so orphaned credentials don't remain authenticated
+            let mut err_msg = format!("Failed to save session data: {}", save_err);
+            if let Err(rollback_err) = provider_commit.logout().await {
+                err_msg.push_str(&format!("; credential rollback also failed: {}", rollback_err));
+            }
+            return Err(err_msg);
+        }
+
+        *state_commit.tenant_id.lock().await = Some(staged.tenant_id);
+        *state_commit.runner_id.lock().await = Some(staged.runner_id);
+        *state_commit.runner_name.lock().await = Some(staged.runner_name);
+        *state_commit.owner_uid.lock().await = Some(staged.owner_uid);
+
+        Ok::<(), String>(())
+    }).await;
+
+    let (_, control_token) = commit_res.map_err(|e| format!("Session commit failed: {}", e))?;
+    Ok(control_token)
+}
+
+pub async fn cleanup_session_data_under_guard(state: &AppState) -> Result<(), String> {
+    let mut errors = Vec::new();
+
+    if let Some(provider) = &state.token_provider {
+        if let Err(e) = provider.logout().await {
+            errors.push(format!("Keyring credential cleanup failed: {}", e));
+        }
+    }
+    if let Err(e) = state.session_store.clear_session() {
+        errors.push(format!("Session store cleanup failed: {}", e));
+    }
+
+    *state.tenant_id.lock().await = None;
+    *state.runner_id.lock().await = None;
+    *state.runner_name.lock().await = None;
+    *state.owner_uid.lock().await = None;
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Persistent logout was incomplete: {}", errors.join("; ")))
+    }
+}
+
+pub async fn logout_state(state: &AppState) -> Result<(), String> {
+    let state_clone = state.clone();
+    let res = state.lifecycle.invalidate_and_logout(|_new_epoch| async move {
+        cleanup_session_data_under_guard(&state_clone).await
+    }).await;
+    match res {
+        Ok(_) => Ok(()),
+        Err(session_lifecycle::SessionLifecycleError::Execution(e)) => Err(e),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -144,7 +319,7 @@ async fn status(state: tauri::State<'_, AppState>) -> Result<StatusView, String>
     if let Some(provider) = &state.token_provider {
         authenticated = provider.is_authenticated().await;
     }
-    
+
     let tenant_id = state.tenant_id.lock().await.clone();
     let runner_id = state.runner_id.lock().await.clone();
     let runner_name = state.runner_name.lock().await.clone();
@@ -168,6 +343,7 @@ async fn status(state: tauri::State<'_, AppState>) -> Result<StatusView, String>
 #[cfg(feature = "desktop")]
 #[derive(Deserialize)]
 struct SessionResponse {
+    uid: String,
     memberships: Vec<MembershipResponse>,
 }
 
@@ -192,11 +368,19 @@ struct RunnerModel {
 }
 
 #[cfg(feature = "desktop")]
-async fn bootstrap_session(state: &AppState, provider: &FirebaseTokenProvider) -> Result<(), String> {
+async fn bootstrap_session(
+    state: &AppState,
+    provider: &FirebaseTokenProvider,
+    expected_user_uid: Option<&str>,
+    expected_epoch: u64,
+) -> Result<(), String> {
     let token = provider.fresh_token().await.map_err(|e| e.to_string())?;
     let config = state.config.as_ref().unwrap();
-    let client = reqwest::Client::new();
-    
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+
     // Get Session
     let session_url = format!("{}/auth/session", config.backend_url.as_str().trim_end_matches('/'));
     let session_resp = client.get(&session_url)
@@ -206,11 +390,17 @@ async fn bootstrap_session(state: &AppState, provider: &FirebaseTokenProvider) -
         return Err("Failed to fetch session".to_string());
     }
     let session: SessionResponse = session_resp.json().await.map_err(|e| e.to_string())?;
+    if let Some(exp_uid) = expected_user_uid {
+        if session.uid != exp_uid {
+            return Err(format!("Identity binding violation: session UID {} does not match exchange UID {}", session.uid, exp_uid));
+        }
+    }
     if session.memberships.is_empty() {
         return Err("User has no memberships".to_string());
     }
     let tenant_id = session.memberships[0].tenant_id.clone();
-    
+    let owner_uid = session.uid.clone();
+
     let default_hostname = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "Desktop Runner".to_string());
@@ -242,7 +432,7 @@ async fn bootstrap_session(state: &AppState, provider: &FirebaseTokenProvider) -
             .header("Authorization", format!("Bearer {}", token))
             .header("x-rti-tenant-id", &tenant_id)
             .send().await;
-        
+
         if let Ok(resp) = list_resp {
             if resp.status().is_success() {
                 if let Ok(runners) = resp.json::<Vec<RunnerModel>>().await {
@@ -271,7 +461,7 @@ async fn bootstrap_session(state: &AppState, provider: &FirebaseTokenProvider) -
                 .header("x-rti-tenant-id", &tenant_id)
                 .json(&serde_json::json!({ "name": runner_name }))
                 .send().await.map_err(|e| e.to_string())?;
-            
+
             if !register_resp.status().is_success() {
                 return Err(format!("Failed to register runner: {}", register_resp.status()));
             }
@@ -280,15 +470,28 @@ async fn bootstrap_session(state: &AppState, provider: &FirebaseTokenProvider) -
         }
     };
 
-    // Store in keyring
-    let session_data = serde_json::json!({ "tenant_id": tenant_id, "runner_id": runner_id, "runner_name": runner_name }).to_string();
-    if let Ok(entry) = keyring::Entry::new("rti_runner", "session") {
-        let _ = entry.set_password(&session_data);
-    }
-    
-    *state.tenant_id.lock().await = Some(tenant_id);
-    *state.runner_id.lock().await = Some(runner_id);
-    *state.runner_name.lock().await = Some(runner_name);
+    // Session epoch transaction guard: execute persistence and memory update under the lifecycle lock
+    let state_guard = state.clone();
+    let s_tenant = tenant_id.clone();
+    let s_runner = runner_id.clone();
+    let s_name = runner_name.clone();
+    let s_owner = owner_uid.clone();
+    state.lifecycle.execute_guarded_update(expected_epoch, |_ep| async move {
+        let session_data = serde_json::json!({
+            "tenant_id": s_tenant,
+            "runner_id": s_runner,
+            "runner_name": s_name,
+            "owner_uid": s_owner,
+        }).to_string();
+        state_guard.session_store.save_session(&session_data)
+            .map_err(|e| format!("Failed to save session: {}", e))?;
+
+        *state_guard.tenant_id.lock().await = Some(s_tenant);
+        *state_guard.runner_id.lock().await = Some(s_runner);
+        *state_guard.runner_name.lock().await = Some(s_name);
+        *state_guard.owner_uid.lock().await = Some(s_owner);
+        Ok::<(), String>(())
+    }).await.map_err(|e| format!("Application session invalidated during bootstrap; aborting commit: {}", e))?;
 
     Ok(())
 }
@@ -300,17 +503,28 @@ async fn set_runner_name(state: tauri::State<'_, AppState>, name: String) -> Res
     if trimmed.is_empty() {
         return Err("Runner name cannot be empty".to_string());
     }
-    *state.runner_name.lock().await = Some(trimmed.clone());
-    
-    let runner_id_opt = state.runner_id.lock().await.clone();
-    let tenant_id_opt = state.tenant_id.lock().await.clone();
-    let config_opt = state.config.clone();
-    let provider_opt = state.token_provider.clone();
+    let state_inner = state.inner().clone();
+    let snapshot_res = state.lifecycle.snapshot_active(|_epoch| async move {
+        let runner_id = state_inner.runner_id.lock().await.clone();
+        let tenant_id = state_inner.tenant_id.lock().await.clone();
+        let owner_uid = state_inner.owner_uid.lock().await.clone();
+        let config = state_inner.config.clone();
+        let provider = state_inner.token_provider.clone();
+        Ok::<_, String>((runner_id, tenant_id, owner_uid, config, provider))
+    }).await;
+
+    let (run_epoch, (runner_id_opt, tenant_id_opt, owner_uid_opt, config_opt, provider_opt)) = match snapshot_res {
+        Ok(data) => data,
+        Err(e) => return Err(format!("Cannot update runner name during pending login: {}", e)),
+    };
 
     if let (Some(runner_id), Some(tenant_id), Some(config), Some(provider)) = (runner_id_opt, tenant_id_opt, config_opt, provider_opt) {
         if provider.is_authenticated().await {
             if let Ok(token) = provider.fresh_token().await {
-                let client = reqwest::Client::new();
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(15))
+                    .build()
+                    .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
                 let patch_url = format!("{}/runners/{}", config.backend_url.as_str().trim_end_matches('/'), runner_id);
                 let resp = client.patch(&patch_url)
                     .header("Authorization", format!("Bearer {}", token))
@@ -322,13 +536,40 @@ async fn set_runner_name(state: tauri::State<'_, AppState>, name: String) -> Res
                 if !resp.status().is_success() {
                     return Err(format!("Failed to update runner name: {}", resp.status()));
                 }
-                // Update keyring
-                let session_data = serde_json::json!({ "tenant_id": tenant_id, "runner_id": runner_id, "runner_name": trimmed }).to_string();
-                if let Ok(entry) = keyring::Entry::new("rti_runner", "session") {
-                    let _ = entry.set_password(&session_data);
-                }
+
+                // Guard persistence against session invalidation during network wait under the lifecycle lock
+                let state_guard = state.inner().clone();
+                let s_tenant = tenant_id.clone();
+                let s_runner = runner_id.clone();
+                let s_name = trimmed.clone();
+                let s_owner = owner_uid_opt.clone();
+                state.lifecycle.execute_guarded_update(run_epoch, |_ep| async move {
+                    *state_guard.runner_name.lock().await = Some(s_name.clone());
+                    let session_data = serde_json::json!({
+                        "tenant_id": s_tenant,
+                        "runner_id": s_runner,
+                        "runner_name": s_name,
+                        "owner_uid": s_owner,
+                    }).to_string();
+                    let _ = state_guard.session_store.save_session(&session_data);
+                    Ok::<(), String>(())
+                }).await.map_err(|_| "Session changed while updating runner name".to_string())?;
             }
+        } else {
+            let state_guard = state.inner().clone();
+            let s_name = trimmed.clone();
+            state.lifecycle.execute_guarded_update(run_epoch, |_ep| async move {
+                *state_guard.runner_name.lock().await = Some(s_name);
+                Ok::<(), String>(())
+            }).await.map_err(|_| "Session changed while updating runner name".to_string())?;
         }
+    } else {
+        let state_guard = state.inner().clone();
+        let s_name = trimmed.clone();
+        state.lifecycle.execute_guarded_update(run_epoch, |_ep| async move {
+            *state_guard.runner_name.lock().await = Some(s_name);
+            Ok::<(), String>(())
+        }).await.map_err(|_| "Session changed while updating runner name".to_string())?;
     }
     Ok(())
 }
@@ -386,12 +627,36 @@ pub async fn login_via_browser_internal(state: &AppState, app: Option<&tauri::Ap
     use tokio::net::TcpListener;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    // Obtain login lease and cancellation token at very flow entry before binding listener or launching browser
+    let (lease, cancel_token) = state.lifecycle.begin_login().await;
+
     let listener = match TcpListener::bind("127.0.0.1:13337").await {
         Ok(l) => l,
         Err(e) => return Err(format!("Could not bind auth callback port 13337: {}", e)),
     };
-    
-    let url = "http://localhost:8080/login?runner_callback=http://127.0.0.1:13337/callback";
+
+    // Generate PKCE code_verifier (32 cryptographically random bytes, base64url encoded without padding: 43 chars)
+    let verifier_bytes = [uuid::Uuid::new_v4().as_bytes().to_vec(), uuid::Uuid::new_v4().as_bytes().to_vec()].concat();
+    use base64::Engine;
+    let code_verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&verifier_bytes);
+    use sha2::{Digest, Sha256};
+    let challenge_hash = Sha256::digest(code_verifier.as_bytes());
+    let code_challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge_hash);
+    let expected_state = format!("st_{}", uuid::Uuid::new_v4().simple());
+
+    let frontend_url_raw = std::env::var("RTI_FRONTEND_URL")
+        .unwrap_or_else(|_| "http://localhost:8080".to_string());
+    let frontend_url = config::validate_secure_base_url(&frontend_url_raw, "RTI_FRONTEND_URL")
+        .map_err(|e| format!("Invalid RTI_FRONTEND_URL: {}", e))?;
+    let callback_param = "http%3A%2F%2F127.0.0.1%3A13337%2Fauth%2Fcallback";
+    let url = format!(
+        "{}/login?runner_callback={}&code_challenge={}&state={}",
+        frontend_url.as_str().trim_end_matches('/'),
+        callback_param,
+        code_challenge,
+        expected_state
+    );
+
     println!("\n=======================================================");
     println!(" [Auth] Runner Authentication Required");
     println!(" Opening default browser for authentication...");
@@ -400,57 +665,347 @@ pub async fn login_via_browser_internal(state: &AppState, app: Option<&tauri::Ap
     println!(" Waiting for browser login to complete...");
     println!("=======================================================\n");
 
-    if let Err(e) = open::that(url) {
+    if let Err(e) = open::that(&url) {
         println!("Note: Could not open browser automatically ({}), please open the URL manually.", e);
     }
 
-    let (mut stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
-    
-    let mut buf = [0; 4096];
-    let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
-    let req = String::from_utf8_lossy(&buf[..n]);
-    
-    let mut id_token = String::new();
-    let mut refresh_token = String::new();
-    if let Some(line) = req.lines().next() {
-        if line.starts_with("GET ") {
-            let url_path = line.split_whitespace().nth(1).unwrap_or("");
-            if let Some(query) = url_path.split('?').nth(1) {
-                for pair in query.split('&') {
-                    let mut parts = pair.split('=');
-                    if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
-                        if k == "token" {
-                            id_token = v.to_string();
-                        } else if k == "refresh_token" {
-                            refresh_token = v.to_string();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut code = String::new();
+    let mut received_stream = None;
+
+    while tokio::time::Instant::now() < deadline {
+        if cancel_token.cancelled() {
+            return Err("Login was cancelled".to_string());
+        }
+        let remaining = deadline - tokio::time::Instant::now();
+        let (mut stream, _) = tokio::select! {
+            _ = cancel_token.wait_for_cancellation() => {
+                return Err("Login was cancelled".to_string());
+            }
+            res = tokio::time::timeout(remaining, listener.accept()) => {
+                match res {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(e)) => {
+                        eprintln!("[Auth] Loopback accept error: {}", e);
+                        continue;
+                    }
+                    Err(_) => {
+                        return Err("Timed out waiting for browser login callback (120s)".to_string());
+                    }
+                }
+            }
+        };
+
+        // Bounded complete-header read loop: read until \r\n\r\n up to 8192 bytes
+        let mut req_bytes = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let mut read_failed = false;
+        let conn_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        while !req_bytes.windows(4).any(|w| w == b"\r\n\r\n") && !req_bytes.windows(2).any(|w| w == b"\n\n") {
+            if req_bytes.len() >= 8192 {
+                break;
+            }
+            let rem = match conn_deadline.checked_duration_since(tokio::time::Instant::now()) {
+                Some(d) if !d.is_zero() => d,
+                _ => {
+                    read_failed = true;
+                    break;
+                }
+            };
+            let chunk_read = tokio::select! {
+                _ = cancel_token.wait_for_cancellation() => {
+                    read_failed = true;
+                    break;
+                }
+                res = tokio::time::timeout(rem, stream.read(&mut chunk)) => res,
+            };
+            match chunk_read {
+                Ok(Ok(n)) if n > 0 => {
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                }
+                _ => {
+                    read_failed = true;
+                    break;
+                }
+            }
+        }
+
+        if read_failed || req_bytes.is_empty() {
+            continue;
+        }
+
+        let req = String::from_utf8_lossy(&req_bytes);
+        let first_line = req.lines().next().unwrap_or("");
+        let parts: Vec<&str> = first_line.split_whitespace().collect();
+        if parts.len() < 2 || parts[0] != "GET" {
+            let err_resp = "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/plain\r\n\r\nMethod Not Allowed";
+            let _ = stream.write_all(err_resp.as_bytes()).await;
+            continue;
+        }
+
+        // Validate Host header: must have exactly one Host header and value must be 127.0.0.1:13337
+        let host_headers: Vec<&str> = req.lines().filter(|l| l.to_lowercase().starts_with("host:")).collect();
+        if host_headers.len() != 1 {
+            let err_resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nInvalid Host Header Count";
+            let _ = stream.write_all(err_resp.as_bytes()).await;
+            continue;
+        }
+        let host_val = host_headers[0][5..].trim();
+        if host_val != "127.0.0.1:13337" {
+            let err_resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nInvalid Host Header";
+            let _ = stream.write_all(err_resp.as_bytes()).await;
+            continue;
+        }
+
+        let url_path = parts[1];
+        let path_only = url_path.split('?').next().unwrap_or("");
+        if path_only != "/auth/callback" {
+            // Non-callback requests (e.g. browser /favicon.ico) receive 404 without aborting pending login
+            let err_resp = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n\r\nNot Found";
+            let _ = stream.write_all(err_resp.as_bytes()).await;
+            continue;
+        }
+
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut duplicate_key = false;
+        let mut req_code = String::new();
+        let mut req_state = String::new();
+
+        if let Some(query) = url_path.split('?').nth(1) {
+            for pair in query.split('&') {
+                let mut kv = pair.split('=');
+                if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
+                    if !seen_keys.insert(k.to_string()) {
+                        duplicate_key = true;
+                        break;
+                    }
+                    if k == "code" {
+                        req_code = v.to_string();
+                    } else if k == "state" {
+                        req_state = v.to_string();
+                    }
+                }
+            }
+        }
+
+        if duplicate_key {
+            let err_resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nDuplicate Query Parameter";
+            let _ = stream.write_all(err_resp.as_bytes()).await;
+            continue;
+        }
+
+        if req_state.is_empty() || req_state != expected_state {
+            let err_resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nState parameter mismatch";
+            let _ = stream.write_all(err_resp.as_bytes()).await;
+            continue;
+        }
+
+        if req_code.is_empty() {
+            let err_resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nMissing authorization code";
+            let _ = stream.write_all(err_resp.as_bytes()).await;
+            continue;
+        }
+
+        code = req_code;
+        received_stream = Some(stream);
+        break;
+    }
+
+    let mut stream = received_stream.ok_or_else(|| "Timed out waiting for browser login callback (120s)".to_string())?;
+
+    let config = state.config.as_ref().ok_or_else(|| "Runner configuration missing".to_string())?;
+    let exchange_url = format!("{}/auth/runner-exchange", config.backend_url.as_str().trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+
+    let exchange_and_commit = async {
+        let exchange_fut = client.post(&exchange_url)
+            .json(&serde_json::json!({
+                "code": code,
+                "code_verifier": code_verifier,
+                "state": expected_state,
+            }))
+            .send();
+
+        let exchange_resp = tokio::select! {
+            _ = cancel_token.wait_for_cancellation() => {
+                return Err("Login was cancelled".to_string());
+            }
+            res = exchange_fut => res.map_err(|e| format!("Failed to contact backend for code exchange: {}", e))?,
+        };
+
+        if !exchange_resp.status().is_success() {
+            let status = exchange_resp.status();
+            let err_resp = format!("HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\n\r\nCode exchange failed: {}", status);
+            let _ = stream.write_all(err_resp.as_bytes()).await;
+            return Err(format!("Backend code exchange failed with status {}", status));
+        }
+
+        #[derive(serde::Deserialize)]
+        struct ExchangeBody {
+            id_token: String,
+            refresh_token: String,
+            user_uid: String,
+        }
+
+        let tokens: ExchangeBody = exchange_resp.json().await.map_err(|e| e.to_string())?;
+
+        // Stage session verification outside lock
+        let session_url = format!("{}/auth/session", config.backend_url.as_str().trim_end_matches('/'));
+        let session_fut = client.get(&session_url)
+            .header("Authorization", format!("Bearer {}", tokens.id_token))
+            .send();
+
+        let session_resp = tokio::select! {
+            _ = cancel_token.wait_for_cancellation() => {
+                return Err("Login was cancelled".to_string());
+            }
+            res = session_fut => res.map_err(|e| format!("Failed to fetch session: {}", e))?,
+        };
+
+        if !session_resp.status().is_success() {
+            let err_resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\nSession fetch failed";
+            let _ = stream.write_all(err_resp.as_bytes()).await;
+            return Err("Failed to fetch session".to_string());
+        }
+        let session: SessionResponse = session_resp.json().await.map_err(|e| e.to_string())?;
+        if session.uid != tokens.user_uid {
+            return Err(format!("Identity binding violation: session UID {} does not match exchange UID {}", session.uid, tokens.user_uid));
+        }
+        if session.memberships.is_empty() {
+            return Err("User has no memberships".to_string());
+        }
+        let tenant_id = session.memberships[0].tenant_id.clone();
+
+        let default_hostname = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "Desktop Runner".to_string());
+        let mut runner_name = state.runner_name.lock().await.clone().unwrap_or(default_hostname.clone());
+
+        let existing_runner_id = state.runner_id.lock().await.clone();
+        let mut resolved_runner_id = None;
+
+        if let Some(ref r_id) = existing_runner_id {
+            let patch_url = format!("{}/runners/{}", config.backend_url.as_str().trim_end_matches('/'), r_id);
+            if let Ok(resp) = client.patch(&patch_url)
+                .header("Authorization", format!("Bearer {}", tokens.id_token))
+                .header("x-rti-tenant-id", &tenant_id)
+                .json(&serde_json::json!({ "name": runner_name }))
+                .send().await {
+                if resp.status().is_success() {
+                    resolved_runner_id = Some(r_id.clone());
+                }
+            }
+        }
+
+        if resolved_runner_id.is_none() {
+            let list_url = format!("{}/runners", config.backend_url.as_str().trim_end_matches('/'));
+            if let Ok(resp) = client.get(&list_url)
+                .header("Authorization", format!("Bearer {}", tokens.id_token))
+                .header("x-rti-tenant-id", &tenant_id)
+                .send().await {
+                if resp.status().is_success() {
+                    if let Ok(runners) = resp.json::<Vec<RunnerModel>>().await {
+                        if let Some(matched) = runners.iter().find(|r| {
+                            r.name.as_deref() == Some(&runner_name)
+                                || r.name.as_deref() == Some(&default_hostname)
+                                || r.name.as_deref() == Some("Desktop Runner")
+                        }) {
+                            resolved_runner_id = Some(matched.id.clone());
+                            if let Some(ref n) = matched.name {
+                                runner_name = n.clone();
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    
+
+        let runner_id = match resolved_runner_id {
+            Some(id) => id,
+            None => {
+                let register_url = format!("{}/runners/register", config.backend_url.as_str().trim_end_matches('/'));
+                let reg_resp = client.post(&register_url)
+                    .header("Authorization", format!("Bearer {}", tokens.id_token))
+                    .header("x-rti-tenant-id", &tenant_id)
+                    .json(&serde_json::json!({ "name": runner_name }))
+                    .send().await.map_err(|e| e.to_string())?;
+                if !reg_resp.status().is_success() {
+                    return Err(format!("Failed to register runner: {}", reg_resp.status()));
+                }
+                let reg_data: RegisterResponse = reg_resp.json().await.map_err(|e| e.to_string())?;
+                reg_data.runner.id
+            }
+        };
+
+        // Guarded async commit: serialized persistence + state update under the lifecycle lock
+        let provider = state.token_provider.as_ref().ok_or_else(|| "Token provider not configured".to_string())?;
+        let staged = StagedSessionCommit {
+            tenant_id: tenant_id.clone(),
+            runner_id: runner_id.clone(),
+            runner_name: runner_name.clone(),
+            owner_uid: tokens.user_uid.clone(),
+            id_token: tokens.id_token.clone(),
+            refresh_token: tokens.refresh_token.clone(),
+        };
+
+        commit_staged_session(state, provider.clone(), lease, staged).await
+    };
+
+    let control_token = match tokio::time::timeout_at(deadline, exchange_and_commit).await {
+        Ok(Ok(token)) => token,
+        Ok(Err(e)) => {
+            let err_resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\nLogin failed";
+            let _ = stream.write_all(err_resp.as_bytes()).await;
+            let state_cleanup = state.clone();
+            let invalidate_res = state.lifecycle.conditional_invalidate(lease.epoch, |_ep| async move {
+                cleanup_session_data_under_guard(&state_cleanup).await
+            }).await;
+            let final_err = match invalidate_res {
+                Ok(_) | Err(session_lifecycle::SessionLifecycleError::StaleEpoch { .. }) | Err(session_lifecycle::SessionLifecycleError::Cancelled) => e,
+                Err(session_lifecycle::SessionLifecycleError::Execution(cleanup_err)) => {
+                    format!("{}; additionally cleanup failed: {}", e, cleanup_err)
+                }
+                Err(err) => format!("{}; additionally cleanup error: {}", e, err),
+            };
+            return Err(final_err);
+        }
+        Err(_) => {
+            let err_resp = "HTTP/1.1 408 Request Timeout\r\nContent-Type: text/plain\r\n\r\nLogin timed out";
+            let _ = stream.write_all(err_resp.as_bytes()).await;
+            let timeout_err = "Browser login flow timed out before completion".to_string();
+            let state_cleanup = state.clone();
+            let invalidate_res = state.lifecycle.conditional_invalidate(lease.epoch, |_ep| async move {
+                cleanup_session_data_under_guard(&state_cleanup).await
+            }).await;
+            let final_err = match invalidate_res {
+                Ok(_) | Err(session_lifecycle::SessionLifecycleError::StaleEpoch { .. }) | Err(session_lifecycle::SessionLifecycleError::Cancelled) => timeout_err,
+                Err(session_lifecycle::SessionLifecycleError::Execution(cleanup_err)) => {
+                    format!("{}; additionally cleanup failed: {}", timeout_err, cleanup_err)
+                }
+                Err(err) => format!("{}; additionally cleanup error: {}", timeout_err, err),
+            };
+            return Err(final_err);
+        }
+    };
+
     let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><head><style>body{background:#0b0f1c;color:#fff;font-family:sans-serif;display:grid;place-items:center;height:100vh;margin:0;}h2{color:#8f4dff;}</style></head><body><h2>Login successful!</h2><p>You can close this tab and return to the runner.</p><script>setTimeout(()=>window.close(), 2000);</script></body></html>";
     let _ = stream.write_all(response.as_bytes()).await;
-    
-    if id_token.is_empty() || refresh_token.is_empty() {
-        return Err("Tokens missing in callback".into());
-    }
-    
-    let provider = state.token_provider.as_ref().ok_or_else(|| "Token provider not configured".to_string())?;
-    provider.set_tokens(&id_token, &refresh_token).await;
-    bootstrap_session(state, provider).await?;
-    
+
     println!("\n[Auth] Authentication successful! Credentials stored in OS keyring.");
     append_log(app, "Authenticated successfully via browser loopback.");
-    
+
     if let Some(app_handle) = app {
-        start_control_loop_with_handle(state, app_handle.clone()).await;
+        start_control_loop_with_handle(state, app_handle.clone(), control_token, lease.epoch).await;
     }
-    
+
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 async fn login_via_browser(state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
     login_via_browser_internal(state.inner(), Some(&app)).await
@@ -481,37 +1036,32 @@ pub fn run_logout_cli() {
         .expect("Failed to build tokio runtime");
     rt.block_on(async {
         let state = AppState::from_environment();
-        logout_internal(&state, None).await;
-        println!("[Auth] Stored credentials and session cleared from OS keyring.");
+        match logout_internal(&state, None).await {
+            Ok(()) => {
+                println!("[Auth] Stored credentials and session cleared from OS keyring.");
+            }
+            Err(e) => {
+                eprintln!("[Auth Error] Persistent logout was incomplete: {}", e);
+                std::process::exit(1);
+            }
+        }
     });
 }
 
 #[cfg(feature = "desktop")]
-pub async fn logout_internal(state: &AppState, app: Option<&tauri::AppHandle>) {
-    if let Some(provider) = &state.token_provider {
-        provider.logout().await;
-    }
-    if let Ok(entry) = keyring::Entry::new("rti_runner", "session") {
-        let _ = entry.delete_credential();
-    }
-    *state.tenant_id.lock().await = None;
-    *state.runner_id.lock().await = None;
-    
-    let mut cancel_lock = state.control_cancel.lock().await;
-    if let Some(cancel) = cancel_lock.take() {
-        cancel.cancel();
-    }
+pub async fn logout_internal(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<(), String> {
+    let res = logout_state(state).await;
     if let Some(app) = app {
         use tauri::Emitter;
         let _ = app.emit("session_invalidated", ());
     }
+    res
 }
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
 async fn logout(state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
-    logout_internal(&state, Some(&app)).await;
-    Ok(())
+    logout_internal(state.inner(), Some(&app)).await
 }
 
 /// Prepared for the runner UI/control-plane once Firebase login is available.
@@ -534,7 +1084,7 @@ async fn send_metadata(
         .ok_or_else(|| "runner authentication is unavailable".to_string())?;
     let tenant_id = state.tenant_id.lock().await.clone().ok_or_else(|| "tenant unselected".to_string())?;
     let runner_id = state.runner_id.lock().await.clone().ok_or_else(|| "runner unselected".to_string())?;
-    
+
     let plane = HttpControlPlane::new(config, provider.clone() as Arc<dyn TokenProvider>, tenant_id, runner_id);
     control::post_metadata(
         &plane,
@@ -549,17 +1099,63 @@ async fn send_metadata(
 }
 
 #[cfg(feature = "desktop")]
-pub fn run() {
-    std::thread::spawn(|| {
-        start_asset_server_standalone();
-    });
+#[tauri::command]
+async fn get_system_info() -> Result<hardware::SystemSpecs, String> {
+    let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
+    Ok(hardware::detect_hardware(&enclave_dir))
+}
 
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn get_model_catalog() -> Result<hardware::ModelCatalogResponse, String> {
+    let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
+    let specs = hardware::detect_hardware(&enclave_dir);
+    Ok(hardware::get_model_catalog(&specs, &enclave_dir))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn get_auto_recommendations(strategy: String) -> Result<hardware::AutoRecommendation, String> {
+    let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
+    let specs = hardware::detect_hardware(&enclave_dir);
+    Ok(hardware::get_auto_mode_recommendation(&specs, &strategy))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn download_model(model_id: String, quant_id: String) -> Result<String, String> {
+    let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
+    let specs = hardware::detect_hardware(&enclave_dir);
+    let catalog = hardware::get_model_catalog(&specs, &enclave_dir);
+
+    let model = catalog.models.iter().find(|m| m.id == model_id)
+        .ok_or_else(|| format!("Model not found in catalog: {}", model_id))?;
+    let quant = model.quants.iter().find(|q| q.quant_id == quant_id)
+        .ok_or_else(|| format!("Quant not found in model: {}", quant_id))?;
+
+    if !quant.filename.ends_with(".safetensors") {
+        return Err("Security Violation: ONLY .safetensors file format is permitted across RTI.".to_string());
+    }
+
+    let models_dir = hardware::get_models_directory(&enclave_dir);
+    let target = models_dir.join(&quant.filename);
+
+    if target.exists() {
+        return Ok(format!("Safetensors model weight {} is already downloaded", quant.filename));
+    }
+
+    // In accordance with RTI model acquisition policy, direct model acquisition is not currently available in this release
+    Err("Model acquisition is not currently available in this release. Models are shown for hardware compatibility planning only.".to_string())
+}
+
+#[cfg(feature = "desktop")]
+pub fn run() {
     tauri::Builder::default()
         .manage(AppState::from_environment())
         .setup(|app| {
             let app_handle = app.handle().clone();
             let is_headless = std::env::args().any(|arg| arg == "--headless" || arg == "-headless" || arg == "--no-gui");
-            
+
             if is_headless {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
@@ -569,33 +1165,49 @@ pub fn run() {
             } else {
                 append_log(Some(&app_handle), "Runner application initialized.");
             }
-            
+
             let app_ctrl = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_ctrl.state::<AppState>();
                 let state_clone = state.inner();
                 if let Some(provider) = &state_clone.token_provider {
-                    if provider.is_authenticated().await {
-                        append_log(Some(&app_ctrl), "Authenticated session detected. Starting control loops...");
-                        let needs_bootstrap = {
-                            let t = state_clone.tenant_id.lock().await;
-                            let r = state_clone.runner_id.lock().await;
-                            t.is_none() || r.is_none()
-                        };
-                        if needs_bootstrap {
-                            append_log(Some(&app_ctrl), "Bootstrapping runner session with backend...");
-                            if let Err(e) = bootstrap_session(state_clone, provider).await {
-                                append_log(Some(&app_ctrl), &format!("Bootstrap failed: {}", e));
+                    let snapshot_res = state_clone.lifecycle.snapshot_active(|_epoch| async {
+                        let t = state_clone.tenant_id.lock().await.clone();
+                        let r = state_clone.runner_id.lock().await.clone();
+                        let needs_bootstrap = t.is_none() || r.is_none();
+                        Ok::<bool, String>(needs_bootstrap)
+                    }).await;
+
+                    match snapshot_res {
+                        Ok((startup_epoch, needs_bootstrap)) => {
+                            if provider.is_authenticated().await {
+                                if needs_bootstrap {
+                                    let expected_uid = provider.expected_uid().await;
+                                    if let Err(e) = bootstrap_session(state_clone, provider, expected_uid.as_deref(), startup_epoch).await {
+                                        append_log(Some(&app_ctrl), &format!("Bootstrap failed: {}", e));
+                                    }
+                                }
+                                match state_clone.lifecycle.activate_restored_session::<String>(startup_epoch).await {
+                                    Ok((epoch, control_token)) => {
+                                        append_log(Some(&app_ctrl), "Authenticated session detected. Starting control loops...");
+                                        start_control_loop_with_handle(state_clone, app_ctrl.clone(), control_token, epoch).await;
+                                    }
+                                    Err(e) => {
+                                        append_log(Some(&app_ctrl), &format!("Restored session activation skipped: {}", e));
+                                    }
+                                }
+                            } else if is_headless {
+                                append_log(Some(&app_ctrl), "[Auth] Headless mode: no stored session found. Initiating browser authentication...");
+                                if let Err(e) = login_via_browser_internal(state_clone, Some(&app_ctrl)).await {
+                                    append_log(Some(&app_ctrl), &format!("[Auth] Headless login failed: {}", e));
+                                }
+                            } else {
+                                append_log(Some(&app_ctrl), "No authenticated session. Waiting for user login.");
                             }
                         }
-                        start_control_loop_with_handle(state_clone, app_ctrl.clone()).await;
-                    } else if is_headless {
-                        append_log(Some(&app_ctrl), "[Auth] Headless mode: no stored session found. Initiating browser authentication...");
-                        if let Err(e) = login_via_browser_internal(state_clone, Some(&app_ctrl)).await {
-                            append_log(Some(&app_ctrl), &format!("[Auth] Headless login failed: {}", e));
+                        Err(e) => {
+                            append_log(Some(&app_ctrl), &format!("Restored session activation skipped due to in-flight login: {}", e));
                         }
-                    } else {
-                        append_log(Some(&app_ctrl), "No authenticated session. Waiting for user login.");
                     }
                 }
             });
@@ -614,219 +1226,356 @@ pub fn run() {
             save_asset_bytes,
             delete_asset,
             list_assets,
-            get_logs
+            get_logs,
+            get_system_info,
+            get_model_catalog,
+            get_auto_recommendations,
+            download_model
         ])
         .run(tauri::generate_context!())
         .expect("RTI runner failed to start");
 }
 
 pub fn start_asset_server_standalone() {
-    use std::net::TcpListener;
-    use std::io::{Read, Write, Seek, SeekFrom};
-    use std::fs::File;
-
-    println!("[Asset Server] Attempting to bind 127.0.0.1:13338...");
-    let listener = match TcpListener::bind("127.0.0.1:13338") {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("[Asset Server] Failed to bind 127.0.0.1:13338: {}", e);
-            return;
-        }
-    };
-    println!("[Asset Server] Live video range stream server listening on http://127.0.0.1:13338");
-
-    for stream in listener.incoming() {
-        let mut socket = match stream {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            let n = match socket.read(&mut buf) {
-                Ok(n) if n > 0 => n,
-                _ => return,
-            };
-            let req_str = String::from_utf8_lossy(&buf[..n]);
-            let first_line = req_str.lines().next().unwrap_or("");
-            let parts: Vec<&str> = first_line.split_whitespace().collect();
-            if parts.len() < 2 {
-                return;
-            }
-
-            let path = parts[1];
-            if parts[0] == "OPTIONS" {
-                let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, X-Asset-Full-Path\r\n\r\n";
-                let _ = socket.write_all(resp.as_bytes());
-                return;
-            }
-
-            if path.starts_with("/assets-meta/") {
-                let raw_name = path.trim_start_matches("/assets-meta/").trim_start_matches('/');
-                let asset_name = raw_name.replace("%20", " ");
-                let file_path = enclave::get_standalone_asset_path(&asset_name);
-                let (status, body) = match file_path {
-                    Some(p) => {
-                        let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                        let json = serde_json::json!({
-                            "id": asset_name,
-                            "path": p.to_string_lossy().to_string(),
-                            "byte_length": len,
-                            "mime_type": enclave::infer_mime(&asset_name)
-                        }).to_string();
-                        ("HTTP/1.1 200 OK", json)
-                    }
-                    None => {
-                        ("HTTP/1.1 404 Not Found", serde_json::json!({"error": "not found"}).to_string())
-                    }
-                };
-                let resp = format!(
-                    "{}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, X-Asset-Full-Path\r\nContent-Length: {}\r\n\r\n{}",
-                    status, body.len(), body
-                );
-                let _ = socket.write_all(resp.as_bytes());
-                return;
-            }
-
-            let raw_name = path.trim_start_matches("/assets/").trim_start_matches('/');
-            let asset_name = raw_name.replace("%20", " ");
-            let file_path = match enclave::get_standalone_asset_path(&asset_name) {
-                Some(p) => p,
-                None => {
-                    let resp = "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-                    let _ = socket.write_all(resp.as_bytes());
-                    return;
-                }
-            };
-
-            let mut file = match File::open(&file_path) {
-                Ok(f) => f,
-                Err(_) => {
-                    let resp = "HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-                    let _ = socket.write_all(resp.as_bytes());
-                    return;
-                }
-            };
-
-            let total_len = match file.metadata() {
-                Ok(m) => m.len(),
-                Err(_) => return,
-            };
-
-            let mut range_header = None;
-            for line in req_str.lines() {
-                if line.to_lowercase().starts_with("range:") {
-                    range_header = Some(line[6..].trim().to_string());
-                    break;
-                }
-            }
-
-            let (start, end) = if let Some(range_val) = range_header.as_ref() {
-                if let Some(bytes_range) = range_val.strip_prefix("bytes=") {
-                    let r_parts: Vec<&str> = bytes_range.split('-').collect();
-                    let start = r_parts[0].parse::<u64>().unwrap_or(0);
-                    let end = if r_parts.len() > 1 && !r_parts[1].is_empty() {
-                        r_parts[1].parse::<u64>().unwrap_or(total_len.saturating_sub(1)).min(total_len.saturating_sub(1))
-                    } else {
-                        total_len.saturating_sub(1)
-                    };
-                    (start, end)
-                } else {
-                    (0, total_len.saturating_sub(1))
-                }
-            } else {
-                (0, total_len.saturating_sub(1))
-            };
-
-            let content_len = if total_len == 0 { 0 } else { (end - start) + 1 };
-            let status_line = if range_header.is_some() {
-                "HTTP/1.1 206 Partial Content"
-            } else {
-                "HTTP/1.1 200 OK"
-            };
-
-            let mime = enclave::infer_mime(&asset_name);
-            let full_path_str = file_path.to_string_lossy().to_string();
-            let headers = format!(
-                "{}\r\n\
-                 Content-Type: {}\r\n\
-                 Accept-Ranges: bytes\r\n\
-                 Content-Range: bytes {}-{}/{}\r\n\
-                 Content-Length: {}\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
-                 Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, X-Asset-Full-Path\r\n\
-                 X-Asset-Full-Path: {}\r\n\
-                 \r\n",
-                status_line, mime, start, end, total_len, content_len, full_path_str
-            );
-
-            if socket.write_all(headers.as_bytes()).is_err() {
-                return;
-            }
-
-            if parts[0] == "HEAD" || total_len == 0 {
-                return;
-            }
-
-            if file.seek(SeekFrom::Start(start)).is_err() {
-                return;
-            }
-
-            let mut remaining = content_len;
-            let mut chunk_buf = vec![0u8; 128 * 1024];
-            while remaining > 0 {
-                let to_read = remaining.min(chunk_buf.len() as u64) as usize;
-                match file.read(&mut chunk_buf[..to_read]) {
-                    Ok(0) => break,
-                    Ok(bytes_read) => {
-                        if socket.write_all(&chunk_buf[..bytes_read]).is_err() {
-                            break;
-                        }
-                        remaining -= bytes_read as u64;
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-    }
+    eprintln!("[Asset Server] Standalone HTTP loopback server (port 13338) is disabled in accordance with RTI security policy. All asset access must use authorized WebRTC data plane channels.");
 }
 
 #[cfg(feature = "desktop")]
-async fn start_control_loop_with_handle(state: &AppState, app: tauri::AppHandle) {
-    let mut cancel_lock = state.control_cancel.lock().await;
-    if cancel_lock.is_some() {
-        return;
-    }
+async fn start_control_loop_with_handle(
+    state: &AppState,
+    app: tauri::AppHandle,
+    cancel: CancellationToken,
+    run_epoch: u64,
+) {
     let tenant_id = state.tenant_id.lock().await.clone();
     let runner_id = state.runner_id.lock().await.clone();
-    
+
     append_log(Some(&app), &format!("Starting control and signaling loops for tenant={:?}, runner={:?}", tenant_id, runner_id));
-    
+
     if let (Some(config), Some(provider), Some(tenant_id), Some(runner_id)) = (&state.config, &state.token_provider, tenant_id, runner_id) {
-        let cancel = CancellationToken::default();
-        *cancel_lock = Some(cancel.clone());
         let plane = Arc::new(HttpControlPlane::new(config, provider.clone() as Arc<dyn TokenProvider>, tenant_id.clone(), runner_id.clone()));
-        
+
         let cancel_http = cancel.clone();
         let state_http = state.clone();
         let app_http = app.clone();
         tokio::spawn(async move {
             if let Err(gateway::ControlError::Unauthenticated) = poll_until_cancelled(plane, cancel_http).await {
                 append_log(Some(&app_http), "Runner authentication revoked or deleted from cloud. Logging out...");
-                logout_internal(&state_http, Some(&app_http)).await;
+                let state_cleanup = state_http.clone();
+                let res = state_http.lifecycle.conditional_invalidate(run_epoch, |_ep| async move {
+                    cleanup_session_data_under_guard(&state_cleanup).await
+                }).await;
+                if res.is_ok() {
+                    let _ = app_http.emit("session_invalidated", ());
+                }
             }
         });
-        
+
         let cancel_sig = cancel.clone();
         let tenant_id_clone = tenant_id.clone();
         let runner_id_clone = runner_id.clone();
         let app_sig = app.clone();
         let state_sig = state.clone();
+        let config_sig = config.clone();
+        let provider_sig = provider.clone();
         tokio::spawn(async move {
-            let _ = webrtc::start_signaling_loop(app_sig.clone(), tenant_id_clone, runner_id_clone, cancel_sig.clone()).await;
+            let mut owner_uid = state_sig.owner_uid.lock().await.clone().unwrap_or_default();
+            if owner_uid.is_empty() {
+                if let Ok(token) = provider_sig.fresh_token().await {
+                    let session_url = format!("{}/auth/session", config_sig.backend_url.as_str().trim_end_matches('/'));
+                    if let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build() {
+                        if let Ok(resp) = client.get(&session_url).header("Authorization", format!("Bearer {}", token)).send().await {
+                            if let Ok(sess) = resp.json::<SessionResponse>().await {
+                                let state_guard = state_sig.clone();
+                                let s_uid = sess.uid.clone();
+                                let _ = state_sig.lifecycle.execute_guarded_update::<_, _, (), String>(run_epoch, |_ep| async move {
+                                    *state_guard.owner_uid.lock().await = Some(s_uid.clone());
+                                    let t_opt = state_guard.tenant_id.lock().await.clone();
+                                    let r_opt = state_guard.runner_id.lock().await.clone();
+                                    let n_opt = state_guard.runner_name.lock().await.clone();
+                                    if let (Some(t), Some(r)) = (t_opt, r_opt) {
+                                        let session_data = serde_json::json!({
+                                            "tenant_id": t,
+                                            "runner_id": r,
+                                            "runner_name": n_opt.unwrap_or_default(),
+                                            "owner_uid": s_uid,
+                                        }).to_string();
+                                        let _ = state_guard.session_store.save_session(&session_data);
+                                    }
+                                    Ok(())
+                                }).await;
+                                owner_uid = sess.uid;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = webrtc::start_signaling_loop(
+                app_sig.clone(),
+                config_sig.backend_url.clone(),
+                provider_sig.clone() as Arc<dyn TokenProvider>,
+                tenant_id_clone,
+                runner_id_clone,
+                owner_uid,
+                cancel_sig.clone()
+            ).await;
             if cancel_sig.cancelled() {
-                logout_internal(&state_sig, Some(&app_sig)).await;
+                let state_cleanup = state_sig.clone();
+                let res = state_sig.lifecycle.conditional_invalidate(run_epoch, |_ep| async move {
+                    cleanup_session_data_under_guard(&state_cleanup).await
+                }).await;
+                if res.is_ok() {
+                    let _ = app_sig.emit("session_invalidated", ());
+                }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::CredentialStore;
+
+    #[test]
+    fn test_standalone_asset_server_is_disabled() {
+        start_asset_server_standalone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:13338");
+        assert!(listener.is_ok(), "Port 13338 must not be bound");
+    }
+
+    #[tokio::test]
+    async fn test_injected_store_pending_login_logout() {
+        let store = Arc::new(MockSessionStore::new(None));
+        let state = AppState::new_with_store(None, None, store.clone());
+
+        // 1. Begin login -> lease obtained
+        let (lease, cancel) = state.lifecycle.begin_login().await;
+        assert!(!cancel.cancelled());
+
+        // 2. Interleaved logout occurs while login was in-flight
+        let logout_res = logout_state(&state).await;
+        assert!(logout_res.is_ok());
+        assert!(cancel.cancelled(), "Pending login token must be cancelled on logout");
+
+        // 3. In-flight login tries to commit
+        let state_commit = state.clone();
+        let commit_res = state.lifecycle.commit_login(lease, |_ep| async move {
+            let session_data = serde_json::json!({
+                "tenant_id": "tenant-stale",
+                "runner_id": "runner-stale",
+                "runner_name": "stale",
+                "owner_uid": "uid-stale",
+            }).to_string();
+            state_commit.session_store.save_session(&session_data)
+                .map_err(|e| format!("Save failed: {}", e))?;
+            *state_commit.runner_id.lock().await = Some("runner-stale".to_string());
+            Ok::<(), String>(())
+        }).await;
+
+        assert!(commit_res.is_err(), "Commit with stale lease must be rejected");
+        assert_eq!(store.load_session().unwrap(), None, "Session store must remain empty");
+        assert_eq!(*state.runner_id.lock().await, None, "Runner ID must not be set");
+    }
+
+    #[tokio::test]
+    async fn test_injected_store_old_cleanup_after_session_b() {
+        let store = Arc::new(MockSessionStore::new(None));
+        let state = AppState::new_with_store(None, None, store.clone());
+
+        // 1. Session A commits
+        let (lease_a, _) = state.lifecycle.begin_login().await;
+        let state_a = state.clone();
+        let (_, control_a) = state.lifecycle.commit_login(lease_a, |_| async move {
+            let s_data = serde_json::json!({
+                "tenant_id": "tenant-a",
+                "runner_id": "runner-a",
+                "runner_name": "Runner A",
+                "owner_uid": "uid-a",
+            }).to_string();
+            state_a.session_store.save_session(&s_data)
+                .map_err(|e| format!("Save failed: {}", e))?;
+            *state_a.runner_id.lock().await = Some("runner-a".to_string());
+            Ok::<(), String>(())
+        }).await.unwrap();
+
+        let run_epoch_a = lease_a.epoch;
+        assert!(!control_a.cancelled());
+        assert_eq!(*state.runner_id.lock().await, Some("runner-a".to_string()));
+
+        // 2. User logs out and logs in anew -> Session B
+        let _ = logout_state(&state).await;
+        let (lease_b, _) = state.lifecycle.begin_login().await;
+        let state_b = state.clone();
+        let (_, control_b) = state.lifecycle.commit_login(lease_b, |_| async move {
+            let s_data = serde_json::json!({
+                "tenant_id": "tenant-b",
+                "runner_id": "runner-b",
+                "runner_name": "Runner B",
+                "owner_uid": "uid-b",
+            }).to_string();
+            state_b.session_store.save_session(&s_data)
+                .map_err(|e| format!("Save failed: {}", e))?;
+            *state_b.runner_id.lock().await = Some("runner-b".to_string());
+            Ok::<(), String>(())
+        }).await.unwrap();
+
+        assert!(control_a.cancelled(), "Old control token must be cancelled");
+        assert!(!control_b.cancelled(), "New control token must be active");
+        assert_eq!(*state.runner_id.lock().await, Some("runner-b".to_string()));
+
+        // 3. Old background worker from Session A calls conditional_invalidate
+        let state_old = state.clone();
+        let invalidate_res = state.lifecycle.conditional_invalidate(run_epoch_a, |_ep| async move {
+            cleanup_session_data_under_guard(&state_old).await
+        }).await;
+
+        assert!(invalidate_res.is_err(), "Old worker cleanup must be rejected on newer session");
+        assert_eq!(*state.runner_id.lock().await, Some("runner-b".to_string()), "Session B memory state must remain intact");
+        assert!(!control_b.cancelled(), "Session B control token must not be cancelled");
+        let stored_json = store.load_session().unwrap().unwrap();
+        assert!(stored_json.contains("runner-b"), "Session B persistent store must remain intact");
+    }
+
+    #[tokio::test]
+    async fn test_injected_session_store_save_failure_rolls_back_credentials() {
+        let mock_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/token"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id_token": "verified-id-token",
+                "refresh_token": "verified-refresh-token",
+                "user_id": "uid-rollback",
+                "project_id": "test-proj",
+                "token_type": "Bearer",
+                "expires_in": "3600"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let config = RunnerConfig {
+            backend_url: url::Url::parse("http://127.0.0.1:8080").unwrap(),
+            tenant_id: None,
+            runner_id: None,
+            firebase_project_id: "test-proj".to_string(),
+            firebase_auth_domain: "test.firebase.com".to_string(),
+            firebase_api_key: "test-api-key".to_string(),
+            poll_timeout_ms: 1000,
+            stun_url: "stun:stun.cloudflare.com:3478".to_string(),
+        };
+
+        let mock_cred_store = Arc::new(crate::auth::MockCredentialStore::new(None));
+        let token_url = format!("{}/token", mock_server.uri());
+        let provider = Arc::new(FirebaseTokenProvider::with_store_and_url(
+            &config,
+            Some(mock_cred_store.clone()),
+            Some(token_url),
+        ));
+
+        let session_store = Arc::new(MockSessionStore::new(None));
+        session_store.fail_saves.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let state = AppState::new_with_store(Some(config.clone()), Some(provider.clone()), session_store.clone());
+
+        let (lease, _) = state.lifecycle.begin_login().await;
+        let staged = StagedSessionCommit {
+            tenant_id: "tenant-rollback".to_string(),
+            runner_id: "runner-rollback".to_string(),
+            runner_name: "Runner Rollback".to_string(),
+            owner_uid: "uid-rollback".to_string(),
+            id_token: "verified-id-token".to_string(),
+            refresh_token: "verified-refresh-token".to_string(),
+        };
+
+        // 1. Attempt staged commit using actual shared helper; session save fails
+        let commit_res = commit_staged_session(&state, provider.clone(), lease, staged.clone()).await;
+
+        assert!(commit_res.is_err(), "Commit must fail when session store save fails");
+        let err_text = commit_res.unwrap_err();
+        assert!(err_text.contains("Failed to save session data"), "Error must reflect session save failure: {}", err_text);
+
+        // 2. Assert actual credential store is rolled back and cleared
+        let stored_cred = mock_cred_store.load_credential().unwrap();
+        assert_eq!(stored_cred, None, "Credential store must be rolled back to None");
+
+        // 3. Assert provider memory is unauthenticated
+        assert!(!provider.is_authenticated().await, "In-memory tokens must be cleared");
+
+        // 4. Assert AppState memory is not populated with staged commit values
+        assert_eq!(*state.tenant_id.lock().await, None);
+        assert_eq!(*state.runner_id.lock().await, None);
+        assert_ne!(*state.runner_name.lock().await, Some("Runner Rollback".to_string()));
+        assert_eq!(*state.owner_uid.lock().await, None);
+        assert_eq!(session_store.load_session().unwrap(), None);
+
+        // 5. Test that failed clear surfaces explicit combined error and still leaves memory unauthenticated
+        let (lease2, _) = state.lifecycle.begin_login().await;
+        mock_cred_store.set_fail_clears(true);
+        let commit_res_fail_clear = commit_staged_session(&state, provider.clone(), lease2, staged).await;
+        assert!(commit_res_fail_clear.is_err());
+        let fail_clear_err = commit_res_fail_clear.unwrap_err();
+        assert!(
+            fail_clear_err.contains("credential rollback also failed"),
+            "Failed clear must surface explicit error: {}",
+            fail_clear_err
+        );
+        assert!(!provider.is_authenticated().await, "Provider memory must remain unauthenticated");
+    }
+
+    #[tokio::test]
+    async fn test_stale_delayed_update_rejected_after_logout_or_new_login() {
+        let store = Arc::new(MockSessionStore::new(None));
+        let state = AppState::new_with_store(None, None, store.clone());
+
+        // Session A starts at epoch 1
+        let (lease_a, _) = state.lifecycle.begin_login().await; // ep 2
+        let state_a = state.clone();
+        let _ = state.lifecycle.commit_login(lease_a, |_| async move {
+            *state_a.runner_name.lock().await = Some("Name A".to_string());
+            Ok::<(), String>(())
+        }).await.unwrap();
+
+        let staged_epoch = lease_a.epoch;
+
+        // User logs out and logs in anew -> epoch advances
+        let _ = logout_state(&state).await;
+        let (lease_b, _) = state.lifecycle.begin_login().await;
+        let state_b = state.clone();
+        let _ = state.lifecycle.commit_login(lease_b, |_| async move {
+            *state_b.runner_name.lock().await = Some("Name B".to_string());
+            Ok::<(), String>(())
+        }).await.unwrap();
+
+        // Stale background task from session A attempts to commit delayed name update
+        let state_delayed = state.clone();
+        let executed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let executed_clone = executed.clone();
+
+        let update_res = state.lifecycle.execute_guarded_update(staged_epoch, |_ep| async move {
+            executed_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            *state_delayed.runner_name.lock().await = Some("Stale Overwrite".to_string());
+            Ok::<(), String>(())
+        }).await;
+
+        assert!(update_res.is_err(), "Delayed update must be rejected due to stale epoch");
+        assert!(!executed.load(std::sync::atomic::Ordering::SeqCst), "Update closure must not execute");
+        assert_eq!(*state.runner_name.lock().await, Some("Name B".to_string()), "Session B name must remain intact");
+    }
+
+    #[tokio::test]
+    async fn test_restoration_raced_with_new_login_cannot_start_loops_under_new_epoch() {
+        let store = Arc::new(MockSessionStore::new(Some("{}".to_string())));
+        let state = AppState::new_with_store(None, None, store.clone());
+
+        // Startup captures initial epoch
+        let startup_epoch = state.lifecycle.current_epoch().await;
+
+        // Concurrently, a new browser login flow calls begin_login()
+        let (_lease_b, _cancel_b) = state.lifecycle.begin_login().await;
+
+        // Startup attempts to activate restored session with startup_epoch
+        let activation_res = state.lifecycle.activate_restored_session::<String>(startup_epoch).await;
+
+        assert!(activation_res.is_err(), "Restored session activation must be rejected when raced with begin_login");
     }
 }

@@ -1,5 +1,7 @@
 <script lang="ts">
   import Icon from '$lib/components/Icon.svelte';
+  import { supporterState } from '$lib/auth/session.svelte';
+  import PricingModal from '../dashboard/PricingModal.svelte';
   import { resolve } from '$app/paths';
 
   const nav = [
@@ -10,6 +12,8 @@
     ['chat', 'AI Chat', '/chat'],
     ['settings', 'Settings', '/settings'],
   ];
+
+  let showSupportModal = $state(false);
 </script>
 
 <aside class="global-sidebar">
@@ -23,8 +27,24 @@
     {/each}
   </nav>
   <div class="sidebar-spacer"></div>
-  <div class="plan-mini">
-    <span>Plan</span><strong>Single Unlimited</strong><p>1 active runner</p>
-    <a class="button secondary small" href="/settings">Upgrade Plan</a>
+  <div class="plan-mini {supporterState.isSupporter ? 'supporter-mini' : ''}">
+    <span>{supporterState.isSupporter ? 'Supporter' : 'License'}</span>
+    <strong>{supporterState.isSupporter ? '💎 Patreon Supporter' : '100% Free Software'}</strong>
+    <p>{supporterState.isSupporter ? 'Thank you for your support!' : 'Free & open source forever'}</p>
+    <button class="button secondary small" type="button" onclick={() => showSupportModal = true}>
+      {supporterState.isSupporter ? 'Supporter Perks' : 'Support on Patreon'}
+    </button>
   </div>
 </aside>
+
+<PricingModal open={showSupportModal} onClose={() => showSupportModal = false} />
+
+<style>
+  .supporter-mini {
+    background: linear-gradient(135deg, rgba(234, 179, 8, 0.12), rgba(249, 115, 22, 0.12)) !important;
+    border: 1px solid rgba(234, 179, 8, 0.3) !important;
+  }
+  .supporter-mini strong {
+    color: #fef08a !important;
+  }
+</style>

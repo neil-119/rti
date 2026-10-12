@@ -1,5 +1,7 @@
 <script lang="ts">
   import Icon from '$lib/components/Icon.svelte';
+  import { supporterState } from '$lib/auth/session.svelte';
+  import PricingModal from './PricingModal.svelte';
   import { showDashboardToast } from './toasts.svelte.ts';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
@@ -8,6 +10,8 @@
     view: string;
   }
   let { view }: Props = $props();
+
+  let showSupportModal = $state(false);
 
   const supporting = $derived(
     view === 'new'
@@ -32,8 +36,47 @@
       </a>
     </div>
   </div>
-  <div class="hero-badge">
-    <span class="status-dot"></span>
-    <div><strong>Single Unlimited</strong><span>1 active runner</span></div>
+
+  <!-- svelte-ignore a11y_interactive_supports_focus -->
+  <div
+    class="hero-badge {supporterState.isSupporter ? 'supporter-hero-badge' : ''}"
+    role="button"
+    tabindex="0"
+    onclick={() => showSupportModal = true}
+    onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') showSupportModal = true; }}
+    title="Click to view software details and Patreon perks"
+  >
+    <span class="status-dot {supporterState.isSupporter ? 'supporter-dot' : ''}"></span>
+    <div>
+      {#if supporterState.isSupporter}
+        <strong>💎 Patreon Supporter</strong><span>Thank you for your support!</span>
+      {:else}
+        <strong>100% Free Software</strong><span>Support on Patreon</span>
+      {/if}
+    </div>
   </div>
 </section>
+
+<PricingModal open={showSupportModal} onClose={() => showSupportModal = false} />
+
+<style>
+  .hero-badge {
+    cursor: pointer;
+    transition: transform 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+  }
+  .hero-badge:hover {
+    transform: translateY(-2px);
+    border-color: rgba(255, 255, 255, 0.25);
+  }
+  .supporter-hero-badge {
+    background: linear-gradient(135deg, rgba(234, 179, 8, 0.18), rgba(249, 115, 22, 0.18)) !important;
+    border: 1px solid rgba(234, 179, 8, 0.45) !important;
+  }
+  .supporter-hero-badge strong {
+    color: #fef08a !important;
+  }
+  .supporter-dot {
+    background: #fde047 !important;
+    box-shadow: 0 0 10px #fde047 !important;
+  }
+</style>

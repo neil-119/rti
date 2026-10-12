@@ -17,7 +17,7 @@
         <p id="login-error" class="error" style="display: none; margin-top: 12px;"></p>
       </div>
     </main>
-    
+
     <!-- Runner Dashboard -->
     <main class="dashboard-shell" id="runner-container" style="display: none;">
       <aside class="sidebar">
@@ -28,7 +28,7 @@
         <div class="tabs">
           <div class="tab active" data-target="tab-status">Status</div>
           <div class="tab" data-target="tab-assets">Assets</div>
-          <div class="tab" data-target="tab-models">Mock Models</div>
+          <div class="tab" data-target="tab-models">Models</div>
           <div class="tab" data-target="tab-logs">Logs</div>
           <div class="tab" data-target="tab-settings">Settings</div>
         </div>
@@ -44,6 +44,59 @@
           <div class="status-row"><span>Backend API</span><span id="backend" class="mono">-</span></div>
           <div class="status-row"><span>Working Directory</span><span id="status-working-dir" class="mono">-</span></div>
           <pre id="detail"></pre>
+
+          <!-- Host System Hardware Details -->
+          <div class="hardware-card" style="margin-top: 24px; padding: 18px; background: #0c101c; border: 1px solid #232d44; border-radius: 12px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="font-size: 18px;">🖥️</span>
+                <h3 style="margin: 0; font-size: 15px; color: #fff; font-weight: 600;">Host System Hardware</h3>
+              </div>
+              <span id="hardware-scan-status" style="font-size: 11px; color: #52e58d; font-weight: 700; background: rgba(82, 229, 141, 0.1); border: 1px solid rgba(82, 229, 141, 0.25); padding: 2px 8px; border-radius: 10px;">● Detected</span>
+            </div>
+
+            <div class="hardware-grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+              <div class="hw-item" style="padding: 12px; background: #070a14; border-radius: 8px; border: 1px solid rgba(255,255,255,0.06);">
+                <span style="color: #8da4d8; font-size: 11px; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">GPU & Dedicated VRAM</span>
+                <div id="hw-gpu" style="color: #fff; font-weight: 600; font-size: 13px; margin-top: 4px;">Scanning hardware...</div>
+                <div id="hw-vram" style="color: #52e58d; font-size: 12px; font-weight: 700; margin-top: 2px;">-</div>
+              </div>
+
+              <div class="hw-item" style="padding: 12px; background: #070a14; border-radius: 8px; border: 1px solid rgba(255,255,255,0.06);">
+                <span style="color: #8da4d8; font-size: 11px; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">CPU Processor</span>
+                <div id="hw-cpu" style="color: #fff; font-weight: 600; font-size: 13px; margin-top: 4px;">Scanning hardware...</div>
+                <div id="hw-cores" style="color: #8da4d8; font-size: 12px; margin-top: 2px;">-</div>
+              </div>
+
+              <div class="hw-item" style="padding: 12px; background: #070a14; border-radius: 8px; border: 1px solid rgba(255,255,255,0.06);">
+                <span style="color: #8da4d8; font-size: 11px; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">System Memory (RAM)</span>
+                <div id="hw-ram" style="color: #fff; font-weight: 600; font-size: 13px; margin-top: 4px;">Scanning hardware...</div>
+              </div>
+
+              <div class="hw-item" style="padding: 12px; background: #070a14; border-radius: 8px; border: 1px solid rgba(255,255,255,0.06);">
+                <span style="color: #8da4d8; font-size: 11px; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">Storage Enclave Capacity</span>
+                <div id="hw-disk" style="color: #fff; font-weight: 600; font-size: 13px; margin-top: 4px;">Scanning storage...</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- WebRTC Direct P2P & AI Debugging Guide -->
+          <div class="webrtc-notice-card" style="margin-top: 20px; padding: 18px; background: radial-gradient(100% 100% at 0% 0%, rgba(56, 189, 248, 0.08) 0%, rgba(7, 10, 20, 0.7) 100%), #0c101c; border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 12px;">
+            <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 8px;">
+              <span style="font-size: 20px;">🌐</span>
+              <div>
+                <h3 style="margin: 0; font-size: 15px; color: #f1f5f9; font-weight: 600;">Direct Peer-to-Peer WebRTC Architecture</h3>
+                <span style="font-size: 12px; color: #94a3b8;">Direct media streaming with metadata-only cloud signaling and public STUN discovery</span>
+              </div>
+            </div>
+            <p style="margin: 0 0 12px 0; font-size: 12px; line-height: 1.5; color: #94a3b8;">
+              RTI streams audio, video, images, and model data <strong>directly peer-to-peer</strong> using WebRTC and public STUN discovery. Cloud servers handle lightweight orchestration metadata only, with zero cloud media relay servers.
+            </p>
+            <div style="padding: 12px 14px; background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(56, 189, 248, 0.18); border-radius: 8px; font-size: 12px; color: #cbd5e1; line-height: 1.5;">
+              <strong style="color: #38bdf8; display: block; margin-bottom: 4px;">💡 Having issues connecting RTI to this runner?</strong>
+              Direct WebRTC P2P relies on successful ICE candidate gathering and NAT traversal over public STUN. If connection negotiation fails, inspect candidate gathering states in your client's WebRTC internals (e.g. <code>chrome://webrtc-internals</code> or <code>about:webrtc</code>) and check host NAT/firewall diagnostics to verify reflexive candidate discovery. Once direct connectivity is established, media streams peer-to-peer with zero cloud relay.
+            </div>
+          </div>
         </div>
 
         <!-- Assets -->
@@ -112,10 +165,88 @@
           <ul id="assets-list" class="asset-list"></ul>
         </div>
 
-        <!-- Mock Models -->
+        <!-- Models Tab -->
         <div id="tab-models" class="tab-content card">
-          <h2>Mock Models</h2>
-          <p class="intro">Model execution is mocked in this view. Future inference modules will be downloaded here.</p>
+          <div class="models-header" style="display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 20px;">
+            <div>
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <h2 style="margin: 0;">Safetensors Model Weights Catalog</h2>
+                <span style="font-size: 11px; background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); padding: 2px 8px; border-radius: 10px; font-weight: 700;">ONLY .safetensors</span>
+              </div>
+              <p class="intro" style="margin-top: 4px;">Identify and evaluate compatible model weights for this runner's GPU (Recommendation Only).</p>
+            </div>
+            <button id="refresh-models-btn" class="btn-secondary btn-sm">🔄 Refresh Catalog</button>
+          </div>
+
+          <!-- Auto Mode Recommendation Section -->
+          <div class="auto-mode-card" style="padding: 20px; background: radial-gradient(100% 100% at 50% 0%, rgba(143, 77, 255, 0.12) 0%, rgba(7, 10, 20, 0.8) 100%), #0c101c; border: 1px solid rgba(143, 77, 255, 0.3); border-radius: 14px; margin-bottom: 24px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;">
+              <div>
+                <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: #a855f7;">Smart Scheduling</span>
+                <h3 style="margin: 4px 0 0 0; font-size: 16px; color: #fff;">⚡ Recommended Optimal Weights</h3>
+              </div>
+              <span id="current-auto-mode-badge" style="font-size: 11px; background: rgba(168, 85, 247, 0.2); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.4); padding: 3px 10px; border-radius: 12px; font-weight: 600;">Recommendation Only</span>
+            </div>
+
+            <p style="margin: 0 0 16px 0; font-size: 13px; color: #9aa4be; line-height: 1.5;">
+              Review the recommended combination of safetensors quants calibrated specifically for your <strong><span id="auto-gpu-label">GPU</span></strong> (Recommendation Only).
+            </p>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px;">
+              <!-- Option 1: Parallelism -->
+              <div class="auto-mode-box" style="padding: 16px; background: #070a14; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; display: flex; flex-direction: column;">
+                <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 6px;">
+                  <span style="font-size: 16px;">⚡</span>
+                  <strong style="color: #38bdf8; font-size: 14px;">Prioritize Parallelism</strong>
+                </div>
+                <p style="font-size: 12px; color: #94a3b8; line-height: 1.45; margin: 0 0 12px 0; flex-grow: 1;">
+                  Selects compact, high-efficiency quants (e.g. W6A8 / FP8-Scaled) so multiple models (Video + Audio + Text) fit <strong>simultaneously into VRAM</strong>. Eliminates model loading/unloading delays for parallel pipelines.
+                </p>
+                <button type="button" id="btn-auto-parallelism" class="submit" style="width: 100%; padding: 10px; font-size: 13px; font-weight: 600;">
+                  Apply Parallelism Mode
+                </button>
+              </div>
+
+              <!-- Option 2: Quality -->
+              <div class="auto-mode-box" style="padding: 16px; background: #070a14; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; display: flex; flex-direction: column;">
+                <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 6px;">
+                  <span style="font-size: 16px;">🎨</span>
+                  <strong style="color: #f59e0b; font-size: 14px;">Prioritize Quality</strong>
+                </div>
+                <p style="font-size: 12px; color: #94a3b8; line-height: 1.45; margin: 0 0 12px 0; flex-grow: 1;">
+                  Selects the highest precision quants (e.g. Studio INT8-ConvRot / BF16) your VRAM can hold for maximum output fidelity. Runner will unload/reload weights when alternating across different creative tasks.
+                </p>
+                <button type="button" id="btn-auto-quality" class="btn-secondary" style="width: 100%; padding: 10px; font-size: 13px; font-weight: 600;">
+                  Apply Quality Mode
+                </button>
+              </div>
+            </div>
+
+            <div id="auto-mode-result-box" style="display: none; margin-top: 16px; padding: 12px 16px; background: rgba(30, 41, 59, 0.7); border: 1px solid rgba(143, 77, 255, 0.3); border-radius: 8px; font-size: 13px; color: #e2e8f0;"></div>
+          </div>
+
+          <!-- Pool Coordination (Divide & Conquer) Banner -->
+          <div class="pool-coordination-card" style="margin-bottom: 24px; padding: 14px 18px; background: #080c18; border: 1px solid #1e2844; border-radius: 10px; display: flex; align-items: center; gap: 14px;">
+            <span style="font-size: 24px;">🤝</span>
+            <div style="flex: 1;">
+              <strong style="color: #fff; font-size: 13px; display: block; margin-bottom: 2px;">Pool Coordination · Divide & Conquer</strong>
+              <p id="pool-coordination-text" style="margin: 0; font-size: 12px; color: #8da4d8; line-height: 1.45;">
+                Coordinating with RTI API to discover models hosted across other runners in your pool...
+              </p>
+            </div>
+          </div>
+
+          <!-- Filter Pills -->
+          <div class="modality-filters" style="display: flex; gap: 8px; margin-bottom: 18px;">
+            <button type="button" class="modality-filter-btn active" data-filter="all">All Models</button>
+            <button type="button" class="modality-filter-btn" data-filter="Video">🎬 Video (MiniMax-H3)</button>
+            <button type="button" class="modality-filter-btn" data-filter="Image">🖼️ Image (Flux.1)</button>
+            <button type="button" class="modality-filter-btn" data-filter="Audio">🎙️ Audio (Whisper)</button>
+            <button type="button" class="modality-filter-btn" data-filter="Text">📝 Text (Llama 3.1)</button>
+          </div>
+
+          <!-- Models List Grid -->
+          <div id="models-list" class="models-grid" style="display: grid; gap: 16px;"></div>
         </div>
 
         <!-- Logs -->

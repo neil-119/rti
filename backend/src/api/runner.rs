@@ -77,15 +77,13 @@ pub async fn register(
 
 pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<Runner>>> {
     let claims = resolve_claims(&state, &headers).await?;
-    let active_peers = state.active_peers.read().await;
-    let items: Vec<Runner> = state
-        .repo
-        .list_runners(&claims.tenant_id)
-        .await?
+    let runners = state.repo.list_runners(&claims.tenant_id).await?;
+    let active_peers = state.active_peers.read().unwrap();
+    let items: Vec<Runner> = runners
         .into_iter()
         .filter(|runner| runner.firebase_uid == claims.uid)
         .map(|mut runner| {
-            let is_online = active_peers.contains(&runner.id);
+            let is_online = active_peers.contains_key(&runner.id);
             runner.status = if is_online {
                 crate::models::RunnerStatus::Active
             } else {
@@ -190,7 +188,7 @@ pub async fn stats(
         .filter(|t| t.status == crate::models::TakeStatus::Completed)
         .count();
 
-    let is_online = state.active_peers.read().await.contains(&runner_id);
+    let is_online = state.active_peers.read().unwrap().contains_key(&runner_id);
     let dynamic_status = if is_online {
         crate::models::RunnerStatus::Active
     } else {

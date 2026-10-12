@@ -1,32 +1,68 @@
 <script lang="ts">
   import Icon from '$lib/components/Icon.svelte';
+  import { supporterState } from '$lib/auth/session.svelte';
   import PricingModal from './PricingModal.svelte';
 
   const features = [
     'Unlimited local AI generation',
-    '1 active runner',
-    'Zero cloud hosting required',
+    'No runner limits — connect any machine',
+    'Zero cloud subscriptions or paywalls',
   ];
 
-  let showPricing = $state(false);
+  let showSupportModal = $state(false);
 </script>
 
 <section class="panel compact-panel plan-panel" aria-labelledby="plan-heading">
   <div class="compact-heading">
-    <div><span class="section-kicker">Current Plan</span><h2 id="plan-heading">Single Unlimited</h2></div>
-    <span class="plan-pill active-pill">Active</span>
+    <div>
+      <span class="section-kicker">Software License</span>
+      <h2 id="plan-heading">100% Free & Open Source</h2>
+    </div>
+    {#if supporterState.isSupporter}
+      <span class="plan-pill supporter-pill">💎 Supporter</span>
+    {:else}
+      <span class="plan-pill active-pill">Free Forever</span>
+    {/if}
   </div>
-  <p class="plan-copy">Unlimited local AI generation for 1 active runner. Subject to fair-use policy.</p>
+  <p class="plan-copy">
+    RTI has no paywalls or tiered limits. Powered entirely by the hardware you own and supported by our community.
+  </p>
   <ul class="feature-list">
     {#each features as feature (feature)}
       <li><Icon name="check" size={16} /><span>{feature}</span></li>
     {/each}
   </ul>
-  <div class="upgrade-note">
+  <div class="upgrade-note {supporterState.isSupporter ? 'supporter-active-note' : ''}">
     <Icon name="crown" size={19} />
-    <p><strong>Support RTI</strong><span>Unlock more runners and early access via Patreon.</span></p>
+    <p>
+      {#if supporterState.isSupporter}
+        <strong>Patreon Supporter Active</strong>
+        <span>Thank you for keeping RTI servers online and free for everyone!</span>
+      {:else}
+        <strong>Support RTI on Patreon</strong>
+        <span>Help cover cloud hosting, join our private Discord, and vote on features.</span>
+      {/if}
+    </p>
   </div>
-  <button class="button button-plan" type="button" onclick={() => showPricing = true}>See upgrade options</button>
+  <button class="button button-plan" type="button" onclick={() => showSupportModal = true}>
+    {supporterState.isSupporter ? '⭐ View Supporter Perks' : '❤️ Support on Patreon'}
+  </button>
 </section>
 
-<PricingModal open={showPricing} onClose={() => showPricing = false} />
+<PricingModal open={showSupportModal} onClose={() => showSupportModal = false} />
+
+<style>
+  .supporter-pill {
+    background: linear-gradient(135deg, rgba(234, 179, 8, 0.25), rgba(249, 115, 22, 0.25)) !important;
+    border: 1px solid rgba(234, 179, 8, 0.5) !important;
+    color: #fde047 !important;
+    font-weight: 700;
+  }
+  .supporter-active-note {
+    background: linear-gradient(135deg, rgba(234, 179, 8, 0.12), rgba(249, 115, 22, 0.12)) !important;
+    border-color: rgba(234, 179, 8, 0.3) !important;
+  }
+  .supporter-active-note strong {
+    color: #fef08a !important;
+  }
+</style>

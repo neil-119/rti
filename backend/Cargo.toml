@@ -22,6 +22,8 @@ bson = { version = "2", features = ["chrono"] }
 futures-util = "0.3"
 tower-http = { version = "0.5", features = ["trace", "cors"] }
 firebase-auth = "0.5.1"
+sha2 = "0.10"
+base64 = "0.22"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

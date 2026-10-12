@@ -7,6 +7,40 @@ export const sessionState = $state({
   error: null as string | null,
 });
 
+function getInitialSupporter(): boolean {
+  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined' && window.localStorage) {
+    try {
+      return window.localStorage.getItem('rti_patreon_supporter') === 'true';
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export const supporterState = $state({
+  isSupporter: getInitialSupporter(),
+  setSupporter(value: boolean) {
+    this.isSupporter = value;
+    if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined' && window.localStorage) {
+      try {
+        window.localStorage.setItem('rti_patreon_supporter', String(value));
+      } catch {}
+    }
+  },
+  toggle() {
+    this.setSupporter(!this.isSupporter);
+  },
+  reset() {
+    this.isSupporter = false;
+    if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined' && window.localStorage) {
+      try {
+        window.localStorage.removeItem('rti_patreon_supporter');
+      } catch {}
+    }
+  }
+});
+
 export async function fetchSession(apiClient: RtiApiClient) {
   sessionState.loading = true;
   sessionState.error = null;
@@ -55,4 +89,5 @@ export function clearSession() {
   sessionState.selectedTenantId = null;
   sessionState.error = null;
   sessionState.loading = false;
+  supporterState.reset();
 }

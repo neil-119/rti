@@ -48,19 +48,70 @@ fn bounded_identifier(key: &'static str) -> Result<String, ConfigError> {
     Ok(value)
 }
 
+/// Validates base URLs according to the RTI secure URL policy:
+/// - Must parse as an absolute HTTP or HTTPS URL with a valid host
+/// - Non-loopback hosts must use HTTPS to prevent plaintext credential exposure
+/// - Explicit loopback development hosts (127.0.0.1, localhost, ::1) are permitted with HTTP
+/// - Must not contain credentials (userinfo), URL fragments, or query parameters
+pub fn validate_secure_base_url(raw: &str, field: &'static str) -> Result<Url, ConfigError> {
+    let url = Url::parse(raw).map_err(|error| ConfigError::Invalid {
+        field,
+        reason: error.to_string(),
+    })?;
+
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ConfigError::Invalid {
+            field,
+            reason: "must be an http or https URL".into(),
+        });
+    }
+
+    let host = url.host_str().ok_or_else(|| ConfigError::Invalid {
+        field,
+        reason: "URL must include a host".into(),
+    })?;
+
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ConfigError::Invalid {
+            field,
+            reason: "URL must not contain user credentials".into(),
+        });
+    }
+
+    if url.fragment().is_some() {
+        return Err(ConfigError::Invalid {
+            field,
+            reason: "base URL must not contain a fragment".into(),
+        });
+    }
+
+    if url.query().is_some() {
+        return Err(ConfigError::Invalid {
+            field,
+            reason: "base URL must not contain query parameters".into(),
+        });
+    }
+
+    let is_loopback = host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]";
+
+    if url.scheme() == "http" && !is_loopback {
+        return Err(ConfigError::Invalid {
+            field,
+            reason: "non-loopback hosts must use HTTPS to prevent plaintext credential exposure".into(),
+        });
+    }
+
+    Ok(url)
+}
+
 impl RunnerConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let backend_url =
-            Url::parse(&required("RTI_BACKEND_URL")?).map_err(|error| ConfigError::Invalid {
-                field: "RTI_BACKEND_URL",
-                reason: error.to_string(),
-            })?;
-        if !matches!(backend_url.scheme(), "http" | "https") || backend_url.host_str().is_none() {
-            return Err(ConfigError::Invalid {
-                field: "RTI_BACKEND_URL",
-                reason: "must be an absolute http(s) URL with a host".into(),
-            });
-        }
+        let backend_raw = required("RTI_BACKEND_URL")?;
+        let backend_url = validate_secure_base_url(&backend_raw, "RTI_BACKEND_URL")?;
+
         let stun_url = env::var("RTI_STUN_URL").unwrap_or_else(|_| CLOUDFLARE_STUN_URL.into());
         if stun_url != CLOUDFLARE_STUN_URL {
             return Err(ConfigError::Invalid {
@@ -99,5 +150,31 @@ mod tests {
     #[test]
     fn cloudflare_stun_is_fixed() {
         assert_eq!(CLOUDFLARE_STUN_URL, "stun:stun.cloudflare.com:3478");
+    }
+
+    #[test]
+    fn test_remote_http_rejected() {
+        let res = validate_secure_base_url("http://api.example.com", "RTI_BACKEND_URL");
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("non-loopback hosts must use HTTPS"));
+    }
+
+    #[test]
+    fn test_remote_https_accepted() {
+        let res = validate_secure_base_url("https://api.example.com:8443", "RTI_BACKEND_URL");
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn test_loopback_http_accepted() {
+        assert!(validate_secure_base_url("http://127.0.0.1:8081", "RTI_BACKEND_URL").is_ok());
+        assert!(validate_secure_base_url("http://localhost:8080", "RTI_FRONTEND_URL").is_ok());
+    }
+
+    #[test]
+    fn test_userinfo_and_fragment_rejected() {
+        assert!(validate_secure_base_url("https://user:pass@api.example.com", "RTI_BACKEND_URL").is_err());
+        assert!(validate_secure_base_url("https://api.example.com#section", "RTI_BACKEND_URL").is_err());
+        assert!(validate_secure_base_url("https://api.example.com?query=1", "RTI_BACKEND_URL").is_err());
     }
 }

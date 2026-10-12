@@ -2076,6 +2076,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
+ "base64 0.22.1",
  "bson",
  "chrono",
  "dotenvy",
@@ -2085,6 +2086,7 @@ dependencies = [
  "mongodb",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 1.0.69",
  "tokio",
  "tower",

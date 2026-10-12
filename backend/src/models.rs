@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const COLL_TEAMS: &str = "teams";
+pub const COLL_TEAM_MEMBERSHIPS: &str = "team_memberships";
 pub const COLL_TENANTS: &str = "tenants";
 pub const COLL_MEMBERSHIPS: &str = "memberships";
 pub const COLL_PROJECTS: &str = "projects";
@@ -106,6 +107,34 @@ impl Team {
             tenant_id: tenant_id.to_string(),
             name: dto.name,
             description: dto.description,
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- team memberships
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TeamMembership {
+    pub id: String,
+    pub tenant_id: String,
+    pub team_id: String,
+    pub firebase_uid: String,
+    pub role: Role,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl TeamMembership {
+    pub fn new(tenant_id: &str, team_id: &str, firebase_uid: &str, role: Role) -> Self {
+        let ts = now();
+        TeamMembership {
+            id: new_id(),
+            tenant_id: tenant_id.to_string(),
+            team_id: team_id.to_string(),
+            firebase_uid: firebase_uid.to_string(),
+            role,
             created_at: ts,
             updated_at: ts,
         }

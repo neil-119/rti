@@ -9,6 +9,7 @@
     loginWithGoogle,
   } from '../../lib/auth/firebase.svelte';
   import { safeTarget } from '../../lib/auth/safeTarget';
+  import { createRtiApiClient } from '$lib/api/rti';
   import Footer from '$lib/components/Footer.svelte';
 
   let email = $state('');
@@ -16,19 +17,83 @@
   let submitting = $state(false);
   let submittingGoogle = $state(false);
   let formError = $state<string | null>(null);
+  let runnerExchanging = $state(false);
+  let runnerExchangeAttempted = $state(false);
   let mode = $state<'login' | 'signup'>('login');
 
   const intended = $derived(safeTarget(page.url.searchParams.get('next')));
 
+  function validateRunnerCallback(raw: string | null): URL | null {
+    if (!raw) return null;
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== 'http:') return null;
+      if (url.hostname !== '127.0.0.1') return null;
+      if (url.port !== '13337') return null;
+      if (url.pathname !== '/auth/callback') return null;
+      if (url.username || url.password || url.hash) return null;
+      return url;
+    } catch {
+      return null;
+    }
+  }
+
+  function retryRunnerExchange() {
+    runnerExchangeAttempted = false;
+    formError = null;
+  }
+
   $effect(() => {
-    if (browser && !authState.initializing && authState.user) {
+    if (browser && !authState.initializing && authState.user && !runnerExchanging && !runnerExchangeAttempted) {
       const user = authState.user;
-      const runnerCallback = page.url.searchParams.get('runner_callback');
-      if (runnerCallback) {
-        user.getIdToken().then(token => {
-          const refreshToken = user.refreshToken || '';
-          window.location.assign(`${runnerCallback}?token=${token}&refresh_token=${refreshToken}`);
-        });
+      const rawRunnerCallback = page.url.searchParams.get('runner_callback');
+      if (rawRunnerCallback) {
+        const loopbackUrl = validateRunnerCallback(rawRunnerCallback);
+        if (!loopbackUrl) {
+          runnerExchangeAttempted = true;
+          formError = 'Invalid runner callback URL. Only http://127.0.0.1:13337/auth/callback is permitted.';
+          return;
+        }
+
+        const codeChallenge = page.url.searchParams.get('code_challenge');
+        if (
+          !codeChallenge ||
+          codeChallenge.length < 43 ||
+          codeChallenge.length > 128 ||
+          !/^[a-zA-Z0-9_-]+$/.test(codeChallenge)
+        ) {
+          runnerExchangeAttempted = true;
+          formError = 'Invalid or missing PKCE code_challenge parameter.';
+          return;
+        }
+
+        const stateParam = page.url.searchParams.get('state');
+        if (
+          !stateParam ||
+          stateParam.length < 16 ||
+          stateParam.length > 128 ||
+          !/^[a-zA-Z0-9_-]+$/.test(stateParam)
+        ) {
+          runnerExchangeAttempted = true;
+          formError = 'Invalid or missing state parameter. A secure 16-128 character state is required.';
+          return;
+        }
+
+        runnerExchanging = true;
+        runnerExchangeAttempted = true;
+        const api = createRtiApiClient();
+        api
+          .createRunnerCode(codeChallenge, stateParam, user.refreshToken || '')
+          .then(({ code }) => {
+            const redirectUrl = new URL(loopbackUrl.href);
+            redirectUrl.searchParams.set('code', code);
+            redirectUrl.searchParams.set('state', stateParam);
+            window.location.assign(redirectUrl.toString());
+          })
+          .catch((err) => {
+            runnerExchanging = false;
+            formError = `Failed to generate secure runner authorization code: ${err instanceof Error ? err.message : String(err)}`;
+          });
         return;
       }
 
@@ -119,7 +184,14 @@
         />
       </label>
       {#if formError || authState.authError}
-        <p class="error" role="alert">{formError || authState.authError}</p>
+        <div class="error-container">
+          <p class="error" role="alert">{formError || authState.authError}</p>
+          {#if runnerExchangeAttempted && !runnerExchanging && page.url.searchParams.get('runner_callback')}
+            <button type="button" class="retry-button" onclick={retryRunnerExchange}>
+              Retry Runner Authentication
+            </button>
+          {/if}
+        </div>
       {/if}
       <button class="submit" type="submit" disabled={submitting || authState.initializing}>
         {#if submitting}

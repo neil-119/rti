@@ -16,6 +16,30 @@ async fn require_team(state: &AppState, tenant_id: &str, id: &str) -> Result<()>
     Ok(())
 }
 
+async fn is_workspace_owner_or_team_member(
+    state: &AppState,
+    tenant_id: &str,
+    team_id: &str,
+    uid: &str,
+) -> Result<bool> {
+    // Check if user is Workspace Owner
+    if let Ok(memberships) = state.repo.list_user_memberships(uid).await {
+        if memberships
+            .iter()
+            .any(|m| m.tenant_id == tenant_id && m.role == Role::Owner)
+        {
+            return Ok(true);
+        }
+    }
+    // Check if user is a member of the team
+    if let Ok(team_members) = state.repo.list_team_memberships(tenant_id, team_id).await {
+        if team_members.iter().any(|m| m.firebase_uid == uid) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn delete_take_tree(state: &AppState, tenant_id: &str, id: &str) -> Result<bool> {
     let Some(take) = state.repo.get_take(tenant_id, id).await? else {
         return Ok(false);
@@ -124,6 +148,8 @@ pub async fn create_team(
     let claims = resolve_claims(&state, &headers).await?;
     let model = Team::new(&claims.tenant_id, dto);
     state.repo.create_team(&model).await?;
+    let membership = TeamMembership::new(&claims.tenant_id, &model.id, &claims.uid, Role::Owner);
+    state.repo.create_team_membership(&membership).await?;
     Ok((StatusCode::CREATED, Json(model)))
 }
 
@@ -168,6 +194,11 @@ pub async fn delete_team(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let claims = resolve_claims(&state, &headers).await?;
+    if !is_workspace_owner_or_team_member(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can delete this team".to_string(),
+        ));
+    }
     if delete_team_tree(&state, &claims.tenant_id, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -218,6 +249,11 @@ pub async fn create_project(
 ) -> Result<(StatusCode, Json<Project>)> {
     let claims = resolve_claims(&state, &headers).await?;
     require_team(&state, &claims.tenant_id, &dto.team_id).await?;
+    if !is_workspace_owner_or_team_member(&state, &claims.tenant_id, &dto.team_id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can create projects in this team".to_string(),
+        ));
+    }
     let model = Project::new(&claims.tenant_id, dto);
     state.repo.create_project(&model).await?;
 
@@ -325,8 +361,18 @@ pub async fn update_project(
         .get_project(&claims.tenant_id, &id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if !is_workspace_owner_or_team_member(&state, &claims.tenant_id, &existing.team_id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only the owning team or workspace owner can modify project settings".to_string(),
+        ));
+    }
     if let Some(team_id) = dto.team_id.as_ref() {
         require_team(&state, &claims.tenant_id, team_id).await?;
+        if !is_workspace_owner_or_team_member(&state, &claims.tenant_id, team_id, &claims.uid).await? {
+            return Err(ApiError::Forbidden(
+                "cannot reassign project to a team you are not a member of".to_string(),
+            ));
+        }
     }
     let updated = apply_project(existing, dto);
     let saved = state
@@ -343,6 +389,18 @@ pub async fn delete_project(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let claims = resolve_claims(&state, &headers).await?;
+    let existing = state
+        .repo
+        .get_project(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    if !is_workspace_owner_or_team_member(&state, &claims.tenant_id, &existing.team_id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only the owning team or workspace owner can delete this project".to_string(),
+        ));
+    }
+
     if delete_project_tree(&state, &claims.tenant_id, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {

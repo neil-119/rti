@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "desktop")]
 use std::time::UNIX_EPOCH;
+#[cfg(feature = "desktop")]
 use tauri::{AppHandle, Manager};
 use thiserror::Error;
 
@@ -34,6 +36,7 @@ pub struct AssetMetadata {
 }
 
 /// Helper to get default assets directory `<app_data_dir>/assets`
+#[cfg(feature = "desktop")]
 pub fn get_default_assets_dir(app: &AppHandle) -> Result<PathBuf, EnclaveError> {
     let mut path = app.path().app_data_dir().map_err(|_| EnclaveError::AppDataDirNotFound)?;
     path.push("assets");
@@ -44,6 +47,7 @@ pub fn get_default_assets_dir(app: &AppHandle) -> Result<PathBuf, EnclaveError> 
 }
 
 /// Retrieve the active working directory (custom if configured, otherwise default)
+#[cfg(feature = "desktop")]
 pub fn get_assets_dir(app: &AppHandle) -> Result<PathBuf, EnclaveError> {
     if let Ok(entry) = keyring::Entry::new("rti_runner", "working_dir") {
         if let Ok(custom_dir) = entry.get_password() {
@@ -61,7 +65,30 @@ pub fn get_assets_dir(app: &AppHandle) -> Result<PathBuf, EnclaveError> {
     get_default_assets_dir(app)
 }
 
+/// Fallback / standalone enclave directory accessor without AppHandle
+pub fn get_enclave_dir() -> Result<PathBuf, EnclaveError> {
+    if let Ok(entry) = keyring::Entry::new("rti_runner", "working_dir") {
+        if let Ok(custom_dir) = entry.get_password() {
+            let custom_path = PathBuf::from(custom_dir.trim());
+            if !custom_path.as_os_str().is_empty() {
+                if !custom_path.exists() {
+                    let _ = fs::create_dir_all(&custom_path);
+                }
+                if custom_path.is_dir() {
+                    return Ok(custom_path);
+                }
+            }
+        }
+    }
+    let default_path = std::env::temp_dir().join("rti_assets");
+    if !default_path.exists() {
+        let _ = fs::create_dir_all(&default_path);
+    }
+    Ok(default_path)
+}
+
 /// Configure a custom working directory in the OS keyring
+#[cfg(feature = "desktop")]
 pub fn set_working_dir(app: &AppHandle, new_dir: &str) -> Result<PathBuf, EnclaveError> {
     let trimmed = new_dir.trim();
     if trimmed.is_empty() {
@@ -82,6 +109,7 @@ pub fn set_working_dir(app: &AppHandle, new_dir: &str) -> Result<PathBuf, Enclav
 }
 
 /// Reset working directory to default
+#[cfg(feature = "desktop")]
 pub fn reset_working_dir(app: &AppHandle) -> Result<PathBuf, EnclaveError> {
     if let Ok(entry) = keyring::Entry::new("rti_runner", "working_dir") {
         let _ = entry.delete_credential();
@@ -195,6 +223,7 @@ pub fn infer_mime(filename: &str) -> String {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn list_assets(app: &AppHandle) -> Result<Vec<AssetMetadata>, EnclaveError> {
     let dir = get_assets_dir(app)?;
     if !dir.exists() {
@@ -231,6 +260,7 @@ pub fn list_assets(app: &AppHandle) -> Result<Vec<AssetMetadata>, EnclaveError> 
     Ok(assets)
 }
 
+#[cfg(feature = "desktop")]
 pub fn import_asset(app: &AppHandle, source_path: &Path) -> Result<AssetMetadata, EnclaveError> {
     let dir = get_assets_dir(app)?;
     let raw_name = source_path
@@ -257,6 +287,7 @@ pub fn import_asset(app: &AppHandle, source_path: &Path) -> Result<AssetMetadata
     })
 }
 
+#[cfg(feature = "desktop")]
 pub fn delete_asset(app: &AppHandle, id: &str) -> Result<(), EnclaveError> {
     let dir = get_assets_dir(app)?;
     let target = resolve_safe_path(&dir, id)?;
@@ -267,6 +298,7 @@ pub fn delete_asset(app: &AppHandle, id: &str) -> Result<(), EnclaveError> {
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 pub fn save_asset_bytes(app: &AppHandle, id: &str, data: &[u8]) -> Result<AssetMetadata, EnclaveError> {
     let dir = get_assets_dir(app)?;
     let target = resolve_safe_path(&dir, id)?;
@@ -288,6 +320,7 @@ pub fn save_asset_bytes(app: &AppHandle, id: &str, data: &[u8]) -> Result<AssetM
     })
 }
 
+#[cfg(feature = "desktop")]
 pub fn get_asset_path(app: &AppHandle, id: &str) -> Result<PathBuf, EnclaveError> {
     let dir = get_assets_dir(app)?;
     resolve_safe_path(&dir, id)

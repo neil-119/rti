@@ -8,16 +8,47 @@ use tokio::io::AsyncWriteExt;
 use crate::gateway::{ControlError, ControlPlane};
 use crate::model::{AckRequest, RunnerMessageRequest, RunnerMessageResponse};
 
-#[derive(Clone, Default)]
-pub struct CancellationToken(Arc<AtomicBool>);
+#[derive(Clone, Debug)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+    sender: Arc<tokio::sync::watch::Sender<bool>>,
+    receiver: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            sender: Arc::new(sender),
+            receiver,
+        }
+    }
+}
 
 impl CancellationToken {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
+        let _ = self.sender.send(true);
     }
 
     pub fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_for_cancellation(&self) {
+        if self.cancelled() {
+            return;
+        }
+        let mut rx = self.receiver.clone();
+        if *rx.borrow() {
+            return;
+        }
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
     }
 }
 
@@ -148,4 +179,74 @@ pub async fn post_metadata(
     message: RunnerMessageRequest,
 ) -> Result<RunnerMessageResponse, ControlError> {
     plane.send_message(message).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_cancellation_before_wait() {
+        let token = CancellationToken::default();
+        token.cancel();
+        assert!(token.cancelled());
+        // Must return immediately without hanging
+        tokio::time::timeout(Duration::from_millis(100), token.wait_for_cancellation())
+            .await
+            .expect("wait_for_cancellation should complete immediately when already cancelled");
+    }
+
+    #[tokio::test]
+    async fn test_multiple_concurrent_waiters() {
+        let token = CancellationToken::default();
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let t = token.clone();
+            handles.push(tokio::spawn(async move {
+                t.wait_for_cancellation().await;
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        token.cancel();
+
+        for h in handles {
+            tokio::time::timeout(Duration::from_secs(1), h)
+                .await
+                .expect("all waiters must complete without timeout")
+                .expect("task must join cleanly");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_cancellation_and_wait() {
+        let token = CancellationToken::default();
+        let mut handles = Vec::new();
+
+        for _ in 0..5 {
+            let t = token.clone();
+            handles.push(tokio::spawn(async move {
+                t.wait_for_cancellation().await;
+            }));
+        }
+
+        let mut cancel_handles = Vec::new();
+        for _ in 0..5 {
+            let t = token.clone();
+            cancel_handles.push(tokio::spawn(async move {
+                t.cancel();
+            }));
+        }
+
+        for h in cancel_handles {
+            h.await.unwrap();
+        }
+        for h in handles {
+            tokio::time::timeout(Duration::from_secs(1), h)
+                .await
+                .expect("waiter must complete without hanging")
+                .unwrap();
+        }
+        assert!(token.cancelled());
+    }
 }

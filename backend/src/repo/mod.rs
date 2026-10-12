@@ -1,4 +1,4 @@
-use crate::models::{Tenant, TenantMembership};
+use crate::models::{TeamMembership, Tenant, TenantMembership};
 pub mod memory;
 pub mod mongo;
 
@@ -34,6 +34,12 @@ pub trait Repository: Send + Sync {
     async fn list_teams(&self, tenant_id: &str) -> Result<Vec<Team>>;
     async fn update_team(&self, t: &Team) -> Result<Option<Team>>;
     async fn delete_team(&self, tenant_id: &str, id: &str) -> Result<bool>;
+
+    // team memberships
+    async fn create_team_membership(&self, m: &TeamMembership) -> Result<()>;
+    async fn list_team_memberships(&self, tenant_id: &str, team_id: &str) -> Result<Vec<TeamMembership>>;
+    async fn list_user_team_memberships(&self, tenant_id: &str, firebase_uid: &str) -> Result<Vec<TeamMembership>>;
+    async fn delete_team_membership(&self, tenant_id: &str, id: &str) -> Result<bool>;
 
     // projects
     async fn create_project(&self, p: &Project) -> Result<()>;

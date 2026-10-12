@@ -167,3 +167,31 @@ pre { margin: 20px 0 0; padding: 14px; white-space: pre-wrap; color: #b9c5e6; ba
 .field-status.error { color: #f87171; }
 
 .divider { height: 1px; background: var(--border); margin: 24px 0; }
+
+/* Models UI */
+.modality-filter-btn {
+  padding: 6px 12px;
+  background: #090e1d;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.modality-filter-btn:hover {
+  background: #151d36;
+  color: #fff;
+}
+.modality-filter-btn.active {
+  background: #38bdf8;
+  color: #000;
+  border-color: #38bdf8;
+}
+.model-card {
+  transition: border-color 0.15s ease;
+}
+.model-card:hover {
+  border-color: rgba(99, 102, 241, 0.4);
+}

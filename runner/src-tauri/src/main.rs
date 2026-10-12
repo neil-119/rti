@@ -11,8 +11,5 @@ fn main() {
         return;
     }
 
-    std::thread::spawn(|| {
-        rti_runner::start_asset_server_standalone();
-    });
     rti_runner::run()
 }

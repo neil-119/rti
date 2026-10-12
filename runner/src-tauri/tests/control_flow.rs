@@ -225,9 +225,9 @@ async fn poll_until_cancelled_backs_off_on_transient_errors() {
 
     let handle = tokio::spawn(async move { poll_until_cancelled(plane, token_clone).await });
 
-    // First two polls will fail and backoff, third will succeed and then the loop will poll again
-    // and wait for messages. Cancel it after a brief delay.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // First two polls will fail and backoff (50ms + 100ms + jitters), third will succeed.
+    // Allow adequate time for Windows timer scheduling before cancelling.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     token.cancel();
 
     let result = handle.await.unwrap();

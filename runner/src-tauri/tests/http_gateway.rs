@@ -16,19 +16,15 @@ struct MockTokenProvider {
 #[async_trait]
 impl TokenProvider for MockTokenProvider {
     async fn fresh_token(&self) -> Result<String, AuthError> {
-        match &self.token {
-            Ok(t) => Ok(t.clone()),
-            Err(AuthError::NotConfigured) => Err(AuthError::NotConfigured),
-            Err(AuthError::Placeholder) => Err(AuthError::Placeholder),
-        }
+        self.token.clone()
     }
 }
 
 fn test_config(url: Url) -> RunnerConfig {
     RunnerConfig {
         backend_url: url,
-        tenant_id: "test-tenant".into(),
-        runner_id: "test-runner".into(),
+        tenant_id: Some("test-tenant".into()),
+        runner_id: Some("test-runner".into()),
         firebase_project_id: "p".into(),
         firebase_auth_domain: "d".into(),
         firebase_api_key: "k".into(),
@@ -58,7 +54,7 @@ async fn poll_uses_current_token_and_tenant_header() {
         token: Ok("my-fresh-token".into()),
     });
 
-    let plane = HttpControlPlane::new(&config, provider);
+    let plane = HttpControlPlane::new(&config, provider, "test-tenant".into(), "test-runner".into());
     let result = plane.poll().await;
 
     assert!(
@@ -75,10 +71,23 @@ async fn failed_absent_auth_configuration() {
         token: Err(AuthError::NotConfigured),
     });
 
-    let plane = HttpControlPlane::new(&config, provider);
+    let plane = HttpControlPlane::new(&config, provider, "test-tenant".into(), "test-runner".into());
     let result = plane.poll().await;
     assert!(matches!(
         result,
         Err(rti_runner::gateway::ControlError::Unauthenticated)
     ));
+}
+
+#[test]
+fn standalone_asset_server_is_disabled_and_does_not_bind_port() {
+    // Calling start_asset_server_standalone() should return immediately
+    rti_runner::start_asset_server_standalone();
+
+    // Verify port 13338 is not bound
+    let listener = std::net::TcpListener::bind("127.0.0.1:13338");
+    assert!(
+        listener.is_ok(),
+        "Port 13338 must remain unbound and available"
+    );
 }

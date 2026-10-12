@@ -259,6 +259,21 @@ impl Repository for MongoRepository {
         self.delete(COLL_TEAMS, tenant_id, id).await
     }
 
+    async fn create_team_membership(&self, m: &TeamMembership) -> Result<()> {
+        self.set(COLL_TEAM_MEMBERSHIPS, &m.id, m).await
+    }
+    async fn list_team_memberships(&self, tenant_id: &str, team_id: &str) -> Result<Vec<TeamMembership>> {
+        let all: Vec<TeamMembership> = self.list(COLL_TEAM_MEMBERSHIPS, tenant_id).await?;
+        Ok(all.into_iter().filter(|m| m.team_id == team_id).collect())
+    }
+    async fn list_user_team_memberships(&self, tenant_id: &str, firebase_uid: &str) -> Result<Vec<TeamMembership>> {
+        let all: Vec<TeamMembership> = self.list(COLL_TEAM_MEMBERSHIPS, tenant_id).await?;
+        Ok(all.into_iter().filter(|m| m.firebase_uid == firebase_uid).collect())
+    }
+    async fn delete_team_membership(&self, tenant_id: &str, id: &str) -> Result<bool> {
+        self.delete(COLL_TEAM_MEMBERSHIPS, tenant_id, id).await
+    }
+
     async fn create_project(&self, p: &Project) -> Result<()> {
         self.set(COLL_PROJECTS, &p.id, p).await
     }

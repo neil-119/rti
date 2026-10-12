@@ -1,6 +1,7 @@
 import { getFirebaseIdToken } from '../auth/firebase.svelte';
 import { sessionState } from '../auth/session.svelte';
 import { PUBLIC_RTI_API_URL } from '$env/static/public';
+import { dev } from '$app/environment';
 
 export type FirebaseTokenSource = {
   getIdToken: () => Promise<string>;
@@ -243,6 +244,27 @@ export class RtiApiClient {
     await this.request<void>(`/auth/tenants/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
+  async createRunnerCode(codeChallenge: string, state: string, refreshToken?: string): Promise<{ code: string }> {
+    return this.request<{ code: string }>('/auth/runner-code', {
+      method: 'POST',
+      body: {
+        code_challenge: codeChallenge,
+        state,
+        id_token: await this.tokenSource.getIdToken(),
+        refresh_token: refreshToken ?? '',
+      },
+    });
+  }
+
+  async createSignalTicket(runnerId?: string): Promise<{ ticket: string; tenant_id: string; peer_id: string }> {
+    return this.request<{ ticket: string; tenant_id: string; peer_id: string }>('/api/v1/signal/ticket', {
+      method: 'POST',
+      body: {
+        runner_id: runnerId,
+      },
+    });
+  }
+
   private async request<T = unknown>(
     path: string,
     init: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown } = {},
@@ -280,6 +302,21 @@ export class RtiApiClient {
   }
 }
 
+export function validateApiUrl(rawUrl: string | undefined): string {
+  if (!rawUrl || !rawUrl.trim()) {
+    if (!dev) {
+      throw new Error('PUBLIC_RTI_API_URL must be configured in production');
+    }
+    return 'http://localhost:8081';
+  }
+  const parsed = new URL(rawUrl);
+  const isLoopback = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (!dev && !isLoopback && parsed.protocol !== 'https:') {
+    throw new Error('PUBLIC_RTI_API_URL must use HTTPS in production');
+  }
+  return rawUrl.replace(/\/+$/, '');
+}
+
 export function createRtiApiClient(): RtiApiClient {
-  return new RtiApiClient(PUBLIC_RTI_API_URL || 'http://localhost:8081');
+  return new RtiApiClient(validateApiUrl(PUBLIC_RTI_API_URL));
 }
