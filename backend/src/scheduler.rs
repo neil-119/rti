@@ -69,9 +69,12 @@ impl SchedulingScorer {
                 continue;
             }
 
-            // Must have the model Installed in inventory
+            // Must have the model Installed and supported in inventory
             let has_installed_model = r.inventory.iter().any(|item| {
-                item.model_id == target_model_id && item.state == InventoryState::Installed
+                item.model_id == target_model_id
+                    && item.state == InventoryState::Installed
+                    && (item.compatibility_state.eq_ignore_ascii_case("supported")
+                        || item.compatibility_state.eq_ignore_ascii_case("ok"))
             });
 
             if !has_installed_model {

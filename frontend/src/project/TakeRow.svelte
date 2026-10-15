@@ -49,12 +49,12 @@
       if (targetPriority > 0) {
         showProjectToast(
           '⚡ Take Prioritized',
-          `Take ${take.take_number || take.id} is now prioritized and guaranteed to run next!`,
+          `Take ${take.take_number ?? take.id} is now prioritized and guaranteed to run next!`,
         );
       } else {
         showProjectToast(
           'Priority Removed',
-          `Take ${take.take_number || take.id} returned to standard queue ordering.`,
+          `Take ${take.take_number ?? take.id} returned to standard queue ordering.`,
         );
       }
     } catch (err) {
@@ -68,7 +68,7 @@
     e.stopPropagation();
     closeMenu();
     projectState.promotedTake = take.id;
-    showProjectToast('Take Promoted', `Take ${take.take_number || take.id} is now the scene's promoted take.`);
+    showProjectToast('Take Promoted', `Take ${take.take_number ?? take.id} is now the scene's promoted take.`);
   }
 
   async function handleDelete(e: MouseEvent) {
@@ -77,14 +77,14 @@
     try {
       await api.deleteTake(take.id);
       projectState.takes = projectState.takes.filter((t) => t.id !== take.id);
-      showProjectToast('Take Deleted', `Take ${take.take_number || take.id} deleted.`);
+      showProjectToast('Take Deleted', `Take ${take.take_number ?? take.id} deleted.`);
     } catch (err) {
       showProjectToast('Error', err instanceof Error ? err.message : 'Failed to delete take');
     }
   }
 </script>
 
-<svelte:window onclick={closeMenu} />
+<svelte:window onclick={closeMenu} onkeydown={(e) => e.key === 'Escape' && closeMenu()} />
 
 <div
   class="take-row {selected ? 'selected' : ''} {promoted ? 'promoted' : ''} {isPrioritized ? 'is-prioritized' : ''}"
@@ -101,7 +101,7 @@
   <div class="take-thumb" style="background-image:url('{take.image}');background-position:{take.pos}"></div>
   <div class="take-copy">
     <h3>
-      Take {take.take_number || take.id}
+      Take {take.take_number ?? take.id}
       {#if isPrioritized}
         <span class="prioritized-badge">⚡ PRIORITIZED (RUN NEXT)</span>
       {/if}
@@ -136,7 +136,13 @@
       </button>
 
       {#if menuOpen}
-        <div class="dropdown-menu" role="menu">
+        <div
+          class="dropdown-menu"
+          role="menu"
+          tabindex="-1"
+          onclick={(e) => e.stopPropagation()}
+          onkeydown={(e) => e.stopPropagation()}
+        >
           <button
             class="menu-item prioritize-action"
             role="menuitem"

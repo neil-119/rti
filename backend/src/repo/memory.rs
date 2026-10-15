@@ -414,6 +414,12 @@ impl Repository for InMemoryRepository {
                     .unwrap_or(now);
 
                 let attempts = v.get("attempts").and_then(|a| a.as_u64()).unwrap_or(0) as u32;
+                let max_attempts = v.get("max_attempts").and_then(|m| m.as_u64()).unwrap_or(3) as u32;
+                let next_attempt_at = v.get("next_attempt_at")
+                    .and_then(|s| s.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or(created_at);
                 let priority = v.get("priority").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
                 let job_type = v.get("job_type").and_then(|s| s.as_str()).unwrap_or("take.ingest").to_string();
                 let job_id = v.get("id").and_then(|s| s.as_str()).unwrap_or("").to_string();
@@ -447,8 +453,10 @@ impl Repository for InMemoryRepository {
                     continue;
                 }
 
-                let is_queued = status_str == "queued"
-                    || (status_str == "in_progress" && lease_exp.map(|exp| exp <= now).unwrap_or(false));
+                let is_attempt_eligible = attempts < max_attempts && next_attempt_at <= now;
+                let is_queued = (status_str == "queued"
+                    || (status_str == "in_progress" && lease_exp.map(|exp| exp <= now).unwrap_or(false)))
+                    && is_attempt_eligible;
 
                 if is_queued {
                     let is_eligible = if let Some(ref m) = model_id {
@@ -484,7 +492,7 @@ impl Repository for InMemoryRepository {
             let age_secs = (now - created_at).num_seconds().max(0);
             let is_starving = age_secs > crate::models::STARVATION_TIMEOUT_SECS;
             let is_emergency = age_secs > crate::models::EMERGENCY_STARVATION_SECS;
-            let is_warm = model_id.as_ref() == detected_warm_model.as_ref();
+            let is_warm = detected_warm_model.is_some() && model_id.as_ref() == detected_warm_model.as_ref();
             let is_prioritized = priority > 0;
 
             let tier: u8 = if is_prioritized {

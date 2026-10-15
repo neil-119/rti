@@ -646,8 +646,10 @@ impl Repository for MongoRepository {
                 continue;
             }
 
-            let is_queued = job.status == JobStatus::Queued
-                || (job.status == JobStatus::InProgress && job.lease_expires_at.map(|exp| exp <= now).unwrap_or(false));
+            let is_attempt_eligible = job.attempts < job.max_attempts && job.next_attempt_at <= now;
+            let is_queued = (job.status == JobStatus::Queued
+                || (job.status == JobStatus::InProgress && job.lease_expires_at.map(|exp| exp <= now).unwrap_or(false)))
+                && is_attempt_eligible;
 
             if is_queued {
                 let is_eligible = if let Some(ref m) = job.model_id {
@@ -674,7 +676,7 @@ impl Repository for MongoRepository {
             let age_secs = (now - job.created_at).num_seconds().max(0);
             let is_starving = age_secs > crate::models::STARVATION_TIMEOUT_SECS;
             let is_emergency = age_secs > crate::models::EMERGENCY_STARVATION_SECS;
-            let is_warm = job.model_id.as_ref() == detected_warm_model.as_ref();
+            let is_warm = detected_warm_model.is_some() && job.model_id.as_ref() == detected_warm_model.as_ref();
             let is_prioritized = job.priority > 0;
 
             let tier: u8 = if is_prioritized {
@@ -806,7 +808,10 @@ impl Repository for MongoRepository {
                     "tenant_id": tenant_id,
                     "status": "queued",
                     "runner_id": {"$in": [runner_id, "*"]},
-                    "model_id": {"$exists": false}
+                    "$or": [
+                        {"model_id": {"$exists": false}},
+                        {"model_id": null}
+                    ]
                 },
                 doc! {"$set": {"runner_id": runner_id, "status": "in_progress", "updated_at": Self::now_bson(), "next_attempt_at": Self::now_bson()}, "$inc": {"attempts": 1}},
                 opts,
@@ -927,31 +932,40 @@ impl Repository for MongoRepository {
             }
         };
 
-        // Tier 3: Emergency Cold Starving (> 3600s old)
+        // Tier 3: Emergency Cold Starving (> 3600s old on cold models)
         let doc_emergency = match doc_prio {
             Some(d) => Some(d),
             None => {
-                let emergency_cutoff = now - chrono::Duration::seconds(crate::models::EMERGENCY_STARVATION_SECS);
-                let f = doc! {
-                    "tenant_id": tenant_id,
-                    "owner_uid": owner_uid,
-                    "model_id": {"$in": &clean_models},
-                    "created_at": {"$lte": Self::to_bson_dt(emergency_cutoff)},
-                    "$expr": {"$lt": ["$attempts", "$max_attempts"]},
-                    "next_attempt_at": {"$lte": Self::to_bson_dt(now)},
-                    "$or": [
-                        {"status": "queued"},
-                        {
-                            "status": "in_progress",
-                            "lease_expires_at": {"$lte": Self::to_bson_dt(now)}
-                        }
-                    ]
+                let cold_models: Vec<String> = if let Some(warm_id) = warm_model_id {
+                    clean_models.iter().filter(|m| m.as_str() != warm_id).cloned().collect()
+                } else {
+                    clean_models.clone()
                 };
-                let opts = FindOneAndUpdateOptions::builder()
-                    .return_document(Some(ReturnDocument::After))
-                    .sort(doc! {"created_at": 1})
-                    .build();
-                self.coll(COLL_JOBS).find_one_and_update(f, update.clone(), opts).await?
+                if cold_models.is_empty() {
+                    None
+                } else {
+                    let emergency_cutoff = now - chrono::Duration::seconds(crate::models::EMERGENCY_STARVATION_SECS);
+                    let f = doc! {
+                        "tenant_id": tenant_id,
+                        "owner_uid": owner_uid,
+                        "model_id": {"$in": &cold_models},
+                        "created_at": {"$lte": Self::to_bson_dt(emergency_cutoff)},
+                        "$expr": {"$lt": ["$attempts", "$max_attempts"]},
+                        "next_attempt_at": {"$lte": Self::to_bson_dt(now)},
+                        "$or": [
+                            {"status": "queued"},
+                            {
+                                "status": "in_progress",
+                                "lease_expires_at": {"$lte": Self::to_bson_dt(now)}
+                            }
+                        ]
+                    };
+                    let opts = FindOneAndUpdateOptions::builder()
+                        .return_document(Some(ReturnDocument::After))
+                        .sort(doc! {"created_at": 1})
+                        .build();
+                    self.coll(COLL_JOBS).find_one_and_update(f, update.clone(), opts).await?
+                }
             }
         };
 

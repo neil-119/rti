@@ -732,6 +732,12 @@ pub async fn create_take(
     take.job_id = Some(job_id.clone());
     take.job_status = Some(job_status);
     take.status = TakeStatus::Queued;
+    if take.priority > 0 {
+        if let Ok(Some(mut job)) = state.repo.get_job(&claims.tenant_id, &job_id).await {
+            job.priority = take.priority;
+            let _ = state.repo.update_job(&job).await;
+        }
+    }
     let take = match state.repo.update_take(&take).await {
         Ok(Some(take)) => take,
         Ok(None) => {
@@ -857,6 +863,11 @@ pub async fn prioritize_job(
         .get_job(&claims.tenant_id, &id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if let Some(ref owner) = job.owner_uid {
+        if owner != &claims.uid {
+            return Err(ApiError::Forbidden("job does not belong to caller".to_string()));
+        }
+    }
     let priority = payload.map(|p| p.0.priority).unwrap_or(1);
     job.priority = priority;
     job.updated_at = chrono::Utc::now();

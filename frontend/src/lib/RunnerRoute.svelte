@@ -144,6 +144,10 @@
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    if (queuePollTimer) {
+      clearInterval(queuePollTimer);
+      queuePollTimer = null;
+    }
   });
 </script>
 
@@ -265,7 +269,13 @@
       <div
         class="modal-card queue-modal"
         onclick={(e) => e.stopPropagation()}
-        onkeydown={(e) => e.stopPropagation()}
+        onkeydown={(e) => {
+          if (e.key === 'Escape') {
+            closeQueue();
+          } else {
+            e.stopPropagation();
+          }
+        }}
         role="dialog"
         tabindex="-1"
         aria-modal="true">
@@ -334,7 +344,7 @@
                     </div>
                     <div class="job-card-details">
                       <span>Attempts: {job.attempts}</span>
-                      <span>Running for: {job.age_secs}s</span>
+                      <span>Running for: {formatWaitTime(job.age_secs)}</span>
                       <span>Type: {job.job_type}</span>
                     </div>
                   </div>

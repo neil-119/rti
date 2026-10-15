@@ -2051,6 +2051,43 @@ async fn adaptive_scheduling_runner_queue_order_and_rank() {
     assert_eq!(queue_res.queued_jobs[1].queue_rank, Some(2));
 }
 
+#[tokio::test]
+async fn job_prioritization_requires_owner_authorization() {
+    let state = test_state(Config::test()).await;
+    let app = router(state.clone());
 
+    let job = Job::new_adaptive(
+        "tenant-A",
+        "test-user",
+        "model-A",
+        "task",
+        serde_json::json!({}),
+        Some("owner-job".into()),
+        3,
+    );
+    state.repo.create_job(&job).await.unwrap();
 
+    // other-user attempts to prioritize test-user's job
+    let (status, _) = request(
+        app.clone(),
+        Method::POST,
+        &format!("/jobs/{}/prioritize", job.id),
+        "Bearer tenant-A:other-user",
+        Some(serde_json::json!({"priority": 10})),
+    )
+    .await;
 
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // test-user (owner) can prioritize their own job
+    let (status_owner, _) = request(
+        app,
+        Method::POST,
+        &format!("/jobs/{}/prioritize", job.id),
+        "Bearer tenant-A:test-user",
+        Some(serde_json::json!({"priority": 10})),
+    )
+    .await;
+
+    assert_eq!(status_owner, StatusCode::OK);
+}
