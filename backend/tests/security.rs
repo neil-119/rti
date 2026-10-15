@@ -1230,8 +1230,8 @@ async fn adaptive_job_aging_fairness_supersedes_warm_preference() {
         Some("cold-1".into()),
         3,
     );
-    // Artificially age the cold job by 200 seconds (> 120s starvation cutoff)
-    starving_job.created_at = Utc::now() - chrono::Duration::seconds(200);
+    // Artificially age the cold job by 1900 seconds (> 1800s / 30m starvation cutoff)
+    starving_job.created_at = Utc::now() - chrono::Duration::seconds(1900);
     repo.create_job(&starving_job).await.unwrap();
 
     // Fresh warm job arrives just now
@@ -1383,7 +1383,7 @@ async fn adaptive_scheduling_bounded_aging_fairness_scan_order() {
     job_warm.created_at = now;
     repo.create_job(&job_warm).await.unwrap();
 
-    // Insert job 1 (second in bucket): cold model "wan-2.1", created 300s ago (starving, age > 120s)
+    // Insert job 1 (second in bucket): cold model "wan-2.1", created 1900s ago (starving, age > 1800s)
     let mut job_starving = Job::new_adaptive(
         tenant_id,
         owner_uid,
@@ -1393,12 +1393,12 @@ async fn adaptive_scheduling_bounded_aging_fairness_scan_order() {
         Some("idem-starving".into()),
         3,
     );
-    job_starving.created_at = now - chrono::Duration::seconds(300);
+    job_starving.created_at = now - chrono::Duration::seconds(1900);
     repo.create_job(&job_starving).await.unwrap();
 
     // Runner claims with warm_model_id = "flux.1".
     // Despite flux.1 being warm and placed first in the storage bucket,
-    // the starving job (> 120s) MUST be selected due to bounded aging fairness.
+    // the starving job (> 1800s) MUST be selected due to bounded aging fairness.
     let claimed = repo
         .claim_adaptive_job(
             tenant_id,
@@ -1414,7 +1414,7 @@ async fn adaptive_scheduling_bounded_aging_fairness_scan_order() {
 
     assert_eq!(
         claimed.id, job_starving.id,
-        "Aging fairness must pick starving cold job (>120s) over warm fresh job"
+        "Aging fairness must pick starving cold job (>1800s) over warm fresh job"
     );
     assert_eq!(claimed.model_id.as_deref(), Some("wan-2.1"));
 }
@@ -1903,25 +1903,25 @@ async fn adaptive_scheduling_anti_thrashing_drains_warm_starving_jobs() {
 
     let now = Utc::now();
 
-    // Model B has a starving job created 150s ago
+    // Model B has a starving job created 2000s ago (> 1800s / 30m)
     let mut job_b1 = Job::new_adaptive(tenant_id, owner_uid, "model-B", "task", serde_json::json!({}), Some("b1".into()), 3);
-    job_b1.created_at = now - chrono::Duration::seconds(150);
+    job_b1.created_at = now - chrono::Duration::seconds(2000);
     repo.create_job(&job_b1).await.unwrap();
 
-    // Model A has two starving jobs created 140s and 130s ago
+    // Model A has two starving jobs created 1950s and 1900s ago (> 1800s / 30m)
     let mut job_a1 = Job::new_adaptive(tenant_id, owner_uid, "model-A", "task", serde_json::json!({}), Some("a1".into()), 3);
-    job_a1.created_at = now - chrono::Duration::seconds(140);
+    job_a1.created_at = now - chrono::Duration::seconds(1950);
     repo.create_job(&job_a1).await.unwrap();
 
     let mut job_a2 = Job::new_adaptive(tenant_id, owner_uid, "model-A", "task", serde_json::json!({}), Some("a2".into()), 3);
-    job_a2.created_at = now - chrono::Duration::seconds(130);
+    job_a2.created_at = now - chrono::Duration::seconds(1900);
     repo.create_job(&job_a2).await.unwrap();
 
     // Runner currently has model-A warm loaded in VRAM
     let models = vec!["model-A".to_string(), "model-B".to_string()];
     let warm = Some("model-A");
 
-    // First claim: Anti-thrashing guarantee: even though job_b1 is older (150s > 140s),
+    // First claim: Anti-thrashing guarantee: even though job_b1 is older (2000s > 1950s),
     // runner is warm on model-A and model-A has starving jobs. Runner must claim job_a1!
     let claim1 = repo.claim_adaptive_job(tenant_id, runner_id, owner_uid, &models, warm, chrono::Duration::seconds(30)).await.unwrap().expect("job claimed");
     assert_eq!(claim1.id, job_a1.id, "Anti-thrashing must drain warm starving jobs before cold model");
@@ -1929,7 +1929,7 @@ async fn adaptive_scheduling_anti_thrashing_drains_warm_starving_jobs() {
     // Finish job_a1
     repo.finish_job(tenant_id, runner_id, &claim1.id, claim1.lease_id.as_deref().unwrap(), claim1.fence_token, true, None).await.unwrap();
 
-    // Second claim: Runner is still warm on model-A. Job a2 is 130s old (starving).
+    // Second claim: Runner is still warm on model-A. Job a2 is 1900s old (starving).
     // Runner must claim job_a2 next instead of thrashing to model-B!
     let claim2 = repo.claim_adaptive_job(tenant_id, runner_id, owner_uid, &models, warm, chrono::Duration::seconds(30)).await.unwrap().expect("job claimed");
     assert_eq!(claim2.id, job_a2.id, "Anti-thrashing must continue draining warm model starving jobs");
@@ -1971,14 +1971,14 @@ async fn adaptive_scheduling_user_prioritized_jobs_guaranteed_run_next() {
 
     let now = Utc::now();
 
-    // Starving job on Model A (age 200s)
+    // Starving job on Model A (age 2000s > 1800s)
     let mut job_a_starve = Job::new_adaptive(tenant_id, owner_uid, "model-A", "task", serde_json::json!({}), Some("a-starve".into()), 3);
-    job_a_starve.created_at = now - chrono::Duration::seconds(200);
+    job_a_starve.created_at = now - chrono::Duration::seconds(2000);
     repo.create_job(&job_a_starve).await.unwrap();
 
-    // Critical starving job on Model B (age 350s)
+    // Critical starving job on Model B (age 4000s > 3600s emergency)
     let mut job_b_starve = Job::new_adaptive(tenant_id, owner_uid, "model-B", "task", serde_json::json!({}), Some("b-starve".into()), 3);
-    job_b_starve.created_at = now - chrono::Duration::seconds(350);
+    job_b_starve.created_at = now - chrono::Duration::seconds(4000);
     repo.create_job(&job_b_starve).await.unwrap();
 
     // User prioritizes a brand new job on Model B (age 1s, priority = 1)

@@ -69,6 +69,18 @@
     }
   }
 
+  function formatWaitTime(secs: number): string {
+    if (secs < 60) return `${secs}s`;
+    const mins = Math.floor(secs / 60);
+    const remainingSecs = secs % 60;
+    if (mins >= 60) {
+      const hours = Math.floor(mins / 60);
+      const remainingMins = mins % 60;
+      return `${hours}h ${remainingMins}m`;
+    }
+    return remainingSecs > 0 ? `${mins}m ${remainingSecs}s` : `${mins}m`;
+  }
+
   async function loadRunners(isInitial = false) {
     if (isInitial && runners.length === 0) {
       loading = true;
@@ -366,7 +378,7 @@
                         {/if}
 
                         {#if job.is_starving}
-                          <span class="queue-badge starve-badge">⏳ Starving ({job.age_secs}s)</span>
+                          <span class="queue-badge starve-badge">⏳ Starving ({formatWaitTime(job.age_secs)})</span>
                         {/if}
 
                         {#if job.is_warm}
@@ -376,7 +388,7 @@
 
                       <div class="job-meta-row">
                         <span class="job-id-mono">{job.id}</span>
-                        <span>Waited: {job.age_secs}s</span>
+                        <span>Waited: {formatWaitTime(job.age_secs)}</span>
                         <span>Attempts: {job.attempts}</span>
                         <span>Created: {new Date(job.created_at).toLocaleTimeString()}</span>
                       </div>

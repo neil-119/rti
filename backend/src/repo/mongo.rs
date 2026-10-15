@@ -637,7 +637,7 @@ impl Repository for MongoRepository {
                     created_at: job.created_at,
                     age_secs,
                     is_warm: true,
-                    is_starving: age_secs > 120,
+                    is_starving: age_secs > crate::models::STARVATION_TIMEOUT_SECS,
                     is_prioritized: job.priority > 0,
                     queue_rank: None,
                     lease_expires_at: job.lease_expires_at,
@@ -672,8 +672,8 @@ impl Repository for MongoRepository {
         let mut scored_candidates = Vec::new();
         for job in raw_queued_candidates {
             let age_secs = (now - job.created_at).num_seconds().max(0);
-            let is_starving = age_secs > 120;
-            let is_emergency = age_secs > 300;
+            let is_starving = age_secs > crate::models::STARVATION_TIMEOUT_SECS;
+            let is_emergency = age_secs > crate::models::EMERGENCY_STARVATION_SECS;
             let is_warm = job.model_id.as_ref() == detected_warm_model.as_ref();
             let is_prioritized = job.priority > 0;
 
@@ -927,11 +927,11 @@ impl Repository for MongoRepository {
             }
         };
 
-        // Tier 3: Emergency Cold Starving (> 300s old)
+        // Tier 3: Emergency Cold Starving (> 3600s old)
         let doc_emergency = match doc_prio {
             Some(d) => Some(d),
             None => {
-                let emergency_cutoff = now - chrono::Duration::seconds(300);
+                let emergency_cutoff = now - chrono::Duration::seconds(crate::models::EMERGENCY_STARVATION_SECS);
                 let f = doc! {
                     "tenant_id": tenant_id,
                     "owner_uid": owner_uid,
@@ -955,13 +955,13 @@ impl Repository for MongoRepository {
             }
         };
 
-        // Tier 4: Warm Starving (> 120s old for warm model) - PREVENTS LOAD/UNLOAD THRASHING
+        // Tier 4: Warm Starving (> 1800s / 30m old for warm model) - PREVENTS LOAD/UNLOAD THRASHING
         let doc_warm_starve = match doc_emergency {
             Some(d) => Some(d),
             None => {
                 if let Some(warm_id) = warm_model_id {
                     if clean_models.iter().any(|m| m == warm_id) {
-                        let starvation_cutoff = now - chrono::Duration::seconds(120);
+                        let starvation_cutoff = now - chrono::Duration::seconds(crate::models::STARVATION_TIMEOUT_SECS);
                         let f = doc! {
                             "tenant_id": tenant_id,
                             "owner_uid": owner_uid,
@@ -991,11 +991,11 @@ impl Repository for MongoRepository {
             }
         };
 
-        // Tier 5: Cold Starving (> 120s old across all eligible models)
+        // Tier 5: Cold Starving (> 1800s / 30m old across all eligible models)
         let doc_cold_starve = match doc_warm_starve {
             Some(d) => Some(d),
             None => {
-                let starvation_cutoff = now - chrono::Duration::seconds(120);
+                let starvation_cutoff = now - chrono::Duration::seconds(crate::models::STARVATION_TIMEOUT_SECS);
                 let f = doc! {
                     "tenant_id": tenant_id,
                     "owner_uid": owner_uid,

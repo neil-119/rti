@@ -438,7 +438,7 @@ impl Repository for InMemoryRepository {
                         created_at,
                         age_secs,
                         is_warm: true,
-                        is_starving: age_secs > 120,
+                        is_starving: age_secs > crate::models::STARVATION_TIMEOUT_SECS,
                         is_prioritized: priority > 0,
                         queue_rank: None,
                         lease_expires_at: lease_exp,
@@ -482,8 +482,8 @@ impl Repository for InMemoryRepository {
         let mut scored_candidates = Vec::new();
         for (job_id, job_type, model_id, attempts, priority, created_at, payload) in raw_queued_candidates {
             let age_secs = (now - created_at).num_seconds().max(0);
-            let is_starving = age_secs > 120;
-            let is_emergency = age_secs > 300;
+            let is_starving = age_secs > crate::models::STARVATION_TIMEOUT_SECS;
+            let is_emergency = age_secs > crate::models::EMERGENCY_STARVATION_SECS;
             let is_warm = model_id.as_ref() == detected_warm_model.as_ref();
             let is_prioritized = priority > 0;
 
@@ -838,18 +838,18 @@ impl Repository for InMemoryRepository {
             let priority_val = v.get("priority").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
             let is_prioritized = priority_val > 0;
             let age_secs = (now - created_at).num_seconds().max(0);
-            let is_starving = age_secs > 120;
-            let is_emergency = age_secs > 300;
+            let is_starving = age_secs > crate::models::STARVATION_TIMEOUT_SECS;
+            let is_emergency = age_secs > crate::models::EMERGENCY_STARVATION_SECS;
             let is_warm = warm_model_id == Some(m_id);
 
             // Anti-thrashing scheduling tiers:
             // Tier 0: Prioritized job matching warm model
             // Tier 1: Prioritized job on cold model
-            // Tier 2: Emergency cold starvation (>300s)
-            // Tier 3: Warm starving (>120s) - ANTI-THRASHING GUARANTEE
-            // Tier 4: Cold starving (>120s)
-            // Tier 5: Warm fresh (<=120s)
-            // Tier 6: Cold fresh (<=120s)
+            // Tier 2: Emergency cold starvation (>3600s / 60m)
+            // Tier 3: Warm starving (>1800s / 30m) - ANTI-THRASHING GUARANTEE
+            // Tier 4: Cold starving (>1800s / 30m)
+            // Tier 5: Warm fresh (<=1800s)
+            // Tier 6: Cold fresh (<=1800s)
             let tier: u8 = if is_prioritized {
                 if is_warm { 0 } else { 1 }
             } else if is_emergency && !is_warm {

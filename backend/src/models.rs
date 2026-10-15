@@ -864,6 +864,13 @@ pub struct TakeUpdate {
     pub priority: Option<u32>,
 }
 
+/// Starvation threshold in seconds: jobs waiting longer than 30 minutes are considered starving.
+pub const STARVATION_TIMEOUT_SECS: i64 = 1800; // 30 minutes
+
+/// Emergency starvation threshold in seconds: cold jobs waiting longer than 60 minutes
+/// preempt warm processing to prevent permanent lockout.
+pub const EMERGENCY_STARVATION_SECS: i64 = 3600; // 60 minutes
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunnerJobQueueItem {
     pub id: String,
