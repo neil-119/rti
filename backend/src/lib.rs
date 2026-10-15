@@ -5,5 +5,6 @@ pub mod error;
 pub mod models;
 pub mod repo;
 pub mod runner;
+pub mod scheduler;
 pub mod signal;
 pub mod state;

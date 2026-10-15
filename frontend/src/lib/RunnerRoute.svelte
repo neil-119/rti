@@ -3,7 +3,7 @@
   import { resolve } from '$app/paths';
   import AppShell from '$lib/components/AppShell.svelte';
   import Footer from '$lib/components/Footer.svelte';
-  import { createRtiApiClient, type Runner, type RunnerStats } from './api/rti';
+  import { createRtiApiClient, type Runner, type RunnerStats, type RunnerQueueResponse } from './api/rti';
 
   let runners = $state<Runner[]>([]);
   let runnerStatsMap = $state<Record<string, RunnerStats>>({});
@@ -11,9 +11,63 @@
   let error = $state('');
   let deletingId = $state<string | null>(null);
   let confirmRunner = $state<Runner | null>(null);
+  let queueModalRunner = $state<Runner | null>(null);
+  let queueData = $state<RunnerQueueResponse | null>(null);
+  let queueLoading = $state(false);
+  let queueError = $state('');
+  let prioritizingJobId = $state<string | null>(null);
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let queuePollTimer: ReturnType<typeof setInterval> | null = null;
 
   const api = createRtiApiClient();
+
+  async function openQueue(runner: Runner) {
+    queueModalRunner = runner;
+    queueData = null;
+    queueError = '';
+    await loadQueue(runner.id);
+    if (queuePollTimer) clearInterval(queuePollTimer);
+    queuePollTimer = setInterval(() => {
+      if (queueModalRunner) {
+        void loadQueue(queueModalRunner.id, false);
+      }
+    }, 3000);
+  }
+
+  function closeQueue() {
+    queueModalRunner = null;
+    queueData = null;
+    if (queuePollTimer) {
+      clearInterval(queuePollTimer);
+      queuePollTimer = null;
+    }
+  }
+
+  async function loadQueue(runnerId: string, showSpinner = true) {
+    if (showSpinner) queueLoading = true;
+    queueError = '';
+    try {
+      queueData = await api.getRunnerQueue(runnerId);
+    } catch (err) {
+      queueError = err instanceof Error ? err.message : 'Failed to fetch runner queue';
+    } finally {
+      if (showSpinner) queueLoading = false;
+    }
+  }
+
+  async function toggleJobPriority(jobId: string, currentPriority: number) {
+    if (!queueModalRunner) return;
+    prioritizingJobId = jobId;
+    const newPriority = currentPriority > 0 ? 0 : 1;
+    try {
+      await api.prioritizeJob(jobId, newPriority);
+      await loadQueue(queueModalRunner.id, false);
+    } catch (err) {
+      queueError = err instanceof Error ? err.message : 'Failed to update job priority';
+    } finally {
+      prioritizingJobId = null;
+    }
+  }
 
   async function loadRunners(isInitial = false) {
     if (isInitial && runners.length === 0) {
@@ -148,10 +202,15 @@
 
             <div class="card-actions">
               <button
+                class="view-queue-btn"
+                onclick={() => openQueue(runner)}>
+                📋 View Job Queue & Order
+              </button>
+              <button
                 class="delete-btn"
                 onclick={() => promptDelete(runner)}
                 disabled={deletingId === runner.id}>
-                {deletingId === runner.id ? 'Deleting...' : '🗑️ Delete Runner'}
+                {deletingId === runner.id ? 'Deleting...' : '🗑️ Delete'}
               </button>
             </div>
           </div>
@@ -181,6 +240,173 @@
       </div>
     </div>
   </div>
+
+  <!-- RUNNER QUEUE MODAL -->
+  {#if queueModalRunner}
+    <div
+      class="modal-backdrop"
+      onclick={closeQueue}
+      onkeydown={(e) => e.key === 'Escape' && closeQueue()}
+      role="button"
+      tabindex="0"
+      aria-label="Close queue modal">
+      <div
+        class="modal-card queue-modal"
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={(e) => e.stopPropagation()}
+        role="dialog"
+        tabindex="-1"
+        aria-modal="true">
+        <div class="queue-modal-header">
+          <div class="queue-title-row">
+            <span class="status-dot {queueModalRunner.status}"></span>
+            <h2>{queueModalRunner.name || 'Runner'} Queue & Execution Order</h2>
+            <span class="capacity-tag">Capacity: {queueData?.capacity ?? 1} slot{(queueData?.capacity ?? 1) > 1 ? 's' : ''}</span>
+          </div>
+          <div class="queue-header-actions">
+            <button
+              type="button"
+              class="refresh-queue-btn"
+              onclick={() => loadQueue(queueModalRunner!.id)}
+              disabled={queueLoading}>
+              {queueLoading ? 'Refreshing...' : '🔄 Refresh'}
+            </button>
+            <button type="button" class="close-queue-btn" onclick={closeQueue}>✕</button>
+          </div>
+        </div>
+
+        <div class="queue-meta-bar">
+          <div class="meta-item">
+            <span class="meta-label">RUNNER ID:</span>
+            <span class="meta-value mono">{queueModalRunner.id}</span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">WARM MODEL IN VRAM:</span>
+            <span class="meta-value warm-badge">
+              {queueData?.warm_model_id ? `🔥 ${queueData.warm_model_id}` : '⚪ None (Cold)'}
+            </span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">DISPATCH POLICY:</span>
+            <span class="meta-value">⚡ Prioritized (Guaranteed Next) → 🔥 Warm Starving (Anti-Thrashing) → ⏳ Cold Starving → Fresh</span>
+          </div>
+        </div>
+
+        {#if queueError}
+          <div class="error-banner">{queueError}</div>
+        {/if}
+
+        <div class="queue-content-scroll">
+          <!-- ACTIVE IN-FLIGHT SECTION -->
+          <div class="queue-section">
+            <div class="section-title-row">
+              <h3>Active In-Flight Leases ({queueData?.active_jobs?.length || 0})</h3>
+              <span class="section-hint">Tasks currently executing on this runner's GPU/CPU slots</span>
+            </div>
+
+            {#if !queueData || queueData.active_jobs.length === 0}
+              <div class="empty-queue-slot">
+                <p>No active leases executing right now. Runner execution slot is idle.</p>
+              </div>
+            {:else}
+              <div class="jobs-list">
+                {#each queueData.active_jobs as job (job.id)}
+                  <div class="job-card active-job-card">
+                    <div class="job-card-header">
+                      <span class="job-status-pill in-progress">🟢 RUNNING</span>
+                      <span class="job-model-badge">{job.model_id || 'Direct Ingest'}</span>
+                      <span class="job-id-mono">{job.id}</span>
+                      {#if job.lease_expires_at}
+                        <span class="lease-countdown">Expires: {new Date(job.lease_expires_at).toLocaleTimeString()}</span>
+                      {/if}
+                    </div>
+                    <div class="job-card-details">
+                      <span>Attempts: {job.attempts}</span>
+                      <span>Running for: {job.age_secs}s</span>
+                      <span>Type: {job.job_type}</span>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+
+          <!-- UPCOMING QUEUE IN AUTHORITATIVE ORDER -->
+          <div class="queue-section">
+            <div class="section-title-row">
+              <h3>Upcoming Queued Jobs ({queueData?.queued_jobs?.length || 0})</h3>
+              <span class="section-hint">Ordered by authoritative dispatch sequence (Rank #1 runs next)</span>
+            </div>
+
+            {#if !queueData || queueData.queued_jobs.length === 0}
+              <div class="empty-queue-slot">
+                <p>Queue is clear! No pending tasks waiting for this runner.</p>
+              </div>
+            {:else}
+              <div class="jobs-list">
+                {#each queueData.queued_jobs as job, idx (job.id)}
+                  <div class="job-card queued-job-card {job.is_prioritized ? 'is-prioritized' : ''}">
+                    <div class="rank-column">
+                      <span class="rank-number {idx === 0 ? 'rank-next' : ''}">
+                        #{job.queue_rank || idx + 1}
+                      </span>
+                      {#if idx === 0}
+                        <span class="next-pill">NEXT</span>
+                      {/if}
+                    </div>
+
+                    <div class="job-main-info">
+                      <div class="job-badge-row">
+                        <span class="job-model-badge {job.is_warm ? 'model-warm' : 'model-cold'}">
+                          {job.is_warm ? '🔥' : '❄️'} {job.model_id || 'take.ingest'}
+                        </span>
+
+                        {#if job.is_prioritized}
+                          <span class="queue-badge prio-badge">⚡ Prioritized (Guaranteed Next)</span>
+                        {/if}
+
+                        {#if job.is_starving}
+                          <span class="queue-badge starve-badge">⏳ Starving ({job.age_secs}s)</span>
+                        {/if}
+
+                        {#if job.is_warm}
+                          <span class="queue-badge warm-badge-tag">Warm Match (No Reload)</span>
+                        {/if}
+                      </div>
+
+                      <div class="job-meta-row">
+                        <span class="job-id-mono">{job.id}</span>
+                        <span>Waited: {job.age_secs}s</span>
+                        <span>Attempts: {job.attempts}</span>
+                        <span>Created: {new Date(job.created_at).toLocaleTimeString()}</span>
+                      </div>
+                    </div>
+
+                    <div class="job-action-column">
+                      <button
+                        type="button"
+                        class="prio-toggle-btn {job.is_prioritized ? 'prio-active' : ''}"
+                        onclick={() => toggleJobPriority(job.id, job.priority)}
+                        disabled={prioritizingJobId === job.id}
+                        title={job.is_prioritized ? 'Remove priority' : 'Prioritize: guarantee this runs next'}>
+                        {#if prioritizingJobId === job.id}
+                          <span>Updating...</span>
+                        {:else if job.is_prioritized}
+                          <span>⚪ Deprioritize</span>
+                        {:else}
+                          <span>⚡ Prioritize</span>
+                        {/if}
+                      </button>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        </div>
+      </div>
+    </div>
+  {/if}
 
   <!-- DELETE CONFIRMATION MODAL -->
   {#if confirmRunner}
@@ -518,5 +744,353 @@
   }
   .webrtc-tip-box p {
     margin: 0;
+  }
+
+  /* View Queue Button */
+  .view-queue-btn {
+    background: rgba(99, 102, 241, 0.15);
+    border: 1px solid rgba(99, 102, 241, 0.4);
+    color: #a5b4fc;
+    padding: 6px 12px;
+    border-radius: 6px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    margin-right: 8px;
+    transition: all 0.15s ease;
+  }
+  .view-queue-btn:hover {
+    background: #4f46e5;
+    border-color: #6366f1;
+    color: #fff;
+  }
+
+  /* Queue Modal Styling */
+  .modal-card.queue-modal {
+    max-width: 860px;
+    width: 95%;
+    max-height: 88vh;
+    display: flex;
+    flex-direction: column;
+    padding: 24px;
+    background: #0f1523;
+    border: 1px solid #28334e;
+    box-shadow: 0 25px 60px -15px rgba(0, 0, 0, 0.7);
+  }
+  .queue-modal-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid #1f283e;
+    padding-bottom: 14px;
+    margin-bottom: 14px;
+  }
+  .queue-title-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .queue-title-row h2 {
+    margin: 0;
+    font-size: 1.25rem;
+    color: #fff;
+  }
+  .capacity-tag {
+    background: rgba(148, 163, 184, 0.12);
+    color: #94a3b8;
+    padding: 2px 8px;
+    border-radius: 12px;
+    font-size: 0.75rem;
+    font-weight: 500;
+  }
+  .queue-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .refresh-queue-btn {
+    background: #1e263c;
+    border: 1px solid #334063;
+    color: #cbd5e1;
+    padding: 5px 12px;
+    border-radius: 6px;
+    font-size: 0.8rem;
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  .refresh-queue-btn:hover:not(:disabled) {
+    background: #2b3654;
+    color: #fff;
+  }
+  .close-queue-btn {
+    background: transparent;
+    border: none;
+    color: #94a3b8;
+    font-size: 1.2rem;
+    cursor: pointer;
+    padding: 4px 8px;
+    border-radius: 4px;
+  }
+  .close-queue-btn:hover {
+    color: #fff;
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .queue-meta-bar {
+    background: #141b2c;
+    border: 1px solid #222d46;
+    border-radius: 8px;
+    padding: 10px 14px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    margin-bottom: 16px;
+    font-size: 0.8rem;
+  }
+  .meta-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .meta-label {
+    color: #64748b;
+    font-weight: 600;
+  }
+  .meta-value {
+    color: #cbd5e1;
+  }
+  .meta-value.mono {
+    font-family: monospace;
+    color: #93c5fd;
+  }
+  .meta-value.warm-badge {
+    color: #f97316;
+    font-weight: 600;
+  }
+
+  .queue-content-scroll {
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    padding-right: 4px;
+  }
+  .queue-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .section-title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    border-bottom: 1px solid #1a2236;
+    padding-bottom: 6px;
+  }
+  .section-title-row h3 {
+    margin: 0;
+    font-size: 0.98rem;
+    color: #f1f5f9;
+  }
+  .section-hint {
+    font-size: 0.78rem;
+    color: #64748b;
+  }
+
+  .empty-queue-slot {
+    background: rgba(15, 23, 42, 0.4);
+    border: 1px dashed #202b42;
+    border-radius: 8px;
+    padding: 20px;
+    text-align: center;
+    color: #64748b;
+    font-size: 0.85rem;
+  }
+  .empty-queue-slot p {
+    margin: 0;
+  }
+
+  .jobs-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .job-card {
+    background: #141b2c;
+    border: 1px solid #202a42;
+    border-radius: 8px;
+    padding: 12px 14px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    transition: border-color 0.15s;
+  }
+  .job-card.active-job-card {
+    border-left: 4px solid #22c55e;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .job-card.queued-job-card {
+    border-left: 4px solid #475569;
+  }
+  .job-card.queued-job-card.is-prioritized {
+    border-left: 4px solid #f59e0b;
+    border-color: rgba(245, 158, 11, 0.35);
+    background: rgba(245, 158, 11, 0.04);
+  }
+
+  .job-card-header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    flex-wrap: wrap;
+  }
+  .job-status-pill {
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+  .job-status-pill.in-progress {
+    background: rgba(34, 197, 94, 0.15);
+    color: #4ade80;
+  }
+  .lease-countdown {
+    margin-left: auto;
+    font-size: 0.76rem;
+    color: #38bdf8;
+    font-family: monospace;
+  }
+  .job-card-details {
+    display: flex;
+    gap: 16px;
+    font-size: 0.78rem;
+    color: #8da4d8;
+  }
+
+  /* Queued Card Columns */
+  .rank-column {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-width: 44px;
+  }
+  .rank-number {
+    font-size: 1.1rem;
+    font-weight: 700;
+    color: #94a3b8;
+  }
+  .rank-number.rank-next {
+    color: #4ade80;
+  }
+  .next-pill {
+    background: #166534;
+    color: #bbf7d0;
+    font-size: 0.62rem;
+    font-weight: 800;
+    padding: 1px 4px;
+    border-radius: 4px;
+    letter-spacing: 0.05em;
+  }
+
+  .job-main-info {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .job-badge-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .job-model-badge {
+    background: #1e293b;
+    border: 1px solid #334155;
+    color: #f1f5f9;
+    font-weight: 600;
+    font-size: 0.8rem;
+    padding: 2px 8px;
+    border-radius: 6px;
+  }
+  .job-model-badge.model-warm {
+    border-color: rgba(249, 115, 22, 0.4);
+    background: rgba(249, 115, 22, 0.12);
+    color: #fdba74;
+  }
+  .job-model-badge.model-cold {
+    border-color: rgba(56, 189, 248, 0.3);
+    background: rgba(56, 189, 248, 0.08);
+    color: #7dd3fc;
+  }
+
+  .queue-badge {
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 4px;
+  }
+  .queue-badge.prio-badge {
+    background: rgba(245, 158, 11, 0.15);
+    border: 1px solid rgba(245, 158, 11, 0.4);
+    color: #f59e0b;
+  }
+  .queue-badge.starve-badge {
+    background: rgba(239, 68, 68, 0.15);
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    color: #f87171;
+  }
+  .queue-badge.warm-badge-tag {
+    background: rgba(249, 115, 22, 0.12);
+    color: #fb923c;
+    border: 1px solid rgba(249, 115, 22, 0.3);
+  }
+
+  .job-meta-row {
+    display: flex;
+    gap: 14px;
+    font-size: 0.76rem;
+    color: #64748b;
+    align-items: center;
+  }
+  .job-id-mono {
+    font-family: monospace;
+    color: #94a3b8;
+  }
+
+  .job-action-column {
+    display: flex;
+    align-items: center;
+  }
+  .prio-toggle-btn {
+    background: #1e263c;
+    border: 1px solid #334063;
+    color: #cbd5e1;
+    padding: 6px 12px;
+    border-radius: 6px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+  }
+  .prio-toggle-btn:hover:not(:disabled) {
+    background: rgba(245, 158, 11, 0.15);
+    border-color: #f59e0b;
+    color: #f59e0b;
+  }
+  .prio-toggle-btn.prio-active {
+    background: rgba(245, 158, 11, 0.12);
+    border-color: rgba(245, 158, 11, 0.4);
+    color: #f59e0b;
+  }
+  .prio-toggle-btn.prio-active:hover:not(:disabled) {
+    background: #1e263c;
+    border-color: #475569;
+    color: #94a3b8;
   }
 </style>

@@ -81,6 +81,21 @@ impl MongoRepository {
                     .build(),
             ),
             (
+                COLL_JOBS,
+                IndexModel::builder()
+                    .keys(doc! {"tenant_id": 1, "owner_uid": 1, "idempotency_key": 1})
+                    .options(
+                        IndexOptions::builder()
+                            .name("job_adaptive_idempotency_unique".to_string())
+                            .unique(true)
+                            .partial_filter_expression(
+                                doc! {"idempotency_key": {"$type": "string"}, "owner_uid": {"$type": "string"}},
+                            )
+                            .build(),
+                    )
+                    .build(),
+            ),
+            (
                 COLL_RUNNER_MESSAGES,
                 IndexModel::builder()
                     .keys(doc! {"tenant_id": 1, "runner_id": 1, "client_message_id": 1})
@@ -173,15 +188,171 @@ impl MongoRepository {
         self.get(coll, tenant_id, id).await
     }
 
-    fn now_bson() -> Bson {
+    pub fn now_bson() -> Bson {
         // Domain structs serialize chrono timestamps as RFC 3339 strings for
         // the HTTP API. Keep partial Mongo updates in that same representation
         // so a later bson::from_document round-trips the model consistently.
         Bson::String(Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true))
     }
 
-    fn to_bson_dt(dt: DateTime<Utc>) -> Bson {
+    pub fn to_bson_dt(dt: DateTime<Utc>) -> Bson {
         Bson::String(dt.to_rfc3339_opts(SecondsFormat::Nanos, true))
+    }
+
+    pub fn build_runner_reservation_filter(
+        runner_id: &str,
+        tenant_id: &str,
+        owner_uid: &str,
+        clean_models: &[String],
+        now: DateTime<Utc>,
+    ) -> Document {
+        doc! {
+            "_id": runner_id,
+            "tenant_id": tenant_id,
+            "firebase_uid": owner_uid,
+            "status": "active",
+            "last_seen_at": {"$gte": Self::to_bson_dt(now - chrono::Duration::seconds(30))},
+            "capacity": {"$gt": 0},
+            "inventory": {
+                "$elemMatch": {
+                    "model_id": {"$in": clean_models},
+                    "state": "installed",
+                    "compatibility_state": {"$in": ["supported", "ok", "Supported", "OK"]}
+                }
+            },
+            "$expr": {
+                "$lt": [
+                    {
+                        "$size": {
+                            "$filter": {
+                                "input": {"$ifNull": ["$active_leases", []]},
+                                "cond": {"$gt": ["$$this.expires_at", Self::to_bson_dt(now)]}
+                            }
+                        }
+                    },
+                    "$capacity"
+                ]
+            }
+        }
+    }
+
+    pub fn build_runner_reservation_push(
+        new_lease_id: &str,
+        lease_expiry: DateTime<Utc>,
+    ) -> Document {
+        doc! {
+            "$push": {
+                "active_leases": {
+                    "lease_id": new_lease_id,
+                    "fence_token": 1i64,
+                    "expires_at": Self::to_bson_dt(lease_expiry),
+                    "job_id": Bson::Null,
+                }
+            }
+        }
+    }
+
+    pub fn build_runner_slot_confirm(
+        runner_id: &str,
+        tenant_id: &str,
+        new_lease_id: &str,
+        job_id: &str,
+        fence_token: u64,
+    ) -> (Document, Document) {
+        (
+            doc! {
+                "_id": runner_id,
+                "tenant_id": tenant_id,
+                "active_leases.lease_id": new_lease_id,
+            },
+            doc! {
+                "$set": {
+                    "active_leases.$.job_id": job_id,
+                    "active_leases.$.fence_token": fence_token as i64,
+                }
+            },
+        )
+    }
+
+    pub fn build_runner_slot_rollback(
+        runner_id: &str,
+        tenant_id: &str,
+        new_lease_id: &str,
+    ) -> (Document, Document) {
+        (
+            doc! {
+                "_id": runner_id,
+                "tenant_id": tenant_id,
+                "active_leases.lease_id": new_lease_id,
+            },
+            doc! {
+                "$pull": {"active_leases": {"lease_id": new_lease_id}}
+            },
+        )
+    }
+
+    pub fn build_runner_slot_renew(
+        runner_id: &str,
+        tenant_id: &str,
+        lease_id: &str,
+        fence_token: u64,
+        new_expiry: DateTime<Utc>,
+    ) -> (Document, Document) {
+        (
+            doc! {
+                "_id": runner_id,
+                "tenant_id": tenant_id,
+                "active_leases.lease_id": lease_id,
+                "active_leases.fence_token": fence_token as i64,
+            },
+            doc! {
+                "$set": {"active_leases.$.expires_at": Self::to_bson_dt(new_expiry)}
+            },
+        )
+    }
+
+    pub fn build_runner_slot_finish(
+        runner_id: &str,
+        tenant_id: &str,
+        lease_id: &str,
+        fence_token: u64,
+    ) -> (Document, Document) {
+        (
+            doc! {
+                "_id": runner_id,
+                "tenant_id": tenant_id,
+                "active_leases.lease_id": lease_id,
+                "active_leases.fence_token": fence_token as i64,
+            },
+            doc! {
+                "$pull": {"active_leases": {"lease_id": lease_id}}
+            },
+        )
+    }
+
+    pub fn build_runner_slot_cancel(tenant_id: &str, job_id: &str) -> (Document, Document) {
+        (
+            doc! {
+                "tenant_id": tenant_id,
+                "active_leases.job_id": job_id,
+            },
+            doc! {
+                "$pull": {"active_leases": {"job_id": job_id}}
+            },
+        )
+    }
+
+    pub fn build_runner_expired_slots_prune(tenant_id: &str, now: DateTime<Utc>) -> (Document, Document) {
+        (
+            doc! {"tenant_id": tenant_id},
+            doc! {
+                "$pull": {
+                    "active_leases": {
+                        "expires_at": {"$lte": Self::to_bson_dt(now)}
+                    }
+                }
+            },
+        )
     }
 }
 
@@ -415,6 +586,160 @@ impl Repository for MongoRepository {
     async fn delete_runner(&self, tenant_id: &str, id: &str) -> Result<bool> {
         self.delete(COLL_RUNNERS, tenant_id, id).await
     }
+    async fn get_runner_queue(
+        &self,
+        tenant_id: &str,
+        runner_id: &str,
+        owner_uid: &str,
+    ) -> Result<Option<RunnerQueueResponse>> {
+        let runner = self.get::<Runner>(COLL_RUNNERS, tenant_id, runner_id).await?;
+        let Some(runner) = runner else {
+            return Ok(None);
+        };
+        if runner.firebase_uid != owner_uid {
+            return Ok(None);
+        }
+
+        let now = Utc::now();
+        let authoritative_models: Vec<String> = runner
+            .inventory
+            .iter()
+            .filter(|item| {
+                item.state == InventoryState::Installed
+                    && (item.compatibility_state.eq_ignore_ascii_case("supported")
+                        || item.compatibility_state.eq_ignore_ascii_case("ok"))
+            })
+            .map(|item| item.model_id.clone())
+            .collect();
+
+        let all_jobs: Vec<Job> = self.list(COLL_JOBS, tenant_id).await?;
+        let mut active_jobs = Vec::new();
+        let mut raw_queued_candidates = Vec::new();
+        let mut detected_warm_model = None;
+
+        for job in all_jobs {
+            let is_active = (job.status == JobStatus::InProgress || job.status == JobStatus::Received)
+                && job.runner_id == runner_id
+                && job.lease_expires_at.map(|exp| exp > now).unwrap_or(true);
+
+            if is_active {
+                if detected_warm_model.is_none() && job.model_id.is_some() {
+                    detected_warm_model = job.model_id.clone();
+                }
+                let age_secs = (now - job.created_at).num_seconds().max(0);
+                active_jobs.push(RunnerJobQueueItem {
+                    id: job.id,
+                    job_type: job.job_type,
+                    model_id: job.model_id,
+                    status: job.status,
+                    priority: job.priority,
+                    attempts: job.attempts,
+                    created_at: job.created_at,
+                    age_secs,
+                    is_warm: true,
+                    is_starving: age_secs > 120,
+                    is_prioritized: job.priority > 0,
+                    queue_rank: None,
+                    lease_expires_at: job.lease_expires_at,
+                    payload: job.payload,
+                });
+                continue;
+            }
+
+            let is_queued = job.status == JobStatus::Queued
+                || (job.status == JobStatus::InProgress && job.lease_expires_at.map(|exp| exp <= now).unwrap_or(false));
+
+            if is_queued {
+                let is_eligible = if let Some(ref m) = job.model_id {
+                    (job.runner_id == runner_id || job.runner_id == "*")
+                        && (job.owner_uid.as_deref() == Some(owner_uid) || job.owner_uid.is_none())
+                        && authoritative_models.contains(m)
+                } else {
+                    job.runner_id == runner_id
+                };
+
+                if is_eligible {
+                    raw_queued_candidates.push(job);
+                }
+            }
+        }
+
+        struct ScoredCandidate {
+            item: RunnerJobQueueItem,
+            tier: u8,
+        }
+
+        let mut scored_candidates = Vec::new();
+        for job in raw_queued_candidates {
+            let age_secs = (now - job.created_at).num_seconds().max(0);
+            let is_starving = age_secs > 120;
+            let is_emergency = age_secs > 300;
+            let is_warm = job.model_id.as_ref() == detected_warm_model.as_ref();
+            let is_prioritized = job.priority > 0;
+
+            let tier: u8 = if is_prioritized {
+                if is_warm { 0 } else { 1 }
+            } else if is_emergency && !is_warm {
+                2
+            } else if is_starving && is_warm {
+                3
+            } else if is_starving {
+                4
+            } else if is_warm {
+                5
+            } else {
+                6
+            };
+
+            let item = RunnerJobQueueItem {
+                id: job.id,
+                job_type: job.job_type,
+                model_id: job.model_id,
+                status: JobStatus::Queued,
+                priority: job.priority,
+                attempts: job.attempts,
+                created_at: job.created_at,
+                age_secs,
+                is_warm,
+                is_starving,
+                is_prioritized,
+                queue_rank: None,
+                lease_expires_at: None,
+                payload: job.payload,
+            };
+
+            scored_candidates.push(ScoredCandidate { item, tier });
+        }
+
+        scored_candidates.sort_by(|a, b| {
+            if a.tier != b.tier {
+                a.tier.cmp(&b.tier)
+            } else if a.tier <= 1 {
+                if a.item.priority != b.item.priority {
+                    b.item.priority.cmp(&a.item.priority)
+                } else {
+                    a.item.created_at.cmp(&b.item.created_at)
+                }
+            } else {
+                a.item.created_at.cmp(&b.item.created_at)
+            }
+        });
+
+        let mut queued_jobs = Vec::new();
+        for (idx, mut sc) in scored_candidates.into_iter().enumerate() {
+            sc.item.queue_rank = Some(idx + 1);
+            queued_jobs.push(sc.item);
+        }
+
+        Ok(Some(RunnerQueueResponse {
+            runner_id: runner.id,
+            runner_name: runner.name,
+            capacity: runner.capacity,
+            warm_model_id: detected_warm_model,
+            active_jobs,
+            queued_jobs,
+        }))
+    }
 
     async fn create_job(&self, j: &Job) -> Result<()> {
         self.set(COLL_JOBS, &j.id, j).await
@@ -443,14 +768,46 @@ impl Repository for MongoRepository {
             None => Ok(None),
         }
     }
+    async fn find_job_by_owner_idempotency_key(
+        &self,
+        tenant_id: &str,
+        owner_uid: &str,
+        key: &str,
+    ) -> Result<Option<Job>> {
+        let canonical_key = canonical_adaptive_idempotency_key(owner_uid, key);
+        let doc = self
+            .coll(COLL_JOBS)
+            .find_one(
+                doc! {
+                    "tenant_id": tenant_id,
+                    "owner_uid": owner_uid,
+                    "$or": [
+                        {"idempotency_key": &canonical_key},
+                        {"idempotency_key": key}
+                    ]
+                },
+                None,
+            )
+            .await?;
+        match doc {
+            Some(d) => bson::from_document(d).map(Some).map_err(bson_err),
+            None => Ok(None),
+        }
+    }
     async fn claim_next_job(&self, tenant_id: &str, runner_id: &str) -> Result<Option<Job>> {
         let opts = FindOneAndUpdateOptions::builder()
             .return_document(Some(ReturnDocument::After))
+            .sort(doc! {"priority": -1, "created_at": 1})
             .build();
         let doc = self
             .coll(COLL_JOBS)
             .find_one_and_update(
-                doc! {"tenant_id": tenant_id, "status": "queued", "runner_id": {"$in": [runner_id, "*"]}},
+                doc! {
+                    "tenant_id": tenant_id,
+                    "status": "queued",
+                    "runner_id": {"$in": [runner_id, "*"]},
+                    "model_id": {"$exists": false}
+                },
                 doc! {"$set": {"runner_id": runner_id, "status": "in_progress", "updated_at": Self::now_bson(), "next_attempt_at": Self::now_bson()}, "$inc": {"attempts": 1}},
                 opts,
             )
@@ -460,11 +817,491 @@ impl Repository for MongoRepository {
             None => Ok(None),
         }
     }
+    async fn claim_adaptive_job(
+        &self,
+        tenant_id: &str,
+        runner_id: &str,
+        owner_uid: &str,
+        eligible_model_ids: &[String],
+        warm_model_id: Option<&str>,
+        lease_duration: chrono::Duration,
+    ) -> Result<Option<Job>> {
+        let Some((clean_models, clamped_duration)) =
+            sanitize_claim_request(eligible_model_ids, lease_duration)
+        else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        let lease_expiry = now + clamped_duration;
+        let new_lease_id = crate::models::new_id();
+
+        // Step 1: Durable Capacity Reservation & Authoritative Verification on COLL_RUNNERS
+        // Atomically checks: runner exists in tenant, owner_uid matches, status is active,
+        // fresh heartbeat (<= 30s), declared capacity > 0, installed + supported inventory,
+        // and unexpired active leases < capacity.
+        let reservation_filter = Self::build_runner_reservation_filter(
+            runner_id,
+            tenant_id,
+            owner_uid,
+            &clean_models,
+            now,
+        );
+        let reservation_push = Self::build_runner_reservation_push(&new_lease_id, lease_expiry);
+
+        let reserved = self
+            .coll(COLL_RUNNERS)
+            .find_one_and_update(reservation_filter, reservation_push, None)
+            .await?;
+
+        if reserved.is_none() {
+            // Capacity full or runner not eligible -> fail closed
+            return Ok(None);
+        }
+
+        // Step 2: Atomic job claim across processes
+        let update = doc! {
+            "$set": {
+                "runner_id": runner_id,
+                "status": "in_progress",
+                "lease_id": &new_lease_id,
+                "lease_expires_at": Self::to_bson_dt(lease_expiry),
+                "updated_at": Self::now_bson(),
+            },
+            "$inc": {"attempts": 1, "fence_token": 1}
+        };
+
+        // Tier 1: Prioritized Warm (priority > 0 and model_id == warm_model_id)
+        let doc_prio_warm = if let Some(warm_id) = warm_model_id {
+            if clean_models.iter().any(|m| m == warm_id) {
+                let f = doc! {
+                    "tenant_id": tenant_id,
+                    "owner_uid": owner_uid,
+                    "model_id": warm_id,
+                    "priority": {"$gt": 0},
+                    "$expr": {"$lt": ["$attempts", "$max_attempts"]},
+                    "next_attempt_at": {"$lte": Self::to_bson_dt(now)},
+                    "$or": [
+                        {"status": "queued"},
+                        {
+                            "status": "in_progress",
+                            "lease_expires_at": {"$lte": Self::to_bson_dt(now)}
+                        }
+                    ]
+                };
+                let opts = FindOneAndUpdateOptions::builder()
+                    .return_document(Some(ReturnDocument::After))
+                    .sort(doc! {"priority": -1, "created_at": 1})
+                    .build();
+                self.coll(COLL_JOBS).find_one_and_update(f, update.clone(), opts).await?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Tier 2: Prioritized Any (priority > 0 for any model in clean_models)
+        let doc_prio = match doc_prio_warm {
+            Some(d) => Some(d),
+            None => {
+                let f = doc! {
+                    "tenant_id": tenant_id,
+                    "owner_uid": owner_uid,
+                    "model_id": {"$in": &clean_models},
+                    "priority": {"$gt": 0},
+                    "$expr": {"$lt": ["$attempts", "$max_attempts"]},
+                    "next_attempt_at": {"$lte": Self::to_bson_dt(now)},
+                    "$or": [
+                        {"status": "queued"},
+                        {
+                            "status": "in_progress",
+                            "lease_expires_at": {"$lte": Self::to_bson_dt(now)}
+                        }
+                    ]
+                };
+                let opts = FindOneAndUpdateOptions::builder()
+                    .return_document(Some(ReturnDocument::After))
+                    .sort(doc! {"priority": -1, "created_at": 1})
+                    .build();
+                self.coll(COLL_JOBS).find_one_and_update(f, update.clone(), opts).await?
+            }
+        };
+
+        // Tier 3: Emergency Cold Starving (> 300s old)
+        let doc_emergency = match doc_prio {
+            Some(d) => Some(d),
+            None => {
+                let emergency_cutoff = now - chrono::Duration::seconds(300);
+                let f = doc! {
+                    "tenant_id": tenant_id,
+                    "owner_uid": owner_uid,
+                    "model_id": {"$in": &clean_models},
+                    "created_at": {"$lte": Self::to_bson_dt(emergency_cutoff)},
+                    "$expr": {"$lt": ["$attempts", "$max_attempts"]},
+                    "next_attempt_at": {"$lte": Self::to_bson_dt(now)},
+                    "$or": [
+                        {"status": "queued"},
+                        {
+                            "status": "in_progress",
+                            "lease_expires_at": {"$lte": Self::to_bson_dt(now)}
+                        }
+                    ]
+                };
+                let opts = FindOneAndUpdateOptions::builder()
+                    .return_document(Some(ReturnDocument::After))
+                    .sort(doc! {"created_at": 1})
+                    .build();
+                self.coll(COLL_JOBS).find_one_and_update(f, update.clone(), opts).await?
+            }
+        };
+
+        // Tier 4: Warm Starving (> 120s old for warm model) - PREVENTS LOAD/UNLOAD THRASHING
+        let doc_warm_starve = match doc_emergency {
+            Some(d) => Some(d),
+            None => {
+                if let Some(warm_id) = warm_model_id {
+                    if clean_models.iter().any(|m| m == warm_id) {
+                        let starvation_cutoff = now - chrono::Duration::seconds(120);
+                        let f = doc! {
+                            "tenant_id": tenant_id,
+                            "owner_uid": owner_uid,
+                            "model_id": warm_id,
+                            "created_at": {"$lte": Self::to_bson_dt(starvation_cutoff)},
+                            "$expr": {"$lt": ["$attempts", "$max_attempts"]},
+                            "next_attempt_at": {"$lte": Self::to_bson_dt(now)},
+                            "$or": [
+                                {"status": "queued"},
+                                {
+                                    "status": "in_progress",
+                                    "lease_expires_at": {"$lte": Self::to_bson_dt(now)}
+                                }
+                            ]
+                        };
+                        let opts = FindOneAndUpdateOptions::builder()
+                            .return_document(Some(ReturnDocument::After))
+                            .sort(doc! {"created_at": 1})
+                            .build();
+                        self.coll(COLL_JOBS).find_one_and_update(f, update.clone(), opts).await?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        // Tier 5: Cold Starving (> 120s old across all eligible models)
+        let doc_cold_starve = match doc_warm_starve {
+            Some(d) => Some(d),
+            None => {
+                let starvation_cutoff = now - chrono::Duration::seconds(120);
+                let f = doc! {
+                    "tenant_id": tenant_id,
+                    "owner_uid": owner_uid,
+                    "model_id": {"$in": &clean_models},
+                    "created_at": {"$lte": Self::to_bson_dt(starvation_cutoff)},
+                    "$expr": {"$lt": ["$attempts", "$max_attempts"]},
+                    "next_attempt_at": {"$lte": Self::to_bson_dt(now)},
+                    "$or": [
+                        {"status": "queued"},
+                        {
+                            "status": "in_progress",
+                            "lease_expires_at": {"$lte": Self::to_bson_dt(now)}
+                        }
+                    ]
+                };
+                let opts = FindOneAndUpdateOptions::builder()
+                    .return_document(Some(ReturnDocument::After))
+                    .sort(doc! {"created_at": 1})
+                    .build();
+                self.coll(COLL_JOBS).find_one_and_update(f, update.clone(), opts).await?
+            }
+        };
+
+        // Tier 6: Warm Fresh
+        let doc_warm_fresh = match doc_cold_starve {
+            Some(d) => Some(d),
+            None => {
+                if let Some(warm_id) = warm_model_id {
+                    if clean_models.iter().any(|m| m == warm_id) {
+                        let f = doc! {
+                            "tenant_id": tenant_id,
+                            "owner_uid": owner_uid,
+                            "model_id": warm_id,
+                            "$expr": {"$lt": ["$attempts", "$max_attempts"]},
+                            "next_attempt_at": {"$lte": Self::to_bson_dt(now)},
+                            "$or": [
+                                {"status": "queued"},
+                                {
+                                    "status": "in_progress",
+                                    "lease_expires_at": {"$lte": Self::to_bson_dt(now)}
+                                }
+                            ]
+                        };
+                        let opts = FindOneAndUpdateOptions::builder()
+                            .return_document(Some(ReturnDocument::After))
+                            .sort(doc! {"created_at": 1})
+                            .build();
+                        self.coll(COLL_JOBS).find_one_and_update(f, update.clone(), opts).await?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        // Tier 7: General Cold Fresh
+        let claimed_doc = match doc_warm_fresh {
+            Some(d) => Some(d),
+            None => {
+                let f = doc! {
+                    "tenant_id": tenant_id,
+                    "owner_uid": owner_uid,
+                    "model_id": {"$in": &clean_models},
+                    "$expr": {"$lt": ["$attempts", "$max_attempts"]},
+                    "next_attempt_at": {"$lte": Self::to_bson_dt(now)},
+                    "$or": [
+                        {"status": "queued"},
+                        {
+                            "status": "in_progress",
+                            "lease_expires_at": {"$lte": Self::to_bson_dt(now)}
+                        }
+                    ]
+                };
+                let opts = FindOneAndUpdateOptions::builder()
+                    .return_document(Some(ReturnDocument::After))
+                    .sort(doc! {"created_at": 1})
+                    .build();
+                self.coll(COLL_JOBS).find_one_and_update(f, update, opts).await?
+            }
+        };
+
+        match claimed_doc {
+            Some(d) => {
+                let job: Job = bson::from_document(d).map_err(bson_err)?;
+                // Reconcile: record job_id and fence_token on runner ledger slot
+                let (confirm_filt, confirm_upd) = Self::build_runner_slot_confirm(
+                    runner_id,
+                    tenant_id,
+                    &new_lease_id,
+                    &job.id,
+                    job.fence_token,
+                );
+                self.coll(COLL_RUNNERS)
+                    .update_one(confirm_filt, confirm_upd, None)
+                    .await
+                    .ok();
+                Ok(Some(job))
+            }
+            None => {
+                // Queue was empty: roll back the reserved slot using CAS on lease_id
+                let (rb_filt, rb_upd) =
+                    Self::build_runner_slot_rollback(runner_id, tenant_id, &new_lease_id);
+                self.coll(COLL_RUNNERS)
+                    .update_one(rb_filt, rb_upd, None)
+                    .await
+                    .ok();
+                Ok(None)
+            }
+        }
+    }
+    async fn renew_job_lease(
+        &self,
+        tenant_id: &str,
+        runner_id: &str,
+        job_id: &str,
+        lease_id: &str,
+        fence_token: u64,
+        extension: chrono::Duration,
+    ) -> Result<Option<Job>> {
+        let now = Utc::now();
+        let new_expiry = now + extension;
+        let opts = FindOneAndUpdateOptions::builder()
+            .return_document(Some(ReturnDocument::After))
+            .build();
+        let filter = doc! {
+            "_id": job_id,
+            "tenant_id": tenant_id,
+            "runner_id": runner_id,
+            "lease_id": lease_id,
+            "fence_token": fence_token as i64,
+            "status": "in_progress",
+            "lease_expires_at": {"$gt": Self::to_bson_dt(now)}
+        };
+        let update = doc! {
+            "$set": {
+                "lease_expires_at": Self::to_bson_dt(new_expiry),
+                "updated_at": Self::now_bson()
+            }
+        };
+        let doc = self
+            .coll(COLL_JOBS)
+            .find_one_and_update(filter, update, opts)
+            .await?;
+        if let Some(d) = doc {
+            let job: Job = bson::from_document(d).map_err(bson_err)?;
+            let (renew_filt, renew_upd) =
+                Self::build_runner_slot_renew(runner_id, tenant_id, lease_id, fence_token, new_expiry);
+            self.coll(COLL_RUNNERS)
+                .update_one(renew_filt, renew_upd, None)
+                .await
+                .ok();
+            Ok(Some(job))
+        } else {
+            Ok(None)
+        }
+    }
+    async fn finish_job(
+        &self,
+        tenant_id: &str,
+        runner_id: &str,
+        job_id: &str,
+        lease_id: &str,
+        fence_token: u64,
+        success: bool,
+        error: Option<&str>,
+    ) -> Result<bool> {
+        let now = Utc::now();
+        let filter = doc! {
+            "_id": job_id,
+            "tenant_id": tenant_id,
+            "runner_id": runner_id,
+            "lease_id": lease_id,
+            "fence_token": fence_token as i64,
+            "status": "in_progress",
+            "lease_expires_at": {"$gt": Self::to_bson_dt(now)}
+        };
+        let status = if success { "completed" } else { "failed" };
+        let mut set_doc = doc! {
+            "status": status,
+            "updated_at": Self::now_bson()
+        };
+        if let Some(err) = error {
+            set_doc.insert("last_error", err);
+        }
+        let update = doc! {
+            "$set": set_doc,
+            "$unset": {"lease_id": "", "lease_expires_at": ""}
+        };
+        let res = self.coll(COLL_JOBS).update_one(filter, update, None).await?;
+        if res.matched_count > 0 {
+            let (fin_filt, fin_upd) =
+                Self::build_runner_slot_finish(runner_id, tenant_id, lease_id, fence_token);
+            self.coll(COLL_RUNNERS)
+                .update_one(fin_filt, fin_upd, None)
+                .await
+                .ok();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    async fn cancel_job(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        owner_uid: Option<&str>,
+    ) -> Result<bool> {
+        let mut filter = doc! {
+            "_id": job_id,
+            "tenant_id": tenant_id,
+            "status": {"$nin": ["completed", "cancelled"]}
+        };
+        if let Some(owner) = owner_uid {
+            filter.insert("owner_uid", owner);
+        }
+        let update = doc! {
+            "$set": {
+                "status": "cancelled",
+                "updated_at": Self::now_bson()
+            },
+            "$inc": {"fence_token": 1},
+            "$unset": {"lease_id": "", "lease_expires_at": ""}
+        };
+        let res = self.coll(COLL_JOBS).update_one(filter, update, None).await?;
+        if res.matched_count > 0 {
+            let (canc_filt, canc_upd) = Self::build_runner_slot_cancel(tenant_id, job_id);
+            self.coll(COLL_RUNNERS)
+                .update_many(canc_filt, canc_upd, None)
+                .await
+                .ok();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    async fn expire_job_leases(&self, tenant_id: &str, now: DateTime<Utc>) -> Result<usize> {
+        let filter = doc! {
+            "tenant_id": tenant_id,
+            "status": "in_progress",
+            "lease_expires_at": {"$lte": Self::to_bson_dt(now)}
+        };
+        let cursor = self.coll(COLL_JOBS).find(filter, None).await?;
+        let expired_docs: Vec<Document> = cursor.try_collect().await?;
+        let mut count = 0;
+        for d in expired_docs {
+            let job: Job = match bson::from_document(d) {
+                Ok(j) => j,
+                Err(_) => continue,
+            };
+            let Some(observed_lease_id) = job.lease_id else {
+                continue;
+            };
+            let observed_fence = job.fence_token as i64;
+            // Strict CAS filter: verify lease_id, fence_token, status, and expiry still match
+            let cas_filter = doc! {
+                "_id": &job.id,
+                "tenant_id": tenant_id,
+                "status": "in_progress",
+                "lease_id": observed_lease_id,
+                "fence_token": observed_fence,
+                "lease_expires_at": {"$lte": Self::to_bson_dt(now)}
+            };
+            let update = if job.attempts >= job.max_attempts {
+                doc! {
+                    "$set": {
+                        "status": "failed",
+                        "last_error": "max_attempts_exceeded_on_lease_expiry",
+                        "updated_at": Self::now_bson()
+                    },
+                    "$unset": {"lease_id": "", "lease_expires_at": ""}
+                }
+            } else {
+                doc! {
+                    "$set": {
+                        "status": "queued",
+                        "runner_id": "*",
+                        "updated_at": Self::now_bson()
+                    },
+                    "$unset": {"lease_id": "", "lease_expires_at": ""}
+                }
+            };
+            let r = self.coll(COLL_JOBS).update_one(cas_filter, update, None).await?;
+            if r.matched_count > 0 {
+                count += 1;
+            }
+        }
+        let (prune_filt, prune_upd) = Self::build_runner_expired_slots_prune(tenant_id, now);
+        self.coll(COLL_RUNNERS)
+            .update_many(prune_filt, prune_upd, None)
+            .await
+            .ok();
+        Ok(count)
+    }
     async fn ack_job(&self, tenant_id: &str, runner_id: &str, job_id: &str) -> Result<()> {
         let r = self
             .coll(COLL_JOBS)
             .update_one(
-                doc! {"_id": job_id, "tenant_id": tenant_id, "runner_id": runner_id, "status": {"$in": ["in_progress", "received"]}},
+                doc! {
+                    "_id": job_id,
+                    "tenant_id": tenant_id,
+                    "runner_id": runner_id,
+                    "status": {"$in": ["in_progress", "received"]},
+                    "model_id": {"$exists": false}
+                },
                 // Acknowledgement proves receipt only; it never claims work
                 // generation completed.
                 doc! {"$set": {"status": "received", "updated_at": Self::now_bson()}},
@@ -678,5 +1515,86 @@ impl Repository for MongoRepository {
             .delete_one(doc! { "_id": tenant_id }, None)
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mongo_reservation_filter_and_update_builders() {
+        let now = Utc::now();
+        let clean_models = vec!["wan-2.1".to_string(), "flux.1".to_string()];
+        let filter = MongoRepository::build_runner_reservation_filter(
+            "runner-1",
+            "tenant-A",
+            "owner-1",
+            &clean_models,
+            now,
+        );
+
+        assert_eq!(filter.get_str("_id").unwrap(), "runner-1");
+        assert_eq!(filter.get_str("tenant_id").unwrap(), "tenant-A");
+        assert_eq!(filter.get_str("firebase_uid").unwrap(), "owner-1");
+        assert_eq!(filter.get_str("status").unwrap(), "active");
+        assert!(filter.contains_key("last_seen_at"));
+        assert!(filter.contains_key("capacity"));
+        assert!(filter.contains_key("inventory"));
+        assert!(filter.contains_key("$expr"));
+
+        let push_upd = MongoRepository::build_runner_reservation_push(
+            "lease-123",
+            now + chrono::Duration::seconds(30),
+        );
+        assert!(push_upd.contains_key("$push"));
+        let push_sub = push_upd.get_document("$push").unwrap();
+        let slot = push_sub.get_document("active_leases").unwrap();
+        assert_eq!(slot.get_str("lease_id").unwrap(), "lease-123");
+        assert_eq!(slot.get_i64("fence_token").unwrap(), 1);
+        assert!(matches!(slot.get("job_id"), Some(Bson::Null)));
+    }
+
+    #[test]
+    fn test_mongo_slot_lifecycle_builders() {
+        let now = Utc::now();
+
+        // 1. Confirm slot
+        let (c_filt, c_upd) =
+            MongoRepository::build_runner_slot_confirm("r1", "t1", "l1", "j1", 5);
+        assert_eq!(c_filt.get_str("_id").unwrap(), "r1");
+        assert_eq!(c_filt.get_str("active_leases.lease_id").unwrap(), "l1");
+        let set_doc = c_upd.get_document("$set").unwrap();
+        assert_eq!(set_doc.get_str("active_leases.$.job_id").unwrap(), "j1");
+        assert_eq!(set_doc.get_i64("active_leases.$.fence_token").unwrap(), 5);
+
+        // 2. Rollback slot
+        let (rb_filt, rb_upd) = MongoRepository::build_runner_slot_rollback("r1", "t1", "l1");
+        assert_eq!(rb_filt.get_str("_id").unwrap(), "r1");
+        let pull_doc = rb_upd.get_document("$pull").unwrap();
+        let pull_sub = pull_doc.get_document("active_leases").unwrap();
+        assert_eq!(pull_sub.get_str("lease_id").unwrap(), "l1");
+
+        // 3. Renew slot
+        let (rn_filt, rn_upd) =
+            MongoRepository::build_runner_slot_renew("r1", "t1", "l1", 5, now);
+        assert_eq!(rn_filt.get_i64("active_leases.fence_token").unwrap(), 5);
+        assert!(rn_upd.contains_key("$set"));
+
+        // 4. Finish slot
+        let (f_filt, f_upd) =
+            MongoRepository::build_runner_slot_finish("r1", "t1", "l1", 5);
+        assert_eq!(f_filt.get_i64("active_leases.fence_token").unwrap(), 5);
+        assert!(f_upd.contains_key("$pull"));
+
+        // 5. Cancel slot
+        let (ca_filt, ca_upd) = MongoRepository::build_runner_slot_cancel("t1", "j1");
+        assert_eq!(ca_filt.get_str("active_leases.job_id").unwrap(), "j1");
+        assert!(ca_upd.contains_key("$pull"));
+
+        // 6. Prune expired slots
+        let (pr_filt, pr_upd) = MongoRepository::build_runner_expired_slots_prune("t1", now);
+        assert_eq!(pr_filt.get_str("tenant_id").unwrap(), "t1");
+        assert!(pr_upd.contains_key("$pull"));
     }
 }

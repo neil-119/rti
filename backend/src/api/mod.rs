@@ -137,6 +137,8 @@ pub fn router(state: AppState) -> Router {
                 .patch(crud::update_take)
                 .delete(crud::delete_take),
         )
+        .route("/takes/:id/prioritize", post(crud::prioritize_take))
+        .route("/jobs/:id/prioritize", post(crud::prioritize_job))
         .route("/runners/register", post(runner::register))
         .route("/runners", get(runner::list))
         .route(
@@ -144,6 +146,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::patch(runner::update).delete(runner::delete_runner),
         )
         .route("/runners/:id/stats", get(runner::stats))
+        .route("/runners/:id/queue", get(runner::queue))
         .route("/runners/:id/heartbeat", post(runner::heartbeat))
         .route("/runners/:id/inbox", get(runner::inbox))
         .route("/runners/:id/ack", post(runner::ack))

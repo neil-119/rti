@@ -84,6 +84,7 @@ export interface Take {
   scene_id: string;
   take_number: number;
   status: string;
+  priority?: number;
   job_id?: string;
   job_status?: string;
   image?: string;
@@ -92,6 +93,32 @@ export interface Take {
   res?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface RunnerJobQueueItem {
+  id: string;
+  job_type: string;
+  model_id?: string;
+  status: string;
+  priority: number;
+  attempts: number;
+  created_at: string;
+  age_secs: number;
+  is_warm: boolean;
+  is_starving: boolean;
+  is_prioritized: boolean;
+  queue_rank?: number;
+  lease_expires_at?: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface RunnerQueueResponse {
+  runner_id: string;
+  runner_name: string;
+  capacity: number;
+  warm_model_id?: string;
+  active_jobs: RunnerJobQueueItem[];
+  queued_jobs: RunnerJobQueueItem[];
 }
 
 export interface Team {
@@ -197,12 +224,43 @@ export class RtiApiClient {
     return this.request<Take>('/takes', { method: 'POST', body });
   }
 
+  async updateTake(takeId: string, body: Record<string, unknown>): Promise<Take> {
+    return this.request<Take>(`/takes/${encodeURIComponent(takeId)}`, {
+      method: 'PATCH',
+      body,
+    });
+  }
+
+  async deleteTake(takeId: string): Promise<void> {
+    return this.request(`/takes/${encodeURIComponent(takeId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async prioritizeTake(takeId: string, priority = 1): Promise<Take> {
+    return this.request<Take>(`/takes/${encodeURIComponent(takeId)}/prioritize`, {
+      method: 'POST',
+      body: { priority },
+    });
+  }
+
+  async prioritizeJob(jobId: string, priority = 1): Promise<unknown> {
+    return this.request(`/jobs/${encodeURIComponent(jobId)}/prioritize`, {
+      method: 'POST',
+      body: { priority },
+    });
+  }
+
   async listRunners(): Promise<Runner[]> {
     return this.request<Runner[]>('/runners');
   }
 
   async getRunnerStats(runnerId: string): Promise<RunnerStats> {
     return this.request<RunnerStats>(`/runners/${encodeURIComponent(runnerId)}/stats`);
+  }
+
+  async getRunnerQueue(runnerId: string): Promise<RunnerQueueResponse> {
+    return this.request<RunnerQueueResponse>(`/runners/${encodeURIComponent(runnerId)}/queue`);
   }
 
   async deleteRunner(runnerId: string): Promise<void> {

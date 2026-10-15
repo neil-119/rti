@@ -776,6 +776,16 @@ pub async fn delete_take(
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct PrioritizeRequest {
+    #[serde(default = "default_priority")]
+    pub priority: u32,
+}
+
+fn default_priority() -> u32 {
+    1
+}
+
 pub async fn update_take(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -788,11 +798,68 @@ pub async fn update_take(
         .get_take(&claims.tenant_id, &id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    let new_priority = dto.priority;
     let updated = apply_take(existing, dto);
     let saved = state
         .repo
         .update_take(&updated)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if let (Some(priority), Some(job_id)) = (new_priority, saved.job_id.as_ref()) {
+        if let Ok(Some(mut job)) = state.repo.get_job(&claims.tenant_id, job_id).await {
+            job.priority = priority;
+            job.updated_at = chrono::Utc::now();
+            let _ = state.repo.update_job(&job).await;
+        }
+    }
     Ok(Json(saved))
+}
+
+pub async fn prioritize_take(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    payload: Option<Json<PrioritizeRequest>>,
+) -> Result<Json<Take>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let mut take = state
+        .repo
+        .get_take(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let priority = payload.map(|p| p.0.priority).unwrap_or(1);
+    take.priority = priority;
+    take.updated_at = chrono::Utc::now();
+    let saved = state
+        .repo
+        .update_take(&take)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if let Some(job_id) = saved.job_id.as_ref() {
+        if let Ok(Some(mut job)) = state.repo.get_job(&claims.tenant_id, job_id).await {
+            job.priority = priority;
+            job.updated_at = chrono::Utc::now();
+            let _ = state.repo.update_job(&job).await;
+        }
+    }
+    Ok(Json(saved))
+}
+
+pub async fn prioritize_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    payload: Option<Json<PrioritizeRequest>>,
+) -> Result<Json<Job>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let mut job = state
+        .repo
+        .get_job(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let priority = payload.map(|p| p.0.priority).unwrap_or(1);
+    job.priority = priority;
+    job.updated_at = chrono::Utc::now();
+    state.repo.update_job(&job).await?;
+    Ok(Json(job))
 }

@@ -486,6 +486,8 @@ mod tests {
             inventory: vec![],
             last_seen_at: now,
             created_at: now,
+            capacity: 1,
+            active_leases: vec![],
         })
         .await
         .unwrap();

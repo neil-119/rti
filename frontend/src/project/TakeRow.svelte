@@ -1,7 +1,8 @@
 <script lang="ts">
   import Icon from '$lib/components/Icon.svelte';
   import type { Take } from '../lib/api/rti';
-  import { state, selectTake, prototype } from './state.svelte.ts';
+  import { createRtiApiClient } from '../lib/api/rti';
+  import { state as projectState, selectTake } from './state.svelte.ts';
   import { showProjectToast } from './toasts.svelte.ts';
 
   interface Props {
@@ -9,15 +10,84 @@
   }
   let { take }: Props = $props();
 
-  const selected = $derived(state.selectedTake === take.id);
-  const promoted = $derived(state.promotedTake === take.id);
+  const api = createRtiApiClient();
+  let menuOpen = $state(false);
+  let prioritizing = $state(false);
+
+  const selected = $derived(projectState.selectedTake === take.id);
+  const promoted = $derived(projectState.promotedTake === take.id);
+  const isPrioritized = $derived((take.priority ?? 0) > 0);
   const statusClass = $derived(
-    take.status === 'Ready' ? 'ready' : take.status === 'Queued' ? 'queued' : 'pending',
+    take.status === 'Ready' || take.status === 'completed'
+      ? 'ready'
+      : take.status === 'Queued' || take.status === 'queued'
+        ? 'queued'
+        : 'pending',
   );
+
+  function toggleMenu(e: MouseEvent) {
+    e.stopPropagation();
+    menuOpen = !menuOpen;
+  }
+
+  function closeMenu() {
+    menuOpen = false;
+  }
+
+  async function handleTogglePrioritize(e: MouseEvent) {
+    e.stopPropagation();
+    closeMenu();
+    prioritizing = true;
+    const targetPriority = isPrioritized ? 0 : 1;
+    try {
+      const updated = await api.prioritizeTake(take.id, targetPriority);
+      take.priority = updated.priority ?? targetPriority;
+      const idx = projectState.takes.findIndex((t) => t.id === take.id);
+      if (idx !== -1) {
+        projectState.takes[idx] = { ...projectState.takes[idx], priority: take.priority };
+      }
+      if (targetPriority > 0) {
+        showProjectToast(
+          '⚡ Take Prioritized',
+          `Take ${take.take_number || take.id} is now prioritized and guaranteed to run next!`,
+        );
+      } else {
+        showProjectToast(
+          'Priority Removed',
+          `Take ${take.take_number || take.id} returned to standard queue ordering.`,
+        );
+      }
+    } catch (err) {
+      showProjectToast('Error', err instanceof Error ? err.message : 'Failed to prioritize take');
+    } finally {
+      prioritizing = false;
+    }
+  }
+
+  function handlePromote(e: MouseEvent) {
+    e.stopPropagation();
+    closeMenu();
+    projectState.promotedTake = take.id;
+    showProjectToast('Take Promoted', `Take ${take.take_number || take.id} is now the scene's promoted take.`);
+  }
+
+  async function handleDelete(e: MouseEvent) {
+    e.stopPropagation();
+    closeMenu();
+    try {
+      await api.deleteTake(take.id);
+      projectState.takes = projectState.takes.filter((t) => t.id !== take.id);
+      showProjectToast('Take Deleted', `Take ${take.take_number || take.id} deleted.`);
+    } catch (err) {
+      showProjectToast('Error', err instanceof Error ? err.message : 'Failed to delete take');
+    }
+  }
 </script>
 
+<svelte:window onclick={closeMenu} />
+
 <div
-  class="take-row {selected ? 'selected' : ''} {promoted ? 'promoted' : ''}"
+  class="take-row {selected ? 'selected' : ''} {promoted ? 'promoted' : ''} {isPrioritized ? 'is-prioritized' : ''}"
   role="button"
   tabindex="0"
   onclick={() => selectTake(take.id)}
@@ -30,21 +100,129 @@
 >
   <div class="take-thumb" style="background-image:url('{take.image}');background-position:{take.pos}"></div>
   <div class="take-copy">
-    <h3>Take {take.take_number || take.id}{#if promoted}<span class="promoted-badge">PROMOTED</span>{/if}</h3>
+    <h3>
+      Take {take.take_number || take.id}
+      {#if isPrioritized}
+        <span class="prioritized-badge">⚡ PRIORITIZED (RUN NEXT)</span>
+      {/if}
+      {#if promoted}
+        <span class="promoted-badge">PROMOTED</span>
+      {/if}
+    </h3>
     <p>Status: {take.status}</p>
-    <div class="take-meta"><span>{take.duration || '0:00'}</span><span>{take.res || '1080p'}</span><span>{take.created_at ? new Date(take.created_at).toLocaleTimeString() : ''}</span></div>
+    <div class="take-meta">
+      <span>{take.duration || '0:00'}</span>
+      <span>{take.res || '1080p'}</span>
+      <span>{take.created_at ? new Date(take.created_at).toLocaleTimeString() : ''}</span>
+    </div>
   </div>
   <div class="take-actions">
     <span class="status {statusClass}">{take.status}</span>
-    {#if take.status === 'Ready'}
+    {#if take.status === 'Ready' || take.status === 'completed'}
       <button class="icon-button" onclick={(e) => {
         e.stopPropagation();
         showProjectToast(`Take ${take.id}`, 'Preview playback would open here.');
       }}><Icon name="play" size={15} /></button>
     {/if}
-    <button class="icon-button" onclick={(e) => {
-      e.stopPropagation();
-      prototype();
-    }}><Icon name="dots" size={14} /></button>
+    <div class="dots-wrapper">
+      <button
+        class="icon-button dots-btn"
+        aria-label="Take actions"
+        aria-haspopup="true"
+        aria-expanded={menuOpen}
+        onclick={toggleMenu}
+      >
+        <Icon name="dots" size={14} />
+      </button>
+
+      {#if menuOpen}
+        <div class="dropdown-menu" role="menu">
+          <button
+            class="menu-item prioritize-action"
+            role="menuitem"
+            onclick={handleTogglePrioritize}
+            disabled={prioritizing}
+          >
+            {#if isPrioritized}
+              <span>⚪ Deprioritize</span>
+            {:else}
+              <span>⚡ Prioritize (Run Next)</span>
+            {/if}
+          </button>
+          <button class="menu-item" role="menuitem" onclick={handlePromote}>
+            <span>⭐ Promote Take</span>
+          </button>
+          <button class="menu-item delete-action" role="menuitem" onclick={handleDelete}>
+            <span>🗑️ Delete Take</span>
+          </button>
+        </div>
+      {/if}
+    </div>
   </div>
 </div>
+
+<style>
+  .dots-wrapper {
+    position: relative;
+    display: inline-block;
+  }
+  .dropdown-menu {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 4px);
+    z-index: 100;
+    background: #0f172a;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: 8px;
+    box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.6);
+    min-width: 190px;
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .menu-item {
+    background: transparent;
+    border: none;
+    color: #e2e8f0;
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 5px;
+    font-size: 11px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.15s ease;
+  }
+  .menu-item:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .menu-item.prioritize-action {
+    color: #f59e0b;
+    font-weight: 600;
+  }
+  .menu-item.prioritize-action:hover {
+    background: rgba(245, 158, 11, 0.15);
+  }
+  .menu-item.delete-action {
+    color: #ef4444;
+  }
+  .menu-item.delete-action:hover {
+    background: rgba(239, 68, 68, 0.15);
+  }
+  .prioritized-badge {
+    color: #f59e0b;
+    font-size: 9px;
+    font-weight: 800;
+    margin-left: 5px;
+    background: rgba(245, 158, 11, 0.15);
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid rgba(245, 158, 11, 0.3);
+  }
+  :global(.take-row.is-prioritized) {
+    border-color: rgba(245, 158, 11, 0.45) !important;
+    box-shadow: inset 3px 0 0 #f59e0b;
+  }
+</style>

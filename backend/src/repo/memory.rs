@@ -351,9 +351,232 @@ impl Repository for InMemoryRepository {
     async fn delete_runner(&self, tenant_id: &str, id: &str) -> Result<bool> {
         self.delete(COLL_RUNNERS, tenant_id, id).await
     }
+    async fn get_runner_queue(
+        &self,
+        tenant_id: &str,
+        runner_id: &str,
+        owner_uid: &str,
+    ) -> Result<Option<RunnerQueueResponse>> {
+        let map = self.data.read().await;
+        let runners = map.get(COLL_RUNNERS);
+        let Some(runners) = runners else {
+            return Ok(None);
+        };
+        let runner_val = runners.iter().find(|v| {
+            v.get("id").and_then(|s| s.as_str()) == Some(runner_id)
+                && v.get("tenant_id").and_then(|s| s.as_str()) == Some(tenant_id)
+        });
+        let Some(runner_val) = runner_val else {
+            return Ok(None);
+        };
+        let runner: Runner = serde_json::from_value(runner_val.clone()).map_err(err_internal)?;
+        if runner.firebase_uid != owner_uid {
+            return Ok(None);
+        }
+
+        let now = Utc::now();
+        let authoritative_models: Vec<String> = runner
+            .inventory
+            .iter()
+            .filter(|item| {
+                item.state == InventoryState::Installed
+                    && (item.compatibility_state.eq_ignore_ascii_case("supported")
+                        || item.compatibility_state.eq_ignore_ascii_case("ok"))
+            })
+            .map(|item| item.model_id.clone())
+            .collect();
+
+        let jobs_bucket = map.get(COLL_JOBS);
+        let mut active_jobs = Vec::new();
+        let mut raw_queued_candidates = Vec::new();
+
+        let mut detected_warm_model = None;
+
+        if let Some(bucket) = jobs_bucket {
+            for v in bucket {
+                if v.get("tenant_id").and_then(|s| s.as_str()) != Some(tenant_id) {
+                    continue;
+                }
+                let status_str = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                let job_runner_id = v.get("runner_id").and_then(|s| s.as_str()).unwrap_or("");
+                let job_owner_uid = v.get("owner_uid").and_then(|s| s.as_str()).unwrap_or("");
+                let model_id = v.get("model_id").and_then(|s| s.as_str()).map(|s| s.to_string());
+
+                let lease_exp = v.get("lease_expires_at")
+                    .and_then(|s| s.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+
+                let created_at = v.get("created_at")
+                    .and_then(|s| s.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or(now);
+
+                let attempts = v.get("attempts").and_then(|a| a.as_u64()).unwrap_or(0) as u32;
+                let priority = v.get("priority").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
+                let job_type = v.get("job_type").and_then(|s| s.as_str()).unwrap_or("take.ingest").to_string();
+                let job_id = v.get("id").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                let payload = v.get("payload").cloned().unwrap_or(serde_json::Value::Null);
+
+                let is_active = (status_str == "in_progress" || status_str == "received")
+                    && job_runner_id == runner_id
+                    && lease_exp.map(|exp| exp > now).unwrap_or(true);
+
+                if is_active {
+                    if detected_warm_model.is_none() && model_id.is_some() {
+                        detected_warm_model = model_id.clone();
+                    }
+                    let age_secs = (now - created_at).num_seconds().max(0);
+                    active_jobs.push(RunnerJobQueueItem {
+                        id: job_id,
+                        job_type,
+                        model_id,
+                        status: if status_str == "received" { JobStatus::Received } else { JobStatus::InProgress },
+                        priority,
+                        attempts,
+                        created_at,
+                        age_secs,
+                        is_warm: true,
+                        is_starving: age_secs > 120,
+                        is_prioritized: priority > 0,
+                        queue_rank: None,
+                        lease_expires_at: lease_exp,
+                        payload,
+                    });
+                    continue;
+                }
+
+                let is_queued = status_str == "queued"
+                    || (status_str == "in_progress" && lease_exp.map(|exp| exp <= now).unwrap_or(false));
+
+                if is_queued {
+                    let is_eligible = if let Some(ref m) = model_id {
+                        (job_runner_id == runner_id || job_runner_id == "*")
+                            && (job_owner_uid == owner_uid || job_owner_uid.is_empty())
+                            && authoritative_models.contains(m)
+                    } else {
+                        job_runner_id == runner_id
+                    };
+
+                    if is_eligible {
+                        raw_queued_candidates.push((
+                            job_id,
+                            job_type,
+                            model_id,
+                            attempts,
+                            priority,
+                            created_at,
+                            payload,
+                        ));
+                    }
+                }
+            }
+        }
+
+        struct ScoredCandidate {
+            item: RunnerJobQueueItem,
+            tier: u8,
+        }
+
+        let mut scored_candidates = Vec::new();
+        for (job_id, job_type, model_id, attempts, priority, created_at, payload) in raw_queued_candidates {
+            let age_secs = (now - created_at).num_seconds().max(0);
+            let is_starving = age_secs > 120;
+            let is_emergency = age_secs > 300;
+            let is_warm = model_id.as_ref() == detected_warm_model.as_ref();
+            let is_prioritized = priority > 0;
+
+            let tier: u8 = if is_prioritized {
+                if is_warm { 0 } else { 1 }
+            } else if is_emergency && !is_warm {
+                2
+            } else if is_starving && is_warm {
+                3
+            } else if is_starving {
+                4
+            } else if is_warm {
+                5
+            } else {
+                6
+            };
+
+            let item = RunnerJobQueueItem {
+                id: job_id,
+                job_type,
+                model_id,
+                status: JobStatus::Queued,
+                priority,
+                attempts,
+                created_at,
+                age_secs,
+                is_warm,
+                is_starving,
+                is_prioritized,
+                queue_rank: None,
+                lease_expires_at: None,
+                payload,
+            };
+
+            scored_candidates.push(ScoredCandidate { item, tier });
+        }
+
+        scored_candidates.sort_by(|a, b| {
+            if a.tier != b.tier {
+                a.tier.cmp(&b.tier)
+            } else if a.tier <= 1 {
+                if a.item.priority != b.item.priority {
+                    b.item.priority.cmp(&a.item.priority)
+                } else {
+                    a.item.created_at.cmp(&b.item.created_at)
+                }
+            } else {
+                a.item.created_at.cmp(&b.item.created_at)
+            }
+        });
+
+        let mut queued_jobs = Vec::new();
+        for (idx, mut sc) in scored_candidates.into_iter().enumerate() {
+            sc.item.queue_rank = Some(idx + 1);
+            queued_jobs.push(sc.item);
+        }
+
+        Ok(Some(RunnerQueueResponse {
+            runner_id: runner.id,
+            runner_name: runner.name,
+            capacity: runner.capacity,
+            warm_model_id: detected_warm_model,
+            active_jobs,
+            queued_jobs,
+        }))
+    }
 
     async fn create_job(&self, j: &Job) -> Result<()> {
-        self.set(COLL_JOBS, j).await
+        let mut map = self.data.write().await;
+        let bucket = map.entry(COLL_JOBS).or_default();
+        if let Some(key) = &j.idempotency_key {
+            for v in bucket.iter() {
+                if v.get("tenant_id").and_then(|s| s.as_str()) != Some(&j.tenant_id) {
+                    continue;
+                }
+                if v.get("idempotency_key").and_then(|s| s.as_str()) != Some(key) {
+                    continue;
+                }
+                // Check owner-scoped idempotency for adaptive jobs
+                if let Some(owner) = &j.owner_uid {
+                    if v.get("owner_uid").and_then(|s| s.as_str()) == Some(owner) {
+                        return Err(ApiError::Conflict("job with idempotency key already exists for this owner".to_string()));
+                    }
+                }
+                // Check runner-scoped idempotency for legacy jobs
+                if j.runner_id != "*" && v.get("runner_id").and_then(|s| s.as_str()) == Some(&j.runner_id) {
+                    return Err(ApiError::Conflict("job with idempotency key already exists for this runner".to_string()));
+                }
+            }
+        }
+        let val = serde_json::to_value(j).map_err(err_internal)?;
+        bucket.push(val);
+        Ok(())
     }
     async fn get_job(&self, tenant_id: &str, id: &str) -> Result<Option<Job>> {
         self.get(COLL_JOBS, tenant_id, id).await
@@ -372,10 +595,32 @@ impl Repository for InMemoryRepository {
             .into_iter()
             .find(|j| j.runner_id == runner_id && j.idempotency_key.as_deref() == Some(key)))
     }
+    async fn find_job_by_owner_idempotency_key(
+        &self,
+        tenant_id: &str,
+        owner_uid: &str,
+        key: &str,
+    ) -> Result<Option<Job>> {
+        let all: Vec<Job> = self.list(COLL_JOBS, tenant_id).await?;
+        let canonical_key = canonical_adaptive_idempotency_key(owner_uid, key);
+        Ok(all.into_iter().find(|j| {
+            j.owner_uid.as_deref() == Some(owner_uid)
+                && (j.idempotency_key.as_deref() == Some(&canonical_key)
+                    || j.idempotency_key.as_deref() == Some(key))
+        }))
+    }
     async fn claim_next_job(&self, tenant_id: &str, runner_id: &str) -> Result<Option<Job>> {
         let mut map = self.data.write().await;
         let bucket = map.entry(COLL_JOBS).or_default();
-        for v in bucket.iter_mut() {
+        let mut best_idx: Option<usize> = None;
+        let mut best_priority = 0u32;
+        let mut best_created_at = Utc::now();
+
+        for (idx, v) in bucket.iter().enumerate() {
+            // Adaptive jobs have model_id set and must only be claimed via claim_adaptive_job
+            if v.get("model_id").and_then(|m| m.as_str()).is_some() {
+                continue;
+            }
             let is_target = v.get("tenant_id").and_then(|s| s.as_str()) == Some(tenant_id)
                 && matches!(
                     v.get("runner_id").and_then(|s| s.as_str()),
@@ -383,24 +628,454 @@ impl Repository for InMemoryRepository {
                 )
                 && v.get("status").and_then(|s| s.as_str()) == Some("queued");
             if is_target {
-                let mut j = serde_json::from_value::<Job>(v.clone()).map_err(err_internal)?;
-                j.status = JobStatus::InProgress;
-                if j.runner_id == "*" {
-                    j.runner_id = runner_id.to_string();
+                let prio = v.get("priority").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
+                let created = v.get("created_at")
+                    .and_then(|s| s.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now);
+
+                let is_better = match best_idx {
+                    None => true,
+                    Some(_) => {
+                        if prio > best_priority {
+                            true
+                        } else if prio == best_priority {
+                            created < best_created_at
+                        } else {
+                            false
+                        }
+                    }
+                };
+
+                if is_better {
+                    best_idx = Some(idx);
+                    best_priority = prio;
+                    best_created_at = created;
                 }
-                j.attempts += 1;
-                j.updated_at = Utc::now();
-                j.next_attempt_at = Utc::now();
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            let v = &mut bucket[idx];
+            let mut j = serde_json::from_value::<Job>(v.clone()).map_err(err_internal)?;
+            j.status = JobStatus::InProgress;
+            if j.runner_id == "*" {
+                j.runner_id = runner_id.to_string();
+            }
+            j.attempts += 1;
+            j.updated_at = Utc::now();
+            j.next_attempt_at = Utc::now();
+            *v = serde_json::to_value(&j).map_err(err_internal)?;
+            return Ok(Some(j));
+        }
+        Ok(None)
+    }
+    async fn claim_adaptive_job(
+        &self,
+        tenant_id: &str,
+        runner_id: &str,
+        owner_uid: &str,
+        eligible_model_ids: &[String],
+        warm_model_id: Option<&str>,
+        lease_duration: chrono::Duration,
+    ) -> Result<Option<Job>> {
+        let Some((clean_models, clamped_duration)) =
+            sanitize_claim_request(eligible_model_ids, lease_duration)
+        else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        let mut map = self.data.write().await;
+
+        // 1. Authoritative runner verification under the SAME write lock
+        let runners = map.entry(COLL_RUNNERS).or_default();
+        let runner_val = runners.iter().find(|v| {
+            v.get("id").and_then(|s| s.as_str()) == Some(runner_id)
+                && v.get("tenant_id").and_then(|s| s.as_str()) == Some(tenant_id)
+        });
+        let Some(runner_val) = runner_val else {
+            // Runner not found in this tenant -> fail closed
+            return Ok(None);
+        };
+
+        let runner: Runner = serde_json::from_value(runner_val.clone()).map_err(err_internal)?;
+
+        // Runner must belong to owner_uid
+        if runner.firebase_uid != owner_uid {
+            return Ok(None);
+        }
+
+        // Runner status must be Active
+        if runner.status != RunnerStatus::Active {
+            return Ok(None);
+        }
+
+        // Heartbeat freshness: last_seen_at must be fresh (<= 30s)
+        if (now - runner.last_seen_at).num_seconds() > 30 {
+            return Ok(None);
+        }
+
+        // Capacity must be positive
+        if runner.capacity == 0 {
+            return Ok(None);
+        }
+
+        // Authoritative inventory: Installed and explicitly supported/ok models (unknown executor fails closed)
+        let authoritative_models: Vec<String> = runner
+            .inventory
+            .iter()
+            .filter(|item| {
+                item.state == InventoryState::Installed
+                    && (item.compatibility_state.eq_ignore_ascii_case("supported")
+                        || item.compatibility_state.eq_ignore_ascii_case("ok"))
+            })
+            .map(|item| item.model_id.clone())
+            .collect();
+
+        if authoritative_models.is_empty() {
+            // No empty inventory claims
+            return Ok(None);
+        }
+
+        // Intersect caller IDs with authoritative models
+        let effective_models: Vec<String> = clean_models
+            .iter()
+            .filter(|id| authoritative_models.contains(id))
+            .cloned()
+            .collect();
+
+        if effective_models.is_empty() {
+            return Ok(None);
+        }
+
+        // Bounded capacity check: count active unexpired leases currently held by this runner
+        let active_unexpired_leases = map
+            .entry(COLL_JOBS)
+            .or_default()
+            .iter()
+            .filter(|v| {
+                v.get("tenant_id").and_then(|s| s.as_str()) == Some(tenant_id)
+                    && v.get("runner_id").and_then(|s| s.as_str()) == Some(runner_id)
+                    && v.get("status").and_then(|s| s.as_str()) == Some("in_progress")
+                    && v.get("lease_expires_at")
+                        .and_then(|s| s.as_str())
+                        .and_then(|exp| chrono::DateTime::parse_from_rfc3339(exp).ok())
+                        .map(|exp_dt| exp_dt.with_timezone(&Utc) > now)
+                        .unwrap_or(false)
+            })
+            .count();
+
+        if active_unexpired_leases >= runner.capacity as usize {
+            // Active unexpired leases >= declared bounded capacity
+            return Ok(None);
+        }
+
+        // 2. Candidate scan over all eligible jobs in bucket (full scan without early break)
+        struct Candidate {
+            index: usize,
+            tier: u8,
+            priority_val: u32,
+            created_at: DateTime<Utc>,
+        }
+
+        let mut best: Option<Candidate> = None;
+        let bucket = map.entry(COLL_JOBS).or_default();
+
+        for (idx, v) in bucket.iter().enumerate() {
+            if v.get("tenant_id").and_then(|s| s.as_str()) != Some(tenant_id) {
+                continue;
+            }
+            if v.get("owner_uid").and_then(|s| s.as_str()) != Some(owner_uid) {
+                continue;
+            }
+            let status_str = v.get("status").and_then(|s| s.as_str());
+            let is_queued = status_str == Some("queued");
+            let is_expired = if status_str == Some("in_progress") {
+                if let Some(exp_str) = v.get("lease_expires_at").and_then(|s| s.as_str()) {
+                    chrono::DateTime::parse_from_rfc3339(exp_str)
+                        .map(|dt| dt.with_timezone(&Utc) <= now)
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !is_queued && !is_expired {
+                continue;
+            }
+
+            let attempts = v.get("attempts").and_then(|a| a.as_u64()).unwrap_or(0) as u32;
+            let max_attempts = v.get("max_attempts").and_then(|a| a.as_u64()).unwrap_or(5) as u32;
+            if attempts >= max_attempts {
+                continue;
+            }
+
+            if let Some(next_att_str) = v.get("next_attempt_at").and_then(|s| s.as_str()) {
+                if let Ok(next_att) = chrono::DateTime::parse_from_rfc3339(next_att_str) {
+                    if next_att.with_timezone(&Utc) > now {
+                        continue;
+                    }
+                }
+            }
+
+            let Some(m_id) = v.get("model_id").and_then(|s| s.as_str()) else {
+                continue;
+            };
+
+            if !effective_models.iter().any(|em| em == m_id) {
+                continue;
+            }
+
+            let created_at = v.get("created_at")
+                .and_then(|s| s.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or(now);
+
+            let priority_val = v.get("priority").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
+            let is_prioritized = priority_val > 0;
+            let age_secs = (now - created_at).num_seconds().max(0);
+            let is_starving = age_secs > 120;
+            let is_emergency = age_secs > 300;
+            let is_warm = warm_model_id == Some(m_id);
+
+            // Anti-thrashing scheduling tiers:
+            // Tier 0: Prioritized job matching warm model
+            // Tier 1: Prioritized job on cold model
+            // Tier 2: Emergency cold starvation (>300s)
+            // Tier 3: Warm starving (>120s) - ANTI-THRASHING GUARANTEE
+            // Tier 4: Cold starving (>120s)
+            // Tier 5: Warm fresh (<=120s)
+            // Tier 6: Cold fresh (<=120s)
+            let tier: u8 = if is_prioritized {
+                if is_warm { 0 } else { 1 }
+            } else if is_emergency && !is_warm {
+                2
+            } else if is_starving && is_warm {
+                3
+            } else if is_starving {
+                4
+            } else if is_warm {
+                5
+            } else {
+                6
+            };
+
+            let candidate = Candidate {
+                index: idx,
+                tier,
+                priority_val,
+                created_at,
+            };
+
+            let is_better = match &best {
+                None => true,
+                Some(b) => {
+                    if candidate.tier < b.tier {
+                        true
+                    } else if candidate.tier == b.tier {
+                        if candidate.tier <= 1 {
+                            if candidate.priority_val > b.priority_val {
+                                true
+                            } else if candidate.priority_val == b.priority_val {
+                                candidate.created_at < b.created_at
+                            } else {
+                                false
+                            }
+                        } else {
+                            candidate.created_at < b.created_at
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+
+            if is_better {
+                best = Some(candidate);
+            }
+        }
+
+        if let Some(c) = best {
+            let v = &mut bucket[c.index];
+            let mut j = serde_json::from_value::<Job>(v.clone()).map_err(err_internal)?;
+            j.runner_id = runner_id.to_string();
+            j.status = JobStatus::InProgress;
+            j.attempts += 1;
+            j.updated_at = now;
+            j.fence_token += 1;
+            j.lease_id = Some(crate::models::new_id());
+            j.lease_expires_at = Some(now + clamped_duration);
+            *v = serde_json::to_value(&j).map_err(err_internal)?;
+            return Ok(Some(j));
+        }
+
+        Ok(None)
+    }
+    async fn renew_job_lease(
+        &self,
+        tenant_id: &str,
+        runner_id: &str,
+        job_id: &str,
+        lease_id: &str,
+        fence_token: u64,
+        extension: chrono::Duration,
+    ) -> Result<Option<Job>> {
+        let now = Utc::now();
+        let mut map = self.data.write().await;
+        let bucket = map.entry(COLL_JOBS).or_default();
+        for v in bucket.iter_mut() {
+            if v.get("id").and_then(|s| s.as_str()) == Some(job_id)
+                && v.get("tenant_id").and_then(|s| s.as_str()) == Some(tenant_id)
+                && v.get("runner_id").and_then(|s| s.as_str()) == Some(runner_id)
+                && v.get("lease_id").and_then(|s| s.as_str()) == Some(lease_id)
+                && v.get("status").and_then(|s| s.as_str()) == Some("in_progress")
+            {
+                let mut j = serde_json::from_value::<Job>(v.clone()).map_err(err_internal)?;
+                if j.fence_token != fence_token {
+                    return Ok(None);
+                }
+                if let Some(exp) = j.lease_expires_at {
+                    if exp <= now {
+                        // Lease expired
+                        return Ok(None);
+                    }
+                }
+                j.lease_expires_at = Some(now + extension);
+                j.updated_at = now;
                 *v = serde_json::to_value(&j).map_err(err_internal)?;
                 return Ok(Some(j));
             }
         }
         Ok(None)
     }
+    async fn finish_job(
+        &self,
+        tenant_id: &str,
+        runner_id: &str,
+        job_id: &str,
+        lease_id: &str,
+        fence_token: u64,
+        success: bool,
+        error: Option<&str>,
+    ) -> Result<bool> {
+        let now = Utc::now();
+        let mut map = self.data.write().await;
+        let bucket = map.entry(COLL_JOBS).or_default();
+        for v in bucket.iter_mut() {
+            if v.get("id").and_then(|s| s.as_str()) == Some(job_id)
+                && v.get("tenant_id").and_then(|s| s.as_str()) == Some(tenant_id)
+                && v.get("runner_id").and_then(|s| s.as_str()) == Some(runner_id)
+                && v.get("lease_id").and_then(|s| s.as_str()) == Some(lease_id)
+                && v.get("status").and_then(|s| s.as_str()) == Some("in_progress")
+            {
+                let mut j = serde_json::from_value::<Job>(v.clone()).map_err(err_internal)?;
+                if j.fence_token != fence_token {
+                    return Ok(false);
+                }
+                if let Some(exp) = j.lease_expires_at {
+                    if exp <= now {
+                        return Ok(false);
+                    }
+                }
+                j.status = if success {
+                    JobStatus::Completed
+                } else {
+                    JobStatus::Failed
+                };
+                if let Some(err) = error {
+                    j.last_error = Some(err.to_string());
+                }
+                j.lease_id = None;
+                j.lease_expires_at = None;
+                j.updated_at = now;
+                *v = serde_json::to_value(&j).map_err(err_internal)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    async fn cancel_job(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        owner_uid: Option<&str>,
+    ) -> Result<bool> {
+        let now = Utc::now();
+        let mut map = self.data.write().await;
+        let bucket = map.entry(COLL_JOBS).or_default();
+        for v in bucket.iter_mut() {
+            if v.get("id").and_then(|s| s.as_str()) == Some(job_id)
+                && v.get("tenant_id").and_then(|s| s.as_str()) == Some(tenant_id)
+            {
+                if let Some(owner) = owner_uid {
+                    if v.get("owner_uid").and_then(|s| s.as_str()) != Some(owner) {
+                        return Ok(false);
+                    }
+                }
+                let status_str = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                if status_str == "completed" || status_str == "cancelled" {
+                    return Ok(false);
+                }
+                let mut j = serde_json::from_value::<Job>(v.clone()).map_err(err_internal)?;
+                j.status = JobStatus::Cancelled;
+                j.lease_id = None;
+                j.lease_expires_at = None;
+                j.fence_token += 1;
+                j.updated_at = now;
+                *v = serde_json::to_value(&j).map_err(err_internal)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    async fn expire_job_leases(&self, tenant_id: &str, now: DateTime<Utc>) -> Result<usize> {
+        let mut map = self.data.write().await;
+        let bucket = map.entry(COLL_JOBS).or_default();
+        let mut count = 0;
+        for v in bucket.iter_mut() {
+            if v.get("tenant_id").and_then(|s| s.as_str()) != Some(tenant_id) {
+                continue;
+            }
+            if v.get("status").and_then(|s| s.as_str()) != Some("in_progress") {
+                continue;
+            }
+            let is_expired = if let Some(exp_str) = v.get("lease_expires_at").and_then(|s| s.as_str()) {
+                chrono::DateTime::parse_from_rfc3339(exp_str)
+                    .map(|dt| dt.with_timezone(&Utc) <= now)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if is_expired {
+                let mut j = serde_json::from_value::<Job>(v.clone()).map_err(err_internal)?;
+                if j.attempts >= j.max_attempts {
+                    j.status = JobStatus::Failed;
+                    j.last_error = Some("max_attempts_exceeded_on_lease_expiry".to_string());
+                } else {
+                    j.status = JobStatus::Queued;
+                    j.runner_id = "*".to_string();
+                }
+                j.lease_id = None;
+                j.lease_expires_at = None;
+                j.updated_at = now;
+                *v = serde_json::to_value(&j).map_err(err_internal)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
     async fn ack_job(&self, tenant_id: &str, runner_id: &str, job_id: &str) -> Result<()> {
         let mut map = self.data.write().await;
         let bucket = map.entry(COLL_JOBS).or_default();
         for v in bucket.iter_mut() {
+            // Adaptive jobs must not be acknowledged or completed via legacy ack_job
+            if v.get("model_id").and_then(|m| m.as_str()).is_some() {
+                continue;
+            }
             let matches = v.get("id").and_then(|s| s.as_str()) == Some(job_id)
                 && v.get("tenant_id").and_then(|s| s.as_str()) == Some(tenant_id)
                 && v.get("runner_id").and_then(|s| s.as_str()) == Some(runner_id)

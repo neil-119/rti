@@ -8,6 +8,7 @@ use tower::ServiceExt;
 use rti_backend::api::router;
 use rti_backend::auth::make_verifier;
 use rti_backend::config::Config;
+use rti_backend::error::ApiError;
 use rti_backend::models::*;
 use rti_backend::repo::memory::InMemoryRepository;
 use rti_backend::repo::Repository;
@@ -318,6 +319,7 @@ async fn ack_marks_job_received_not_completed() {
             scene_id: "scene-1".into(),
             take_number: 1,
             idempotency_key: Some("receive-only".into()),
+            priority: None,
         },
     );
     take.id = "take-1".into();
@@ -836,3 +838,1219 @@ async fn explicit_cors_allowlist_applies() {
         Some("https://app.example")
     );
 }
+
+#[tokio::test]
+async fn adaptive_job_pool_claims_warm_first_and_fenced_leases() {
+    let repo = InMemoryRepository::new();
+    let tenant_id = "tenant-A";
+    let owner_uid = "user-1";
+
+    let mut r1 = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r1".into() });
+    r1.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    r1.inventory.push(RunnerModelInventory {
+        model_id: "flux.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+
+    let mut r2 = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r2".into() });
+    r2.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+
+    repo.upsert_runner(&r1).await.unwrap();
+    repo.upsert_runner(&r2).await.unwrap();
+
+    let job_wan = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "wan-2.1",
+        "video.generate",
+        serde_json::json!({"prompt": "sunset"}),
+        Some("idem-wan".into()),
+        3,
+    );
+    let job_flux = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "flux.1",
+        "image.generate",
+        serde_json::json!({"prompt": "cat"}),
+        Some("idem-flux".into()),
+        3,
+    );
+    repo.create_job(&job_wan).await.unwrap();
+    repo.create_job(&job_flux).await.unwrap();
+
+    // 1. Legacy claim_next_job must NOT claim adaptive jobs
+    assert!(repo.claim_next_job(tenant_id, &r1.id).await.unwrap().is_none());
+
+    // 2. r1 claims with warm_model_id = "flux.1": should pick flux.1 first over wan.2.1
+    let claimed_r1 = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &r1.id,
+            owner_uid,
+            &["wan-2.1".to_string(), "flux.1".to_string()],
+            Some("flux.1"),
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap()
+        .expect("r1 should claim warm job");
+
+    assert_eq!(claimed_r1.model_id.as_deref(), Some("flux.1"));
+    assert_eq!(claimed_r1.runner_id, r1.id);
+    assert_eq!(claimed_r1.status, JobStatus::InProgress);
+    assert_eq!(claimed_r1.fence_token, 1);
+    let lease_id_1 = claimed_r1.lease_id.clone().unwrap();
+
+    // 3. r2 claims remaining job (wan-2.1)
+    let claimed_r2 = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &r2.id,
+            owner_uid,
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap()
+        .expect("r2 should claim wan job");
+
+    assert_eq!(claimed_r2.model_id.as_deref(), Some("wan-2.1"));
+    assert_eq!(claimed_r2.runner_id, r2.id);
+
+    // 4. Stale/wrong fence token renewal is rejected
+    assert!(repo
+        .renew_job_lease(tenant_id, &r1.id, &claimed_r1.id, &lease_id_1, 999, chrono::Duration::seconds(60))
+        .await
+        .unwrap()
+        .is_none());
+
+    // 5. Valid renewal succeeds
+    let renewed = repo
+        .renew_job_lease(tenant_id, &r1.id, &claimed_r1.id, &lease_id_1, 1, chrono::Duration::seconds(60))
+        .await
+        .unwrap()
+        .expect("renewal should succeed");
+    assert!(renewed.lease_expires_at.unwrap() > claimed_r1.lease_expires_at.unwrap());
+
+    // 6. Finish job with success
+    let finished = repo
+        .finish_job(tenant_id, &r1.id, &claimed_r1.id, &lease_id_1, 1, true, None)
+        .await
+        .unwrap();
+    assert!(finished);
+
+    let stored = repo.get_job(tenant_id, &claimed_r1.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, JobStatus::Completed);
+    assert!(stored.lease_id.is_none());
+
+    // 7. Stale finish replay fails
+    let stale_finish = repo
+        .finish_job(tenant_id, &r1.id, &claimed_r1.id, &lease_id_1, 1, true, None)
+        .await
+        .unwrap();
+    assert!(!stale_finish);
+}
+
+#[tokio::test]
+async fn adaptive_job_tenant_and_owner_isolation() {
+    let repo = InMemoryRepository::new();
+    let job = Job::new_adaptive(
+        "tenant-A",
+        "user-owner",
+        "model-x",
+        "test.job",
+        serde_json::json!({}),
+        Some("idem-sec".into()),
+        3,
+    );
+    repo.create_job(&job).await.unwrap();
+
+    let mut runner_intruder = Runner::new("tenant-A", "user-intruder", RunnerRegister { name: "intruder".into() });
+    runner_intruder.inventory.push(RunnerModelInventory {
+        model_id: "model-x".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&runner_intruder).await.unwrap();
+
+    // Intruder in same tenant cannot claim other user's adaptive job
+    let claim_intruder = repo
+        .claim_adaptive_job(
+            "tenant-A",
+            &runner_intruder.id,
+            "user-intruder",
+            &["model-x".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_intruder.is_none(), "Intruder runner must not claim other user's job");
+
+    // Different tenant cannot claim either
+    let claim_other_tenant = repo
+        .claim_adaptive_job(
+            "tenant-B",
+            &runner_intruder.id,
+            "user-owner",
+            &["model-x".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_other_tenant.is_none(), "Cross tenant claim must fail closed");
+
+    // Idempotency lookup by owner is isolated
+    assert!(repo.find_job_by_owner_idempotency_key("tenant-A", "user-intruder", "idem-sec").await.unwrap().is_none());
+    assert!(repo.find_job_by_owner_idempotency_key("tenant-A", "user-owner", "idem-sec").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn adaptive_job_lease_expiration_and_recovery() {
+    let repo = InMemoryRepository::new();
+    let tenant_id = "tenant-A";
+    let owner_uid = "user-1";
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r1".into() });
+    runner.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&runner).await.unwrap();
+
+    let job = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "wan-2.1",
+        "video.generate",
+        serde_json::json!({}),
+        None,
+        2, // max attempts = 2
+    );
+    repo.create_job(&job).await.unwrap();
+
+    // Claim with a short lease (1 second)
+    let claimed = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &runner.id,
+            owner_uid,
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.attempts, 1);
+
+    // Simulate time passing: sweep 5 seconds in future
+    let future_time = Utc::now() + chrono::Duration::seconds(5);
+    let expired_count = repo.expire_job_leases(tenant_id, future_time).await.unwrap();
+    assert_eq!(expired_count, 1);
+
+    // Job should be back to Queued with runner_id = "*"
+    let recovered = repo.get_job(tenant_id, &job.id).await.unwrap().unwrap();
+    assert_eq!(recovered.status, JobStatus::Queued);
+    assert_eq!(recovered.runner_id, "*");
+
+    // Second claim advances attempts to 2 (max_attempts)
+    let claimed_2 = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &runner.id,
+            owner_uid,
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed_2.attempts, 2);
+
+    // Expire again: since attempts >= max_attempts, job should fail permanently
+    let future_time_2 = future_time + chrono::Duration::seconds(5);
+    let expired_count_2 = repo.expire_job_leases(tenant_id, future_time_2).await.unwrap();
+    assert_eq!(expired_count_2, 1);
+
+    let failed = repo.get_job(tenant_id, &job.id).await.unwrap().unwrap();
+    assert_eq!(failed.status, JobStatus::Failed);
+}
+
+#[tokio::test]
+async fn adaptive_job_create_idempotency_collision_rejected() {
+    let repo = InMemoryRepository::new();
+    let tenant_id = "tenant-A";
+    let owner_uid = "user-1";
+
+    let job1 = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "wan-2.1",
+        "video.generate",
+        serde_json::json!({"prompt": "orig"}),
+        Some("idem-unique-1".into()),
+        3,
+    );
+    repo.create_job(&job1).await.unwrap();
+
+    // Duplicate create with same owner + tenant + idempotency_key must return Conflict
+    let job_dup = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "wan-2.1",
+        "video.generate",
+        serde_json::json!({"prompt": "duplicate"}),
+        Some("idem-unique-1".into()),
+        3,
+    );
+    let res = repo.create_job(&job_dup).await;
+    assert!(res.is_err());
+    match res.unwrap_err() {
+        ApiError::Conflict(_) => {}
+        other => panic!("expected ApiError::Conflict, got {:?}", other),
+    }
+
+    // Different owner with same idempotency key is permitted
+    let job_other_owner = Job::new_adaptive(
+        tenant_id,
+        "user-2",
+        "wan-2.1",
+        "video.generate",
+        serde_json::json!({"prompt": "other"}),
+        Some("idem-unique-1".into()),
+        3,
+    );
+    assert!(repo.create_job(&job_other_owner).await.is_ok());
+}
+
+#[tokio::test]
+async fn adaptive_job_cancellation_fencing_and_terminal_guarantee() {
+    let repo = InMemoryRepository::new();
+    let tenant_id = "tenant-A";
+    let owner_uid = "user-1";
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r1".into() });
+    runner.inventory.push(RunnerModelInventory {
+        model_id: "flux.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&runner).await.unwrap();
+
+    let job = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "flux.1",
+        "image.generate",
+        serde_json::json!({}),
+        Some("idem-cancel".into()),
+        3,
+    );
+    repo.create_job(&job).await.unwrap();
+
+    let claimed = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &runner.id,
+            owner_uid,
+            &["flux.1".to_string()],
+            None,
+            chrono::Duration::seconds(60),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let lease_id = claimed.lease_id.clone().unwrap();
+    let fence = claimed.fence_token;
+
+    // Cancellation by other user is rejected
+    assert!(!repo.cancel_job(tenant_id, &job.id, Some("intruder-user")).await.unwrap());
+
+    // Cancellation by owner succeeds
+    assert!(repo.cancel_job(tenant_id, &job.id, Some(owner_uid)).await.unwrap());
+
+    let stored = repo.get_job(tenant_id, &job.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, JobStatus::Cancelled);
+    assert!(stored.lease_id.is_none());
+
+    // Once cancelled, runner cannot renew or finish the lease
+    assert!(repo.renew_job_lease(tenant_id, &runner.id, &job.id, &lease_id, fence, chrono::Duration::seconds(30)).await.unwrap().is_none());
+    assert!(!repo.finish_job(tenant_id, &runner.id, &job.id, &lease_id, fence, true, None).await.unwrap());
+
+    // Nor can any runner reclaim a cancelled job
+    assert!(repo.claim_adaptive_job(tenant_id, &runner.id, owner_uid, &["flux.1".to_string()], None, chrono::Duration::seconds(30)).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn adaptive_job_aging_fairness_supersedes_warm_preference() {
+    let repo = InMemoryRepository::new();
+    let tenant_id = "tenant-A";
+    let owner_uid = "user-1";
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r1".into() });
+    runner.inventory.push(RunnerModelInventory {
+        model_id: "warm-model".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    runner.inventory.push(RunnerModelInventory {
+        model_id: "cold-model".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&runner).await.unwrap();
+
+    let mut starving_job = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "cold-model",
+        "audio.generate",
+        serde_json::json!({}),
+        Some("cold-1".into()),
+        3,
+    );
+    // Artificially age the cold job by 200 seconds (> 120s starvation cutoff)
+    starving_job.created_at = Utc::now() - chrono::Duration::seconds(200);
+    repo.create_job(&starving_job).await.unwrap();
+
+    // Fresh warm job arrives just now
+    let warm_job = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "warm-model",
+        "video.generate",
+        serde_json::json!({}),
+        Some("warm-1".into()),
+        3,
+    );
+    repo.create_job(&warm_job).await.unwrap();
+
+    // Runner is currently warm with "warm-model"
+    let claimed = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &runner.id,
+            owner_uid,
+            &["warm-model".to_string(), "cold-model".to_string()],
+            Some("warm-model"),
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Aging fairness guarantee: the starving cold job MUST be claimed before the warm job
+    assert_eq!(claimed.id, starving_job.id);
+    assert_eq!(claimed.model_id.as_deref(), Some("cold-model"));
+}
+
+#[tokio::test]
+async fn adaptive_job_concurrent_claims_dispatch_distinct_jobs() {
+    use std::sync::Arc;
+
+    let repo = Arc::new(InMemoryRepository::new());
+    let tenant_id = "tenant-A";
+    let owner_uid = "user-1";
+
+    let mut r1 = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r1".into() });
+    r1.inventory.push(RunnerModelInventory {
+        model_id: "shared-model".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    let mut r2 = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r2".into() });
+    r2.inventory.push(RunnerModelInventory {
+        model_id: "shared-model".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&r1).await.unwrap();
+    repo.upsert_runner(&r2).await.unwrap();
+
+    // Create 4 jobs for the same model
+    for i in 0..4 {
+        let j = Job::new_adaptive(
+            tenant_id,
+            owner_uid,
+            "shared-model",
+            "video.generate",
+            serde_json::json!({"idx": i}),
+            Some(format!("idem-concurrent-{}", i)),
+            3,
+        );
+        repo.create_job(&j).await.unwrap();
+    }
+
+    // Concurrently claim from two different runners
+    let repo1 = repo.clone();
+    let r1_id = r1.id.clone();
+    let h1 = tokio::spawn(async move {
+        repo1
+            .claim_adaptive_job(
+                tenant_id,
+                &r1_id,
+                owner_uid,
+                &["shared-model".to_string()],
+                None,
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+    });
+
+    let repo2 = repo.clone();
+    let r2_id = r2.id.clone();
+    let h2 = tokio::spawn(async move {
+        repo2
+            .claim_adaptive_job(
+                tenant_id,
+                &r2_id,
+                owner_uid,
+                &["shared-model".to_string()],
+                None,
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+    });
+
+    let (c1, c2) = tokio::join!(h1, h2);
+    let job1 = c1.unwrap().expect("r1 got a job");
+    let job2 = c2.unwrap().expect("r2 got a job");
+
+    // Both runners must have received distinct jobs
+    assert_ne!(job1.id, job2.id, "Concurrent runners must claim distinct jobs");
+    assert_ne!(job1.lease_id, job2.lease_id, "Each claim must have an independent lease token");
+    assert_eq!(job1.runner_id, r1.id);
+    assert_eq!(job2.runner_id, r2.id);
+}
+
+#[tokio::test]
+async fn adaptive_scheduling_bounded_aging_fairness_scan_order() {
+    let repo = InMemoryRepository::new();
+    let tenant_id = "tenant-A";
+    let owner_uid = "user-1";
+    let now = Utc::now();
+
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r1".into() });
+    runner.inventory.push(RunnerModelInventory {
+        model_id: "flux.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    runner.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&runner).await.unwrap();
+
+    // Insert job 0 (first in bucket): warm model "flux.1", created right now (age 0)
+    let mut job_warm = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "flux.1",
+        "image.generate",
+        serde_json::json!({}),
+        Some("idem-warm".into()),
+        3,
+    );
+    job_warm.created_at = now;
+    repo.create_job(&job_warm).await.unwrap();
+
+    // Insert job 1 (second in bucket): cold model "wan-2.1", created 300s ago (starving, age > 120s)
+    let mut job_starving = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "wan-2.1",
+        "video.generate",
+        serde_json::json!({}),
+        Some("idem-starving".into()),
+        3,
+    );
+    job_starving.created_at = now - chrono::Duration::seconds(300);
+    repo.create_job(&job_starving).await.unwrap();
+
+    // Runner claims with warm_model_id = "flux.1".
+    // Despite flux.1 being warm and placed first in the storage bucket,
+    // the starving job (> 120s) MUST be selected due to bounded aging fairness.
+    let claimed = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &runner.id,
+            owner_uid,
+            &["flux.1".to_string(), "wan-2.1".to_string()],
+            Some("flux.1"),
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap()
+        .expect("should claim a job");
+
+    assert_eq!(
+        claimed.id, job_starving.id,
+        "Aging fairness must pick starving cold job (>120s) over warm fresh job"
+    );
+    assert_eq!(claimed.model_id.as_deref(), Some("wan-2.1"));
+}
+
+#[tokio::test]
+async fn adaptive_scheduling_authoritative_runner_and_inventory_checks() {
+    let repo = InMemoryRepository::new();
+    let tenant_id = "tenant-A";
+    let owner_uid = "user-1";
+    let now = Utc::now();
+
+    let job = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "wan-2.1",
+        "video.generate",
+        serde_json::json!({}),
+        Some("idem-check".into()),
+        3,
+    );
+    repo.create_job(&job).await.unwrap();
+
+    // 1. Runner does not exist -> claim fails closed
+    let claim_missing_runner = repo
+        .claim_adaptive_job(
+            tenant_id,
+            "non-existent-runner",
+            owner_uid,
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_missing_runner.is_none(), "Non-existent runner must fail closed");
+
+    // 2. Runner owned by different user -> claim fails closed
+    let mut r_other_owner = Runner::new(tenant_id, "user-intruder", RunnerRegister { name: "intruder".into() });
+    r_other_owner.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&r_other_owner).await.unwrap();
+    let claim_bad_owner = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &r_other_owner.id,
+            owner_uid, // trying to claim for user-1
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_bad_owner.is_none(), "Owner mismatch must fail closed");
+
+    // 3. Runner status is Idle -> claim fails closed
+    let mut r_idle = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "idle".into() });
+    r_idle.status = RunnerStatus::Idle;
+    r_idle.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&r_idle).await.unwrap();
+    let claim_idle = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &r_idle.id,
+            owner_uid,
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_idle.is_none(), "Idle runner must fail closed");
+
+    // 4. Runner heartbeat stale (> 30s) -> claim fails closed
+    let mut r_stale = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "stale".into() });
+    r_stale.last_seen_at = now - chrono::Duration::seconds(60);
+    r_stale.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&r_stale).await.unwrap();
+    let claim_stale = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &r_stale.id,
+            owner_uid,
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_stale.is_none(), "Stale runner heartbeat must fail closed");
+
+    // 5. Runner empty inventory -> claim fails closed
+    let r_empty_inv = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "empty".into() });
+    repo.upsert_runner(&r_empty_inv).await.unwrap();
+    let claim_empty = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &r_empty_inv.id,
+            owner_uid,
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_empty.is_none(), "Empty runner inventory must fail closed");
+
+    // 6. Model in runner inventory is Available, but not Installed -> claim fails closed
+    let mut r_uninstalled = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "uninstalled".into() });
+    r_uninstalled.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Available,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&r_uninstalled).await.unwrap();
+    let claim_uninstalled = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &r_uninstalled.id,
+            owner_uid,
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_uninstalled.is_none(), "Uninstalled model must fail closed");
+
+    // 7. Model is Installed, but compatibility_state is unsupported -> claim fails closed
+    let mut r_unsupported = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "unsupported".into() });
+    r_unsupported.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "unsupported".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&r_unsupported).await.unwrap();
+    let claim_unsupported = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &r_unsupported.id,
+            owner_uid,
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_unsupported.is_none(), "Unsupported compatibility model must fail closed");
+
+    // 7b. Model is Installed, but compatibility_state is empty ("") -> unknown executor fails closed
+    let mut r_empty_compat = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "empty-compat".into() });
+    r_empty_compat.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&r_empty_compat).await.unwrap();
+    let claim_empty_compat = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &r_empty_compat.id,
+            owner_uid,
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_empty_compat.is_none(), "Installed model with empty compatibility_state must fail closed");
+
+    // 7c. Claim request exceeding model count boundary (> 100) or oversized model ID (> 64 chars) fails closed
+    let oversized_id = "a".repeat(65);
+    let claim_oversized = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &r_empty_compat.id,
+            owner_uid,
+            &[oversized_id],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_oversized.is_none(), "Oversized model ID (>64) must fail closed");
+
+    let too_many_models: Vec<String> = (0..101).map(|i| format!("model-{}", i)).collect();
+    let claim_too_many = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &r_empty_compat.id,
+            owner_uid,
+            &too_many_models,
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_too_many.is_none(), "Claim with >100 models must fail closed");
+
+    // 8. Fully compliant runner -> claim succeeds
+    let mut r_valid = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "valid".into() });
+    r_valid.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "supported".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&r_valid).await.unwrap();
+    let claim_valid = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &r_valid.id,
+            owner_uid,
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(claim_valid.is_some(), "Active runner with installed model must succeed");
+}
+
+#[tokio::test]
+async fn adaptive_scheduling_concurrent_10_claims_capacity_2_bounded() {
+    use std::sync::Arc;
+
+    let repo = Arc::new(InMemoryRepository::new());
+    let tenant_id = "tenant-A";
+    let owner_uid = "user-1";
+
+    // Runner declared with capacity = 2
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r-cap2".into() });
+    runner.capacity = 2;
+    runner.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&runner).await.unwrap();
+
+    // Create 6 available jobs
+    for i in 0..6 {
+        let job = Job::new_adaptive(
+            tenant_id,
+            owner_uid,
+            "wan-2.1",
+            "video.generate",
+            serde_json::json!({"item": i}),
+            Some(format!("idem-cap-{}", i)),
+            3,
+        );
+        repo.create_job(&job).await.unwrap();
+    }
+
+    // Spawn 10 concurrent claim requests for this same runner
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let r = repo.clone();
+        let r_id = runner.id.clone();
+        handles.push(tokio::spawn(async move {
+            r.claim_adaptive_job(
+                tenant_id,
+                &r_id,
+                owner_uid,
+                &["wan-2.1".to_string()],
+                None,
+                chrono::Duration::seconds(60),
+            )
+            .await
+            .unwrap()
+        }));
+    }
+
+    let mut successful_leases = Vec::new();
+    let mut rejected_count = 0;
+    for h in handles {
+        match h.await.unwrap() {
+            Some(j) => successful_leases.push(j),
+            None => rejected_count += 1,
+        }
+    }
+
+    // Exactly 2 claims must succeed, and exactly 8 must be rejected because capacity = 2
+    assert_eq!(
+        successful_leases.len(),
+        2,
+        "Capacity 2 runner must obtain exactly 2 active leases under 10 concurrent requests"
+    );
+    assert_eq!(rejected_count, 8, "8 requests must be rejected when capacity is saturated");
+    assert_ne!(
+        successful_leases[0].id, successful_leases[1].id,
+        "The 2 claimed jobs must be distinct"
+    );
+    assert_ne!(
+        successful_leases[0].lease_id, successful_leases[1].lease_id,
+        "Each leased job must have a unique lease token"
+    );
+}
+
+#[tokio::test]
+async fn adaptive_scheduling_one_runner_multiple_model_queues() {
+    let repo = InMemoryRepository::new();
+    let tenant_id = "tenant-A";
+    let owner_uid = "user-1";
+
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r-multi".into() });
+    runner.capacity = 2;
+    runner.inventory.push(RunnerModelInventory {
+        model_id: "wan-2.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    runner.inventory.push(RunnerModelInventory {
+        model_id: "flux.1".into(),
+        state: InventoryState::Installed,
+        compatibility_state: "ok".into(),
+        diagnostic_code: None,
+    });
+    repo.upsert_runner(&runner).await.unwrap();
+
+    let job_wan = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "wan-2.1",
+        "video.generate",
+        serde_json::json!({}),
+        Some("idem-wan-1".into()),
+        3,
+    );
+    let job_flux = Job::new_adaptive(
+        tenant_id,
+        owner_uid,
+        "flux.1",
+        "image.generate",
+        serde_json::json!({}),
+        Some("idem-flux-1".into()),
+        3,
+    );
+    repo.create_job(&job_wan).await.unwrap();
+    repo.create_job(&job_flux).await.unwrap();
+
+    // Claim 1: claims wan-2.1
+    let c1 = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &runner.id,
+            owner_uid,
+            &["wan-2.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap()
+        .expect("should claim wan job");
+    assert_eq!(c1.model_id.as_deref(), Some("wan-2.1"));
+
+    // Claim 2: claims flux.1 (active leases becomes 2 == capacity)
+    let c2 = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &runner.id,
+            owner_uid,
+            &["flux.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap()
+        .expect("should claim flux job");
+    assert_eq!(c2.model_id.as_deref(), Some("flux.1"));
+
+    // Claim 3: capacity is 2 and 2 active unexpired leases exist -> must fail closed
+    let c3 = repo
+        .claim_adaptive_job(
+            tenant_id,
+            &runner.id,
+            owner_uid,
+            &["wan-2.1".to_string(), "flux.1".to_string()],
+            None,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap();
+    assert!(c3.is_none(), "Capacity saturated runner must not claim third job");
+}
+
+#[tokio::test]
+async fn adaptive_scheduling_two_owners_same_idempotency_key() {
+    let repo = InMemoryRepository::new();
+    let tenant_id = "tenant-A";
+    let owner_1 = "user-1";
+    let owner_2 = "user-2";
+    let key = "shared-batch-key";
+
+    let job_1 = Job::new_adaptive(
+        tenant_id,
+        owner_1,
+        "wan-2.1",
+        "video.generate",
+        serde_json::json!({"owner": 1}),
+        Some(key.into()),
+        3,
+    );
+    let job_2 = Job::new_adaptive(
+        tenant_id,
+        owner_2,
+        "wan-2.1",
+        "video.generate",
+        serde_json::json!({"owner": 2}),
+        Some(key.into()),
+        3,
+    );
+
+    // Both jobs with identical idempotency keys but different owners must succeed
+    repo.create_job(&job_1).await.unwrap();
+    repo.create_job(&job_2).await.unwrap();
+
+    // Looking up key for owner_1 finds job_1
+    let found_1 = repo
+        .find_job_by_owner_idempotency_key(tenant_id, owner_1, key)
+        .await
+        .unwrap()
+        .expect("owner 1 job found");
+    assert_eq!(found_1.id, job_1.id);
+
+    // Looking up key for owner_2 finds job_2
+    let found_2 = repo
+        .find_job_by_owner_idempotency_key(tenant_id, owner_2, key)
+        .await
+        .unwrap()
+        .expect("owner 2 job found");
+    assert_eq!(found_2.id, job_2.id);
+
+    // Looking up key for unrelated owner returns None
+    let found_none = repo
+        .find_job_by_owner_idempotency_key(tenant_id, "user-intruder", key)
+        .await
+        .unwrap();
+    assert!(found_none.is_none());
+}
+
+#[tokio::test]
+async fn adaptive_scheduling_anti_thrashing_drains_warm_starving_jobs() {
+    let repo = InMemoryRepository::new();
+    let tenant_id = "tenant-anti-thrash";
+    let owner_uid = "user-thrash-test";
+    let runner_id = "runner-anti-thrash";
+
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "gpu-node".into() });
+    runner.id = runner_id.to_string();
+    runner.capacity = 1;
+    runner.last_seen_at = Utc::now();
+    runner.inventory = vec![
+        RunnerModelInventory {
+            model_id: "model-A".into(),
+            state: InventoryState::Installed,
+            compatibility_state: "supported".into(),
+            diagnostic_code: None,
+        },
+        RunnerModelInventory {
+            model_id: "model-B".into(),
+            state: InventoryState::Installed,
+            compatibility_state: "supported".into(),
+            diagnostic_code: None,
+        },
+    ];
+    repo.upsert_runner(&runner).await.unwrap();
+
+    let now = Utc::now();
+
+    // Model B has a starving job created 150s ago
+    let mut job_b1 = Job::new_adaptive(tenant_id, owner_uid, "model-B", "task", serde_json::json!({}), Some("b1".into()), 3);
+    job_b1.created_at = now - chrono::Duration::seconds(150);
+    repo.create_job(&job_b1).await.unwrap();
+
+    // Model A has two starving jobs created 140s and 130s ago
+    let mut job_a1 = Job::new_adaptive(tenant_id, owner_uid, "model-A", "task", serde_json::json!({}), Some("a1".into()), 3);
+    job_a1.created_at = now - chrono::Duration::seconds(140);
+    repo.create_job(&job_a1).await.unwrap();
+
+    let mut job_a2 = Job::new_adaptive(tenant_id, owner_uid, "model-A", "task", serde_json::json!({}), Some("a2".into()), 3);
+    job_a2.created_at = now - chrono::Duration::seconds(130);
+    repo.create_job(&job_a2).await.unwrap();
+
+    // Runner currently has model-A warm loaded in VRAM
+    let models = vec!["model-A".to_string(), "model-B".to_string()];
+    let warm = Some("model-A");
+
+    // First claim: Anti-thrashing guarantee: even though job_b1 is older (150s > 140s),
+    // runner is warm on model-A and model-A has starving jobs. Runner must claim job_a1!
+    let claim1 = repo.claim_adaptive_job(tenant_id, runner_id, owner_uid, &models, warm, chrono::Duration::seconds(30)).await.unwrap().expect("job claimed");
+    assert_eq!(claim1.id, job_a1.id, "Anti-thrashing must drain warm starving jobs before cold model");
+
+    // Finish job_a1
+    repo.finish_job(tenant_id, runner_id, &claim1.id, claim1.lease_id.as_deref().unwrap(), claim1.fence_token, true, None).await.unwrap();
+
+    // Second claim: Runner is still warm on model-A. Job a2 is 130s old (starving).
+    // Runner must claim job_a2 next instead of thrashing to model-B!
+    let claim2 = repo.claim_adaptive_job(tenant_id, runner_id, owner_uid, &models, warm, chrono::Duration::seconds(30)).await.unwrap().expect("job claimed");
+    assert_eq!(claim2.id, job_a2.id, "Anti-thrashing must continue draining warm model starving jobs");
+
+    // Finish job_a2
+    repo.finish_job(tenant_id, runner_id, &claim2.id, claim2.lease_id.as_deref().unwrap(), claim2.fence_token, true, None).await.unwrap();
+
+    // Third claim: Model A has no starving jobs left. Now runner can switch to model-B!
+    let claim3 = repo.claim_adaptive_job(tenant_id, runner_id, owner_uid, &models, warm, chrono::Duration::seconds(30)).await.unwrap().expect("job claimed");
+    assert_eq!(claim3.id, job_b1.id, "When warm model starving jobs are drained, cold starving job is claimed");
+}
+
+#[tokio::test]
+async fn adaptive_scheduling_user_prioritized_jobs_guaranteed_run_next() {
+    let repo = InMemoryRepository::new();
+    let tenant_id = "tenant-prio";
+    let owner_uid = "user-prio-test";
+    let runner_id = "runner-prio";
+
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "gpu-node".into() });
+    runner.id = runner_id.to_string();
+    runner.capacity = 1;
+    runner.last_seen_at = Utc::now();
+    runner.inventory = vec![
+        RunnerModelInventory {
+            model_id: "model-A".into(),
+            state: InventoryState::Installed,
+            compatibility_state: "supported".into(),
+            diagnostic_code: None,
+        },
+        RunnerModelInventory {
+            model_id: "model-B".into(),
+            state: InventoryState::Installed,
+            compatibility_state: "supported".into(),
+            diagnostic_code: None,
+        },
+    ];
+    repo.upsert_runner(&runner).await.unwrap();
+
+    let now = Utc::now();
+
+    // Starving job on Model A (age 200s)
+    let mut job_a_starve = Job::new_adaptive(tenant_id, owner_uid, "model-A", "task", serde_json::json!({}), Some("a-starve".into()), 3);
+    job_a_starve.created_at = now - chrono::Duration::seconds(200);
+    repo.create_job(&job_a_starve).await.unwrap();
+
+    // Critical starving job on Model B (age 350s)
+    let mut job_b_starve = Job::new_adaptive(tenant_id, owner_uid, "model-B", "task", serde_json::json!({}), Some("b-starve".into()), 3);
+    job_b_starve.created_at = now - chrono::Duration::seconds(350);
+    repo.create_job(&job_b_starve).await.unwrap();
+
+    // User prioritizes a brand new job on Model B (age 1s, priority = 1)
+    let mut job_prioritized = Job::new_adaptive(tenant_id, owner_uid, "model-B", "task", serde_json::json!({}), Some("prio-job".into()), 3);
+    job_prioritized.created_at = now - chrono::Duration::seconds(1);
+    job_prioritized.priority = 1;
+    repo.create_job(&job_prioritized).await.unwrap();
+
+    let models = vec!["model-A".to_string(), "model-B".to_string()];
+    let warm = Some("model-A");
+
+    // The user-prioritized job MUST be claimed first despite being fresh and cold
+    let claimed = repo.claim_adaptive_job(tenant_id, runner_id, owner_uid, &models, warm, chrono::Duration::seconds(30)).await.unwrap().expect("claimed");
+    assert_eq!(claimed.id, job_prioritized.id, "Guaranteed next: prioritized job runs before starving and warm jobs");
+}
+
+#[tokio::test]
+async fn adaptive_scheduling_runner_queue_order_and_rank() {
+    let repo = InMemoryRepository::new();
+    let tenant_id = "tenant-queue-view";
+    let owner_uid = "user-queue";
+    let runner_id = "runner-queue-1";
+
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "my-workstation".into() });
+    runner.id = runner_id.to_string();
+    runner.capacity = 2;
+    runner.last_seen_at = Utc::now();
+    runner.inventory = vec![
+        RunnerModelInventory {
+            model_id: "model-X".into(),
+            state: InventoryState::Installed,
+            compatibility_state: "supported".into(),
+            diagnostic_code: None,
+        },
+    ];
+    repo.upsert_runner(&runner).await.unwrap();
+
+    let now = Utc::now();
+
+    // Active in-progress job
+    let mut active = Job::new_adaptive(tenant_id, owner_uid, "model-X", "task", serde_json::json!({}), Some("active-1".into()), 3);
+    active.status = JobStatus::InProgress;
+    active.runner_id = runner_id.to_string();
+    active.lease_expires_at = Some(now + chrono::Duration::seconds(60));
+    repo.create_job(&active).await.unwrap();
+
+    // Queued normal job
+    let mut queued1 = Job::new_adaptive(tenant_id, owner_uid, "model-X", "task", serde_json::json!({}), Some("q1".into()), 3);
+    queued1.created_at = now - chrono::Duration::seconds(50);
+    repo.create_job(&queued1).await.unwrap();
+
+    // Queued prioritized job (should rank #1)
+    let mut queued_prio = Job::new_adaptive(tenant_id, owner_uid, "model-X", "task", serde_json::json!({}), Some("qp".into()), 3);
+    queued_prio.created_at = now - chrono::Duration::seconds(10);
+    queued_prio.priority = 1;
+    repo.create_job(&queued_prio).await.unwrap();
+
+    let queue_res = repo.get_runner_queue(tenant_id, runner_id, owner_uid).await.unwrap().expect("queue returned");
+    assert_eq!(queue_res.active_jobs.len(), 1);
+    assert_eq!(queue_res.active_jobs[0].id, active.id);
+
+    assert_eq!(queue_res.queued_jobs.len(), 2);
+    // Rank 1 must be the prioritized job!
+    assert_eq!(queue_res.queued_jobs[0].id, queued_prio.id);
+    assert_eq!(queue_res.queued_jobs[0].queue_rank, Some(1));
+    assert!(queue_res.queued_jobs[0].is_prioritized);
+
+    // Rank 2 must be the normal job
+    assert_eq!(queue_res.queued_jobs[1].id, queued1.id);
+    assert_eq!(queue_res.queued_jobs[1].queue_rank, Some(2));
+}
+
+
+
+

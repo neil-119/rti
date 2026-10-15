@@ -317,6 +317,8 @@ pub struct Take {
     pub pos: Option<String>,
     pub duration: Option<String>,
     pub res: Option<String>,
+    #[serde(default)]
+    pub priority: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -326,6 +328,8 @@ pub struct TakeCreate {
     pub scene_id: String,
     pub take_number: i32,
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub priority: Option<u32>,
 }
 
 impl Take {
@@ -344,6 +348,7 @@ impl Take {
             pos: None,
             duration: None,
             res: None,
+            priority: dto.priority.unwrap_or(0),
             created_at: ts,
             updated_at: ts,
         }
@@ -428,6 +433,15 @@ pub enum RunnerStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunnerLeaseSlot {
+    pub lease_id: String,
+    pub fence_token: u64,
+    pub expires_at: DateTime<Utc>,
+    #[serde(default)]
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Runner {
     pub id: String,
     pub tenant_id: String,
@@ -438,6 +452,14 @@ pub struct Runner {
     pub inventory: Vec<RunnerModelInventory>,
     pub last_seen_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+    #[serde(default = "default_runner_capacity")]
+    pub capacity: u32,
+    #[serde(default)]
+    pub active_leases: Vec<RunnerLeaseSlot>,
+}
+
+pub fn default_runner_capacity() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -457,6 +479,8 @@ impl Runner {
             inventory: Vec::new(),
             last_seen_at: ts,
             created_at: ts,
+            capacity: 1,
+            active_leases: Vec::new(),
         }
     }
 }
@@ -472,6 +496,7 @@ pub enum JobStatus {
     Received,
     Completed,
     Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -489,6 +514,24 @@ pub struct Job {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub next_attempt_at: DateTime<Utc>,
+    /// Optional model identifier for pool-based adaptive scheduling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Active fenced lease token/ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    /// Expiration timestamp for the current lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    /// Monotonically increasing fencing token protecting against split-brain execution.
+    #[serde(default)]
+    pub fence_token: u64,
+    /// Owner Firebase UID for tenant-isolated user boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_uid: Option<String>,
+    /// Execution priority (higher runs first, guaranteed next if > 0).
+    #[serde(default)]
+    pub priority: u32,
 }
 
 impl Job {
@@ -515,8 +558,125 @@ impl Job {
             created_at: ts,
             updated_at: ts,
             next_attempt_at: ts,
+            model_id: None,
+            lease_id: None,
+            lease_expires_at: None,
+            fence_token: 0,
+            owner_uid: None,
+            priority: 0,
         }
     }
+
+    pub fn new_adaptive(
+        tenant_id: &str,
+        owner_uid: &str,
+        model_id: &str,
+        job_type: &str,
+        payload: serde_json::Value,
+        idempotency_key: Option<String>,
+        max_attempts: u32,
+    ) -> Self {
+        let ts = now();
+        let namespaced_key = idempotency_key.map(|k| {
+            if k.starts_with("owner:") {
+                k
+            } else {
+                canonical_adaptive_idempotency_key(owner_uid, &k)
+            }
+        });
+        Job {
+            id: new_id(),
+            tenant_id: tenant_id.to_string(),
+            runner_id: "*".to_string(),
+            job_type: job_type.to_string(),
+            payload,
+            status: JobStatus::Queued,
+            attempts: 0,
+            max_attempts,
+            idempotency_key: namespaced_key,
+            last_error: None,
+            created_at: ts,
+            updated_at: ts,
+            next_attempt_at: ts,
+            model_id: Some(model_id.to_string()),
+            lease_id: None,
+            lease_expires_at: None,
+            fence_token: 0,
+            owner_uid: Some(owner_uid.to_string()),
+            priority: 0,
+        }
+    }
+}
+
+pub fn canonical_adaptive_idempotency_key(owner_uid: &str, raw_key: &str) -> String {
+    format!("owner:{}:{}:{}", owner_uid.len(), owner_uid, raw_key)
+}
+
+pub const MAX_CLAIM_MODELS: usize = 100;
+pub const MAX_MODEL_ID_LEN: usize = 64;
+pub const MIN_LEASE_SECS: i64 = 5;
+pub const MAX_LEASE_SECS: i64 = 300;
+
+pub fn sanitize_claim_request(
+    eligible_model_ids: &[String],
+    lease_duration: chrono::Duration,
+) -> Option<(Vec<String>, chrono::Duration)> {
+    if eligible_model_ids.is_empty() || eligible_model_ids.len() > MAX_CLAIM_MODELS {
+        return None;
+    }
+    let mut clean_models = Vec::new();
+    for m in eligible_model_ids {
+        let trimmed = m.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_MODEL_ID_LEN {
+            return None;
+        }
+        if !clean_models.contains(&trimmed.to_string()) {
+            clean_models.push(trimmed.to_string());
+        }
+    }
+    if clean_models.is_empty() {
+        return None;
+    }
+    let clamped_duration = lease_duration.clamp(
+        chrono::Duration::seconds(MIN_LEASE_SECS),
+        chrono::Duration::seconds(MAX_LEASE_SECS),
+    );
+    Some((clean_models, clamped_duration))
+}
+
+/// Request to claim a job from the adaptive model pool.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaimJobRequest {
+    /// Supported/installed models currently eligible for execution on this runner.
+    pub installed_model_ids: Vec<String>,
+    /// Currently warm/loaded model in runner memory (if any).
+    pub warm_model_id: Option<String>,
+    /// Lease duration requested in seconds (bounded by server).
+    #[serde(default = "default_lease_duration_secs")]
+    pub lease_duration_secs: u32,
+}
+
+fn default_lease_duration_secs() -> u32 {
+    30
+}
+
+/// Request to renew an active lease for a job in progress.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RenewLeaseRequest {
+    pub lease_id: String,
+    pub fence_token: u64,
+    #[serde(default = "default_lease_duration_secs")]
+    pub extension_secs: u32,
+}
+
+/// Request to finish a job. Execution completion must be explicitly finished,
+/// not conflated with metadata receipt acknowledgement.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FinishJobRequest {
+    pub lease_id: String,
+    pub fence_token: u64,
+    pub success: bool,
+    pub error: Option<String>,
 }
 
 // ---------------------------------------------------------------- outbound messages / receipts
@@ -701,6 +861,38 @@ pub struct TakeUpdate {
     pub pos: Option<String>,
     pub duration: Option<String>,
     pub res: Option<String>,
+    pub priority: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunnerJobQueueItem {
+    pub id: String,
+    pub job_type: String,
+    pub model_id: Option<String>,
+    pub status: JobStatus,
+    pub priority: u32,
+    pub attempts: u32,
+    pub created_at: DateTime<Utc>,
+    pub age_secs: i64,
+    pub is_warm: bool,
+    pub is_starving: bool,
+    pub is_prioritized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunnerQueueResponse {
+    pub runner_id: String,
+    pub runner_name: String,
+    pub capacity: u32,
+    pub warm_model_id: Option<String>,
+    pub active_jobs: Vec<RunnerJobQueueItem>,
+    pub queued_jobs: Vec<RunnerJobQueueItem>,
 }
 
 pub fn apply_team(mut t: Team, u: TeamUpdate) -> Team {
@@ -794,6 +986,9 @@ pub fn apply_take(mut t: Take, u: TakeUpdate) -> Take {
     }
     if let Some(v) = u.res {
         t.res = Some(v);
+    }
+    if let Some(v) = u.priority {
+        t.priority = v;
     }
     t.updated_at = now();
     t
@@ -889,5 +1084,55 @@ mod tests {
         let updated = apply_runner(runner, valid_update).unwrap();
         assert_eq!(updated.inventory.len(), 1);
         assert_eq!(updated.inventory[0].model_id, "valid-model-123");
+    }
+
+    #[test]
+    fn test_legacy_job_deserialization_backward_compatibility() {
+        let legacy_json = serde_json::json!({
+            "id": "job-123",
+            "tenant_id": "tenant-xyz",
+            "runner_id": "runner-abc",
+            "job_type": "take.ingest",
+            "payload": {"take_id": "take-1"},
+            "status": "queued",
+            "attempts": 0,
+            "max_attempts": 3,
+            "idempotency_key": null,
+            "last_error": null,
+            "created_at": "2026-10-12T00:00:00Z",
+            "updated_at": "2026-10-12T00:00:00Z",
+            "next_attempt_at": "2026-10-12T00:00:00Z"
+        });
+
+        let job: Job = serde_json::from_value(legacy_json).expect("should deserialize legacy job");
+        assert_eq!(job.id, "job-123");
+        assert_eq!(job.status, JobStatus::Queued);
+        assert_eq!(job.model_id, None);
+        assert_eq!(job.lease_id, None);
+        assert_eq!(job.lease_expires_at, None);
+        assert_eq!(job.fence_token, 0);
+    }
+
+    #[test]
+    fn test_adaptive_job_creation_and_cancelled_status() {
+        let job = Job::new_adaptive(
+            "tenant-1",
+            "owner-uid-1",
+            "wan-2.1-14b",
+            "video.generate",
+            serde_json::json!({"prompt": "sunset"}),
+            Some("idem-456".into()),
+            5,
+        );
+        assert_eq!(job.runner_id, "*");
+        assert_eq!(job.owner_uid.as_deref(), Some("owner-uid-1"));
+        assert_eq!(job.model_id.as_deref(), Some("wan-2.1-14b"));
+        assert_eq!(job.status, JobStatus::Queued);
+        assert_eq!(job.fence_token, 0);
+
+        let cancelled_json = serde_json::to_string(&JobStatus::Cancelled).unwrap();
+        assert_eq!(cancelled_json, "\"cancelled\"");
+        let deserialized: JobStatus = serde_json::from_str(&cancelled_json).unwrap();
+        assert_eq!(deserialized, JobStatus::Cancelled);
     }
 }

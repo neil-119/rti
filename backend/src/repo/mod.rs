@@ -7,8 +7,8 @@ use chrono::{DateTime, Utc};
 
 use crate::error::Result;
 use crate::models::{
-    Episode, Job, OutboundMessage, Project, Runner, RunnerMessage, Scene, Season, SignalMessage,
-    Take, Team,
+    Episode, Job, OutboundMessage, Project, Runner, RunnerMessage, RunnerQueueResponse, Scene,
+    Season, SignalMessage, Take, Team,
 };
 
 /// Persistence contract. Every query is scoped by an explicit `tenant_id`.
@@ -88,6 +88,12 @@ pub trait Repository: Send + Sync {
     async fn list_runners(&self, tenant_id: &str) -> Result<Vec<Runner>>;
     async fn touch_runner(&self, tenant_id: &str, id: &str) -> Result<bool>;
     async fn delete_runner(&self, tenant_id: &str, id: &str) -> Result<bool>;
+    async fn get_runner_queue(
+        &self,
+        tenant_id: &str,
+        runner_id: &str,
+        owner_uid: &str,
+    ) -> Result<Option<RunnerQueueResponse>>;
 
     // jobs
     async fn create_job(&self, j: &Job) -> Result<()>;
@@ -99,7 +105,48 @@ pub trait Repository: Send + Sync {
         runner_id: &str,
         key: &str,
     ) -> Result<Option<Job>>;
+    async fn find_job_by_owner_idempotency_key(
+        &self,
+        tenant_id: &str,
+        owner_uid: &str,
+        key: &str,
+    ) -> Result<Option<Job>>;
     async fn claim_next_job(&self, tenant_id: &str, runner_id: &str) -> Result<Option<Job>>;
+    async fn claim_adaptive_job(
+        &self,
+        tenant_id: &str,
+        runner_id: &str,
+        owner_uid: &str,
+        eligible_model_ids: &[String],
+        warm_model_id: Option<&str>,
+        lease_duration: chrono::Duration,
+    ) -> Result<Option<Job>>;
+    async fn renew_job_lease(
+        &self,
+        tenant_id: &str,
+        runner_id: &str,
+        job_id: &str,
+        lease_id: &str,
+        fence_token: u64,
+        extension: chrono::Duration,
+    ) -> Result<Option<Job>>;
+    async fn finish_job(
+        &self,
+        tenant_id: &str,
+        runner_id: &str,
+        job_id: &str,
+        lease_id: &str,
+        fence_token: u64,
+        success: bool,
+        error: Option<&str>,
+    ) -> Result<bool>;
+    async fn cancel_job(
+        &self,
+        tenant_id: &str,
+        job_id: &str,
+        owner_uid: Option<&str>,
+    ) -> Result<bool>;
+    async fn expire_job_leases(&self, tenant_id: &str, now: DateTime<Utc>) -> Result<usize>;
     async fn ack_job(&self, tenant_id: &str, runner_id: &str, job_id: &str) -> Result<()>;
     async fn fail_job(&self, tenant_id: &str, job_id: &str, error: &str) -> Result<()>;
     async fn list_jobs(&self, tenant_id: &str, runner_id: Option<&str>) -> Result<Vec<Job>>;

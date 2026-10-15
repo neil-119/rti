@@ -206,6 +206,20 @@ pub async fn stats(
     }))
 }
 
+pub async fn queue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(runner_id): Path<String>,
+) -> Result<Json<crate::models::RunnerQueueResponse>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let res = state
+        .repo
+        .get_runner_queue(&claims.tenant_id, &runner_id, &claims.uid)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(res))
+}
+
 pub async fn heartbeat(
     State(state): State<AppState>,
     headers: HeaderMap,
