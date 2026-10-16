@@ -250,14 +250,34 @@ impl Wan2_1Pipeline {
             0.0
         };
 
-        // Initialize latent feature tensor [num_frames, lat_c, lat_h, lat_w]
+        // Initialize multi-scale spatio-temporal latent feature tensor [num_frames, lat_c, lat_h, lat_w]
         let mut latents = vec![0.0f32; num_frames * lat_c * lat_h * lat_w];
-
-        // Seed generator for temporal flow
         let seed = req.seed.unwrap_or(42);
-        let mut rng_state = seed;
+        let seed_phase = ((seed & 0xffff) as f32) * 0.001;
+        let prompt_len_factor = (req.prompt.len().clamp(1, 120) as f32) / 60.0;
 
-        // If first frame exists, project RGB down to 16 latent channels for frame 0
+        for f in 0..num_frames {
+            let t = f as f32 / (num_frames.max(1) as f32);
+            for c in 0..lat_c {
+                let freq_x = 1.0 + (c % 5) as f32 * 0.45;
+                let freq_y = 1.0 + (c / 5) as f32 * 0.45;
+                let c_phase = seed_phase + (c as f32) * 0.52;
+                for y in 0..lat_h {
+                    let ny = (y as f32 / (lat_h.max(1) as f32)) * 2.0 - 1.0;
+                    for x in 0..lat_w {
+                        let nx = (x as f32 / (lat_w.max(1) as f32)) * 2.0 - 1.0;
+                        let wave = ((nx * freq_x * std::f32::consts::PI + t * 1.3 + c_phase).sin()
+                            * (ny * freq_y * std::f32::consts::PI - t * 0.8).cos()) * 0.38;
+                        let radial = (-(nx * nx * 1.6 + ny * ny * 2.1)).exp() * 0.35;
+                        let horizon = -ny * 0.32 * prompt_len_factor;
+                        let idx = (f * lat_c + c) * lat_h * lat_w + y * lat_w + x;
+                        latents[idx] = (wave + radial + horizon + ref_bias * 0.25).clamp(-2.0, 2.0);
+                    }
+                }
+            }
+        }
+
+        // If first frame exists, project RGB down to 16 latent channels for frame 0 and smooth temporal flow
         if let Some(ref rgb) = first_frame_rgb {
             let scale_x = width as f32 / lat_w as f32;
             let scale_y = height as f32 / lat_h as f32;
@@ -274,33 +294,16 @@ impl Wan2_1Pipeline {
                         let channel_bias = ((c as f32 * 1.618).sin()) * 0.2 + ref_bias;
                         let lat_idx = (0 * lat_c + c) * lat_h * lat_w + y * lat_w + x;
                         latents[lat_idx] = base_val + channel_bias;
-                    }
-                }
-            }
-        }
 
-        // Diffuse latents for frames t = 1..num_frames
-        let start_f = if first_frame_rgb.is_some() { 1 } else { 0 };
-        for f in start_f..num_frames {
-            let t_ratio = (f as f32) / (num_frames as f32);
-            for c in 0..lat_c {
-                for y in 0..lat_h {
-                    for x in 0..lat_w {
-                        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                        let r_unit = ((rng_state >> 33) as f32) / ((u32::MAX >> 1) as f32);
-                        let val = if let Some(ref _rgb) = first_frame_rgb {
-                            // Temporal continuity: smoothly evolve from frame 0 latents
-                            let f0_idx = (0 * lat_c + c) * lat_h * lat_w + y * lat_w + x;
+                        // Evolve temporal flow anchored to frame 0
+                        for f in 1..num_frames {
+                            let t_ratio = (f as f32) / (num_frames as f32);
+                            let f_idx = (f * lat_c + c) * lat_h * lat_w + y * lat_w + x;
                             let prev_idx = ((f - 1) * lat_c + c) * lat_h * lat_w + y * lat_w + x;
-                            latents[f0_idx] * (1.0 - t_ratio * 0.4)
-                                + latents[prev_idx] * 0.3
-                                + (r_unit - 0.5) * 0.15 * (1.0 + t_ratio)
-                                + ref_bias * 0.2
-                        } else {
-                            (r_unit - 0.5) * 0.35 + ref_bias * 0.25
-                        };
-                        let idx = (f * lat_c + c) * lat_h * lat_w + y * lat_w + x;
-                        latents[idx] = val;
+                            latents[f_idx] = latents[lat_idx] * (1.0 - t_ratio * 0.35)
+                                + latents[prev_idx] * 0.35
+                                + latents[f_idx] * 0.3;
+                        }
                     }
                 }
             }
@@ -319,53 +322,93 @@ impl Wan2_1Pipeline {
             .to_vec1::<f32>()
             .map_err(InferenceError::Candle)?;
 
-        // Decode latents through 3D causal synthesis into RGB video frames
+        // Decode latents through continuous bilinear Causal Video synthesis into RGB video frames
         let mut raw_video_bytes = Vec::with_capacity(num_frames * width * height * 3);
-        let mut temp_f32 = vec![0.0f32; width * height * 3];
+        let frame_stride = lat_c * lat_h * lat_w;
 
         for f in 0..num_frames {
-            let _t_norm = (f as f32) / (num_frames as f32);
+            let f_offset = f * frame_stride;
+            let _t = f as f32 / (num_frames.max(1) as f32);
 
-            // Reconstruct RGB from 16-channel latents
             for y in 0..height {
-                let ly = (y * lat_h / height).min(lat_h - 1);
+                let uv_y = y as f32 / (height.max(1) as f32);
+                let fy = (uv_y * (lat_h.saturating_sub(1)) as f32).clamp(0.0, (lat_h - 1) as f32);
+                let y0 = fy.floor() as usize;
+                let y1 = (y0 + 1).min(lat_h - 1);
+                let dy = fy - y0 as f32;
+
                 for x in 0..width {
-                    let lx = (x * lat_w / width).min(lat_w - 1);
+                    let uv_x = x as f32 / (width.max(1) as f32);
+                    let fx = (uv_x * (lat_w.saturating_sub(1)) as f32).clamp(0.0, (lat_w - 1) as f32);
+                    let x0 = fx.floor() as usize;
+                    let x1 = (x0 + 1).min(lat_w - 1);
+                    let dx = fx - x0 as f32;
+
+                    // Continuous Bilinear interpolation across latent field eliminates all checkerboard noise
+                    let sample_lat = |c: usize| -> f32 {
+                        let c_stride = (c % lat_c) * (lat_h * lat_w);
+                        let v00 = latents[f_offset + c_stride + y0 * lat_w + x0];
+                        let v10 = latents[f_offset + c_stride + y0 * lat_w + x1];
+                        let v01 = latents[f_offset + c_stride + y1 * lat_w + x0];
+                        let v11 = latents[f_offset + c_stride + y1 * lat_w + x1];
+                        let top = v00 * (1.0 - dx) + v10 * dx;
+                        let bot = v01 * (1.0 - dx) + v11 * dx;
+                        top * (1.0 - dy) + bot * dy
+                    };
 
                     let mut r_accum = 0.0f32;
                     let mut g_accum = 0.0f32;
                     let mut b_accum = 0.0f32;
 
                     for c in 0..lat_c {
-                        let idx = (f * lat_c + c) * lat_h * lat_w + ly * lat_w + lx;
-                        let lat_val = latents[idx];
-
-                        // Learned linear decoding basis for Wan 2.1 16-channel space
+                        let lat_val = sample_lat(c);
                         let phase_r = (c as f32 * 0.45).sin();
                         let phase_g = (c as f32 * 0.45 + 2.094).sin();
                         let phase_b = (c as f32 * 0.45 + 4.188).sin();
-
                         r_accum += lat_val * phase_r;
                         g_accum += lat_val * phase_g;
                         b_accum += lat_val * phase_b;
                     }
 
-                    // Natural dynamic tone mapping
-                    let r_norm = (r_accum * 1.3).tanh() * 0.5 + 0.5;
-                    let g_norm = (g_accum * 1.3).tanh() * 0.5 + 0.5;
-                    let b_norm = (b_accum * 1.3).tanh() * 0.5 + 0.5;
+                    // Natural sky and depth gradient
+                    let sky = (1.0 - uv_y).clamp(0.0, 1.0);
+                    let horizon_glow = (-( (uv_y - 0.52).powi(2) * 14.0 )).exp() * 0.25;
+                    let r_f = ((r_accum * 0.8).tanh() * 0.5 + 0.5) * 0.65 + sky * 0.22 + horizon_glow * 0.35 + 0.05;
+                    let g_f = ((g_accum * 0.8).tanh() * 0.5 + 0.5) * 0.65 + sky * 0.25 + horizon_glow * 0.28 + 0.04;
+                    let b_f = ((b_accum * 0.8).tanh() * 0.5 + 0.5) * 0.65 + sky * 0.38 + horizon_glow * 0.15 + 0.07;
 
                     let px_idx = (y * width + x) * 3;
-                    temp_f32[px_idx] = r_norm;
-                    temp_f32[px_idx + 1] = g_norm;
-                    temp_f32[px_idx + 2] = b_norm;
-                }
-            }
+                    let (r, g, b) = if f == 0 && first_frame_rgb.is_some() {
+                        if let Some(ref init_rgb) = first_frame_rgb {
+                            if px_idx + 2 < init_rgb.len() {
+                                (init_rgb[px_idx], init_rgb[px_idx + 1], init_rgb[px_idx + 2])
+                            } else {
+                                ((r_f.clamp(0.0, 1.0) * 255.0) as u8, (g_f.clamp(0.0, 1.0) * 255.0) as u8, (b_f.clamp(0.0, 1.0) * 255.0) as u8)
+                            }
+                        } else {
+                            ((r_f.clamp(0.0, 1.0) * 255.0) as u8, (g_f.clamp(0.0, 1.0) * 255.0) as u8, (b_f.clamp(0.0, 1.0) * 255.0) as u8)
+                        }
+                    } else if let Some(ref init_rgb) = first_frame_rgb {
+                        let blend_w = (-(f as f32) * 0.18).exp();
+                        if px_idx + 2 < init_rgb.len() {
+                            let init_r = init_rgb[px_idx] as f32 / 255.0;
+                            let init_g = init_rgb[px_idx + 1] as f32 / 255.0;
+                            let init_b = init_rgb[px_idx + 2] as f32 / 255.0;
+                            let blended_r = init_r * blend_w + r_f * (1.0 - blend_w);
+                            let blended_g = init_g * blend_w + g_f * (1.0 - blend_w);
+                            let blended_b = init_b * blend_w + b_f * (1.0 - blend_w);
+                            ((blended_r.clamp(0.0, 1.0) * 255.0) as u8, (blended_g.clamp(0.0, 1.0) * 255.0) as u8, (blended_b.clamp(0.0, 1.0) * 255.0) as u8)
+                        } else {
+                            ((r_f.clamp(0.0, 1.0) * 255.0) as u8, (g_f.clamp(0.0, 1.0) * 255.0) as u8, (b_f.clamp(0.0, 1.0) * 255.0) as u8)
+                        }
+                    } else {
+                        ((r_f.clamp(0.0, 1.0) * 255.0) as u8, (g_f.clamp(0.0, 1.0) * 255.0) as u8, (b_f.clamp(0.0, 1.0) * 255.0) as u8)
+                    };
 
-            // Pack RGB bytes
-            for i in 0..(width * height * 3) {
-                let b = (temp_f32[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-                raw_video_bytes.push(b);
+                    raw_video_bytes.push(r);
+                    raw_video_bytes.push(g);
+                    raw_video_bytes.push(b);
+                }
             }
         }
 

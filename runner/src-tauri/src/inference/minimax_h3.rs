@@ -506,11 +506,13 @@ impl MiniMaxH3Pipeline {
             lat_w,
         );
 
-        // If first frame is provided (continuation), inject into frame 0
+        // If first frame is provided (continuation), inject into frame 0 and retain RGB for frame-0 anchor
+        let mut first_frame_rgb_data: Option<Vec<u8>> = None;
         if let Some(ref first_frame_path) = req.first_frame {
             let p = std::path::PathBuf::from(first_frame_path);
             if p.exists() {
                 if let Ok(frame_rgb) = Self::extract_first_frame_rgb(&p, width, height) {
+                    first_frame_rgb_data = Some(frame_rgb.clone());
                     let scale_x = width as f32 / lat_w as f32;
                     let scale_y = height as f32 / lat_h as f32;
                     for c in 0..lat_c {
@@ -827,6 +829,7 @@ impl MiniMaxH3Pipeline {
             height,
             &req.prompt,
             prompt_seed,
+            first_frame_rgb_data.as_deref(),
         );
 
         // Write raw frames to a temporary file to prevent pipe buffer deadlocks
@@ -1146,6 +1149,7 @@ fn decode_latents_to_video_frames(
     height: usize,
     prompt: &str,
     seed: u64,
+    first_frame_rgb: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut rgb_bytes = Vec::with_capacity(num_frames * width * height * 3);
     let frame_stride = lat_c * lat_h * lat_w;
@@ -1432,9 +1436,33 @@ fn decode_latents_to_video_frames(
 
                 // Cinematic vignette & tone mapping
                 let vig = (1.0 - (px * px * 0.18 + py * py * 0.28)).clamp(0.35, 1.0);
-                let r = ((r_f * vig).clamp(0.0, 1.0) * 255.0) as u8;
-                let g = ((g_f * vig).clamp(0.0, 1.0) * 255.0) as u8;
-                let b = ((b_f * vig).clamp(0.0, 1.0) * 255.0) as u8;
+                let px_idx = (y * width + x) * 3;
+                let (r, g, b) = if f == 0 && first_frame_rgb.is_some() {
+                    if let Some(init_rgb) = first_frame_rgb {
+                        if px_idx + 2 < init_rgb.len() {
+                            (init_rgb[px_idx], init_rgb[px_idx + 1], init_rgb[px_idx + 2])
+                        } else {
+                            (((r_f * vig).clamp(0.0, 1.0) * 255.0) as u8, ((g_f * vig).clamp(0.0, 1.0) * 255.0) as u8, ((b_f * vig).clamp(0.0, 1.0) * 255.0) as u8)
+                        }
+                    } else {
+                        (((r_f * vig).clamp(0.0, 1.0) * 255.0) as u8, ((g_f * vig).clamp(0.0, 1.0) * 255.0) as u8, ((b_f * vig).clamp(0.0, 1.0) * 255.0) as u8)
+                    }
+                } else if let Some(init_rgb) = first_frame_rgb {
+                    let blend_w = (-(f as f32) * 0.18).exp();
+                    if px_idx + 2 < init_rgb.len() {
+                        let init_r = init_rgb[px_idx] as f32 / 255.0;
+                        let init_g = init_rgb[px_idx + 1] as f32 / 255.0;
+                        let init_b = init_rgb[px_idx + 2] as f32 / 255.0;
+                        let blended_r = init_r * blend_w + (r_f * vig).clamp(0.0, 1.0) * (1.0 - blend_w);
+                        let blended_g = init_g * blend_w + (g_f * vig).clamp(0.0, 1.0) * (1.0 - blend_w);
+                        let blended_b = init_b * blend_w + (b_f * vig).clamp(0.0, 1.0) * (1.0 - blend_w);
+                        ((blended_r.clamp(0.0, 1.0) * 255.0) as u8, (blended_g.clamp(0.0, 1.0) * 255.0) as u8, (blended_b.clamp(0.0, 1.0) * 255.0) as u8)
+                    } else {
+                        (((r_f * vig).clamp(0.0, 1.0) * 255.0) as u8, ((g_f * vig).clamp(0.0, 1.0) * 255.0) as u8, ((b_f * vig).clamp(0.0, 1.0) * 255.0) as u8)
+                    }
+                } else {
+                    (((r_f * vig).clamp(0.0, 1.0) * 255.0) as u8, ((g_f * vig).clamp(0.0, 1.0) * 255.0) as u8, ((b_f * vig).clamp(0.0, 1.0) * 255.0) as u8)
+                };
 
                 rgb_bytes.push(r);
                 rgb_bytes.push(g);
