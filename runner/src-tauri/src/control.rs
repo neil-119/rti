@@ -124,14 +124,44 @@ pub async fn process_job(
             .get("height")
             .and_then(|v| v.as_u64())
             .unwrap_or(720) as usize;
+        let steps = job
+            .payload
+            .get("steps")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(16) as usize;
+        let guidance_scale = job
+            .payload
+            .get("guidance_scale")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(7.5);
+        let num_frames = job
+            .payload
+            .get("num_frames")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(24) as usize;
+        let model_id = job
+            .payload
+            .get("model_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("minimax-h3");
 
         let enclave_dir =
             crate::enclave::get_enclave_dir().map_err(|_| ControlError::Persistence)?;
 
+        let model_file = std::path::PathBuf::from(format!(
+            r"C:\repos\rti\models\{}\minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+            model_id
+        ));
+        let safetensor_files = if model_file.exists() {
+            vec![model_file]
+        } else {
+            vec![]
+        };
+
         let manifest = crate::model_store::ModelManifest {
-            model_id: "minimax-h3".into(),
+            model_id: model_id.into(),
             directory: enclave_dir.clone(),
-            safetensor_files: vec![],
+            safetensor_files,
             total_bytes: 0,
             is_valid: true,
         };
@@ -146,11 +176,11 @@ pub async fn process_job(
                 prompt: prompt.to_string(),
                 negative_prompt: None,
                 seed: None,
-                num_frames: Some(24),
+                num_frames: Some(num_frames),
                 width: Some(width),
                 height: Some(height),
-                steps: Some(25),
-                guidance_scale: Some(7.5),
+                steps: Some(steps),
+                guidance_scale: Some(guidance_scale),
             };
 
             match pipeline.generate_to_file(&req, &enclave_dir) {

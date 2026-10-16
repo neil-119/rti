@@ -87,6 +87,18 @@
       showProjectToast('Error', err instanceof Error ? err.message : 'Failed to delete take');
     }
   }
+  function sanitizeCssUrl(raw?: string): string {
+    if (!raw) return 'none';
+    const trimmed = raw.trim();
+    if (/^(javascript|vbscript|data:text\/html)/i.test(trimmed)) return 'none';
+    const safe = trimmed.replace(/['"()\\;\r\n<>]/g, (c) => `\\${c.charCodeAt(0).toString(16)} `);
+    return `url('${safe}')`;
+  }
+
+  function sanitizeCssPos(raw?: string): string {
+    if (!raw) return 'center';
+    return /^[a-zA-Z0-9%\s.-]+$/.test(raw) ? raw : 'center';
+  }
 </script>
 
 <svelte:window onclick={closeMenu} onkeydown={(e) => e.key === 'Escape' && closeMenu()} />
@@ -103,7 +115,7 @@
     }
   }}
 >
-  <div class="take-thumb" style="background-image:url('{take.image}');background-position:{take.pos}"></div>
+  <div class="take-thumb" style:background-image={sanitizeCssUrl(take.image)} style:background-position={sanitizeCssPos(take.pos)}></div>
   <div class="take-copy">
     <h3>
       Take {take.take_number ?? take.id}
@@ -116,8 +128,14 @@
     </h3>
     <p>Status: {take.status}</p>
     <div class="take-meta">
-      <span>{take.duration || '0:00'}</span>
-      <span>{take.res || '1080p'}</span>
+      {#if take.quality === 'preview'}
+        <span class="quality-badge preview">⚡ PREVIEW</span>
+      {:else}
+        <span class="quality-badge prod">🎬 PROD</span>
+      {/if}
+      <span class="model-tag">{take.model_id || 'minimax-h3'}</span>
+      <span>{take.duration || '0:05'}</span>
+      <span>{take.res || '720p'}</span>
       <span>{take.created_at ? new Date(take.created_at).toLocaleTimeString() : ''}</span>
     </div>
   </div>
@@ -241,6 +259,32 @@
     padding: 1px 5px;
     border-radius: 4px;
     border: 1px solid rgba(245, 158, 11, 0.3);
+  }
+  .quality-badge {
+    font-size: 8.5px;
+    font-weight: 800;
+    padding: 1px 5px;
+    border-radius: 3px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .quality-badge.preview {
+    background: rgba(56, 189, 248, 0.15);
+    color: #38bdf8;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  .quality-badge.prod {
+    background: rgba(168, 85, 247, 0.15);
+    color: #c084fc;
+    border: 1px solid rgba(168, 85, 247, 0.35);
+  }
+  .model-tag {
+    color: #94a3b8;
+    font-size: 9.5px;
+    font-weight: 600;
+    background: rgba(255, 255, 255, 0.05);
+    padding: 1px 4px;
+    border-radius: 3px;
   }
   :global(.take-row.is-prioritized) {
     border-color: rgba(245, 158, 11, 0.45) !important;

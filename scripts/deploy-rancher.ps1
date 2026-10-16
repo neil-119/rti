@@ -39,7 +39,7 @@ param(
     [switch]$ConfirmDestroy,
 
     # Repository root on the host. Defaults to the parent of this script.
-    [string]$RepoRoot = (Split-Path $PSScriptRoot -Parent),
+    [string]$RepoRoot,
 
     # Optional explicit repository root inside the Rancher Desktop VM (POSIX
     # path). Derived from -RepoRoot as /mnt/<drive>/<path> by default.
@@ -48,6 +48,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }; $RepoRoot = Split-Path $scriptDir -Parent }
 
 function Resolve-HostRepoRoot {
     # Resolve -RepoRoot to an absolute host filesystem path and fail clearly if

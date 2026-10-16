@@ -157,6 +157,7 @@ export class RtiWebRtcClient {
   private pendingDeleteReject: ((err: Error) => void) | null = null;
 
   private pendingUploadReady: (() => void) | null = null;
+  private uploadReadyTimeout: ReturnType<typeof setTimeout> | null = null;
   private pendingUploadResolve: ((res: any) => void) | null = null;
   private pendingUploadReject: ((err: Error) => void) | null = null;
 
@@ -416,12 +417,17 @@ export class RtiWebRtcClient {
   }
 
   async listAssets(): Promise<any[]> {
+    if (!this.dc || this.dc.readyState === 'closed') {
+      throw new Error('WebRTC DataChannel is closed. Please reconnect.');
+    }
     return new Promise((resolve, reject) => {
       this.pendingListAssets = resolve;
       this.pendingListReject = reject;
       
       try {
-        this.dc!.send(JSON.stringify({ action: 'list_assets' }));
+        if (this.dc && this.dc.readyState === 'open') {
+          this.dc.send(JSON.stringify({ action: 'list_assets' }));
+        }
       } catch (err) {
         reject(err);
       }
@@ -436,6 +442,10 @@ export class RtiWebRtcClient {
       onError?: (err: Error) => void;
     }
   ) {
+    if (!this.dc || this.dc.readyState === 'closed') {
+      callbacks.onError?.(new Error('WebRTC DataChannel is closed. Please reconnect.'));
+      return;
+    }
     this.pendingAssetChunks = [];
     this.pendingAssetResolve = (blob) => callbacks.onComplete?.(blob);
     this.pendingAssetReject = (err) => callbacks.onError?.(err);
@@ -447,13 +457,18 @@ export class RtiWebRtcClient {
     };
     
     try {
-      this.dc!.send(JSON.stringify({ action: 'get_asset', id }));
+      if (this.dc && this.dc.readyState === 'open') {
+        this.dc.send(JSON.stringify({ action: 'get_asset', id }));
+      }
     } catch (err) {
       callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
     }
   }
 
   async getAsset(id: string, onProgress?: (bytes: number) => void): Promise<Blob> {
+    if (!this.dc || this.dc.readyState === 'closed') {
+      throw new Error('WebRTC DataChannel is closed. Please reconnect.');
+    }
     return new Promise((resolve, reject) => {
       this.pendingAssetChunks = [];
       this.pendingAssetResolve = resolve;
@@ -461,7 +476,9 @@ export class RtiWebRtcClient {
       this.pendingAssetProgress = onProgress || null;
       
       try {
-        this.dc!.send(JSON.stringify({ action: 'get_asset', id }));
+        if (this.dc && this.dc.readyState === 'open') {
+          this.dc.send(JSON.stringify({ action: 'get_asset', id }));
+        }
       } catch (err) {
         reject(err);
       }
@@ -469,12 +486,17 @@ export class RtiWebRtcClient {
   }
 
   async deleteAsset(id: string): Promise<boolean> {
+    if (!this.dc || this.dc.readyState === 'closed') {
+      throw new Error('WebRTC DataChannel is closed. Please reconnect.');
+    }
     return new Promise((resolve, reject) => {
       this.pendingDeleteResolve = resolve;
       this.pendingDeleteReject = reject;
 
       try {
-        this.dc!.send(JSON.stringify({ action: 'delete_asset', id }));
+        if (this.dc && this.dc.readyState === 'open') {
+          this.dc.send(JSON.stringify({ action: 'delete_asset', id }));
+        }
       } catch (err) {
         reject(err);
       }
@@ -504,8 +526,18 @@ export class RtiWebRtcClient {
 
       try {
         const readyPromise = new Promise<void>((res, rej) => {
-          this.pendingUploadReady = res;
-          setTimeout(() => rej(new Error('Runner did not acknowledge upload start in time')), 10000);
+          this.pendingUploadReady = () => {
+            if (this.uploadReadyTimeout) {
+              clearTimeout(this.uploadReadyTimeout);
+              this.uploadReadyTimeout = null;
+            }
+            res();
+          };
+          this.uploadReadyTimeout = setTimeout(() => {
+            this.pendingUploadReady = null;
+            this.uploadReadyTimeout = null;
+            rej(new Error('Runner did not acknowledge upload start in time'));
+          }, 10000);
         });
 
         const fileBuffer = await file.arrayBuffer();
@@ -594,6 +626,12 @@ export class RtiWebRtcClient {
 
   close(reason?: string) {
     const err = new Error(reason || 'WebRTC connection closed');
+    if (this.uploadReadyTimeout) {
+      clearTimeout(this.uploadReadyTimeout);
+      this.uploadReadyTimeout = null;
+    }
+    this.pendingUploadReady = null;
+
     if (this.pendingListReject) {
       this.pendingListReject(err);
       this.pendingListAssets = null;

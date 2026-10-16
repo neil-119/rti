@@ -34,7 +34,7 @@ describe('session.svelte.ts', () => {
 
     await fetchSession(mockApi);
     
-    expect(sessionState.selectedTenantId).toBeNull();
+    expect(sessionState.selectedTenantId).toBe('t1');
   });
 
   it('selectTenant updates state on valid tenant', async () => {

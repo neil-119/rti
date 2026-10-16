@@ -91,6 +91,9 @@ export interface Take {
   pos?: string;
   duration?: string;
   res?: string;
+  quality?: string;
+  model_id?: string;
+  prompt?: string;
   created_at: string;
   updated_at: string;
 }

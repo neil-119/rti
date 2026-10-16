@@ -5,6 +5,19 @@
   import { scenes } from './data.js';
   import { setState, sceneFromScratch, prototype, selectedModelName } from './state.svelte.ts';
   import { showProjectToast } from './toasts.svelte.ts';
+
+  function sanitizeCssUrl(raw?: string): string {
+    if (!raw) return 'none';
+    const trimmed = raw.trim();
+    if (/^(javascript|vbscript|data:text\/html)/i.test(trimmed)) return 'none';
+    const safe = trimmed.replace(/['"()\\;\r\n<>]/g, (c) => `\\${c.charCodeAt(0).toString(16)} `);
+    return `url('${safe}')`;
+  }
+
+  function sanitizeCssPos(raw?: string): string {
+    if (!raw) return 'center';
+    return /^[a-zA-Z0-9%\s.-]+$/.test(raw) ? raw : 'center';
+  }
 </script>
 
 <div class="page-head">
@@ -30,7 +43,7 @@
     {@const statusClass = s.status.toLowerCase()}
     <div class="scene-row">
       <div class="drag">⋮⋮</div>
-      <div class="scene-thumb" style="background-image:url('{s.image}');background-position:{s.pos}"></div>
+      <div class="scene-thumb" style:background-image={sanitizeCssUrl(s.image)} style:background-position={sanitizeCssPos(s.pos)}></div>
       <div class="scene-copy"><h3>Scene {s.id} <span class="pill">Planning</span></h3><strong>{s.slug}</strong><p>{s.desc}</p></div>
       <div class="metric"><span class="metric-caption">Expected Shots</span><strong>{s.shots} shots</strong></div>
       <div class="metric"><span class="metric-caption">Takes</span><span class="status {statusClass}">{s.takes} {s.takes === 1 ? 'take' : 'takes'} {s.status.toLowerCase()}</span><div class="model-meta">{selectedModelName('takes')}</div></div>

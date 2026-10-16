@@ -625,15 +625,15 @@ impl Repository for InMemoryRepository {
         let mut best_created_at = Utc::now();
 
         for (idx, v) in bucket.iter().enumerate() {
-            // Adaptive jobs have model_id set and must only be claimed via claim_adaptive_job
-            if v.get("model_id").and_then(|m| m.as_str()).is_some() {
+            let r_id = v.get("runner_id").and_then(|s| s.as_str());
+            let has_model = v.get("model_id").and_then(|m| m.as_str()).is_some();
+            // Wildcard jobs with model_id require adaptive claiming, but jobs
+            // directly targeted at this runner can always be claimed.
+            if r_id == Some("*") && has_model {
                 continue;
             }
             let is_target = v.get("tenant_id").and_then(|s| s.as_str()) == Some(tenant_id)
-                && matches!(
-                    v.get("runner_id").and_then(|s| s.as_str()),
-                    Some(r) if r == runner_id || r == "*"
-                )
+                && matches!(r_id, Some(r) if r == runner_id || r == "*")
                 && v.get("status").and_then(|s| s.as_str()) == Some("queued");
             if is_target {
                 let prio = v.get("priority").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
@@ -1250,7 +1250,7 @@ impl Repository for InMemoryRepository {
     }
     async fn list_signal(&self, tenant_id: &str, room_id: &str) -> Result<Vec<SignalMessage>> {
         let all: Vec<SignalMessage> = self.list(COLL_SIGNAL, tenant_id).await?;
-        Ok(all.into_iter().filter(|s| s.room_id == room_id).collect())
+        Ok(all.into_iter().filter(|s| s.room_id == room_id).take(100).collect())
     }
 
     async fn delete_entire_tenant(&self, tenant_id: &str) -> Result<()> {

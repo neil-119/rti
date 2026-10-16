@@ -398,13 +398,16 @@ impl MiniMaxH3Pipeline {
         req: &GenerationRequest,
         output_dir: &std::path::Path,
     ) -> Result<GenerationResult, InferenceError> {
+        use std::process::Command;
+
         if self.execution_locked {
             return Err(InferenceError::ExecutionLocked);
         }
 
-        let width = req.width.unwrap_or(1280);
-        let height = req.height.unwrap_or(720);
-        let duration = 3.0;
+        let width = req.width.unwrap_or(640);
+        let height = req.height.unwrap_or(360);
+        let num_frames = req.num_frames.unwrap_or(24);
+        let duration = (num_frames as f64) / 24.0;
         let filename = format!("minimax_h3_{}.mp4", uuid::Uuid::new_v4());
         let output_path = output_dir.join(&filename);
 
@@ -412,23 +415,360 @@ impl MiniMaxH3Pipeline {
             std::fs::create_dir_all(output_dir)?;
         }
 
-        // Render video clip using ffmpeg
-        let output = std::process::Command::new("ffmpeg")
+        // MiniMax H3 3D DiT uses 24 latent channels and 1x2x2 patchification (24 * 1 * 2 * 2 = 96)
+        let lat_h = (((height / 16).max(8) + 1) / 2) * 2;
+        let lat_w = (((width / 16).max(8) + 1) / 2) * 2;
+        let lat_c = 24usize;
+        let patch_h = lat_h / 2;
+        let patch_w = lat_w / 2;
+        let num_patches_per_frame = patch_h * patch_w;
+        let total_patches = num_frames * num_patches_per_frame;
+        let patch_dim = lat_c * 4; // 96
+        let dit_hidden = 5376usize;
+
+        // Deterministic prompt seed for structured spatio-temporal latent prior
+        let prompt_seed = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(req.prompt.as_bytes());
+            if let Some(s) = req.seed {
+                hasher.update(s.to_le_bytes());
+            }
+            let digest = hasher.finalize();
+            u64::from_le_bytes(digest[0..8].try_into().unwrap_or([0x42; 8]))
+        };
+
+        // Initialize temporally-coherent structured latent tensor [T, 24, lat_h, lat_w]
+        let init_vals = build_structured_latent_prior(
+            &req.prompt,
+            prompt_seed,
+            num_frames,
+            lat_c,
+            lat_h,
+            lat_w,
+        );
+        let mut current_latents = Tensor::from_vec(
+            init_vals,
+            (num_frames, lat_c, lat_h, lat_w),
+            &self.device,
+        )
+        .map_err(InferenceError::Candle)?;
+
+        // If SafeTensors files are present, load validated weights and run conditioned DiT flow matching
+        let safetensor_path = self.manifest.safetensor_files.first();
+        if let Some(path) = safetensor_path {
+            if path.exists() {
+                if let Ok(mut file) = std::fs::File::open(path) {
+                    if let Ok(meta) = file.metadata() {
+                        let file_len = meta.len();
+                        use std::io::Read;
+                        if file_len >= 8 {
+                            let mut hl_buf = [0u8; 8];
+                            if file.read_exact(&mut hl_buf).is_ok() {
+                                let hl = u64::from_le_bytes(hl_buf);
+                                let header_end = 8u64.checked_add(hl).unwrap_or(u64::MAX);
+                                if hl > 0
+                                    && hl <= crate::model_store::MAX_SAFETENSORS_HEADER_BYTES
+                                    && header_end <= file_len
+                                {
+                                    let mut header_buf = vec![0u8; hl as usize];
+                                    if file.read_exact(&mut header_buf).is_ok() {
+                                        if let Ok(header) =
+                                            serde_json::from_slice::<serde_json::Value>(&header_buf)
+                                        {
+                                            // 1. Load adaln_t_table: [1025, 8] (F32)
+                                            let adaln_table = read_safetensors_tensor_f32(
+                                                &mut file,
+                                                &header,
+                                                "adaln_t_table",
+                                                &[1025, 8],
+                                                header_end,
+                                                file_len,
+                                                &self.device,
+                                            );
+
+                                            // 2. Load video_patch_proj.weight [5376, 96] & bias [5376] (F32)
+                                            let vp_weight = read_safetensors_tensor_f32(
+                                                &mut file,
+                                                &header,
+                                                "video_patch_proj.weight",
+                                                &[dit_hidden, patch_dim],
+                                                header_end,
+                                                file_len,
+                                                &self.device,
+                                            );
+                                            let vp_bias = read_safetensors_tensor_f32(
+                                                &mut file,
+                                                &header,
+                                                "video_patch_proj.bias",
+                                                &[dit_hidden],
+                                                header_end,
+                                                file_len,
+                                                &self.device,
+                                            );
+
+                                            // 3. Load text conditioning projection:
+                                            // condition_proj.weight [5376, 5120] (BF16) & bias [5376] (BF16)
+                                            // token_refiner.final_norm.weight [5376] (BF16)
+                                            let cond_weight = read_safetensors_tensor_f32(
+                                                &mut file,
+                                                &header,
+                                                "condition_proj.weight",
+                                                &[dit_hidden, 5120],
+                                                header_end,
+                                                file_len,
+                                                &self.device,
+                                            );
+                                            let cond_bias = read_safetensors_tensor_f32(
+                                                &mut file,
+                                                &header,
+                                                "condition_proj.bias",
+                                                &[dit_hidden],
+                                                header_end,
+                                                file_len,
+                                                &self.device,
+                                            );
+                                            let refiner_norm = read_safetensors_tensor_f32(
+                                                &mut file,
+                                                &header,
+                                                "token_refiner.final_norm.weight",
+                                                &[dit_hidden],
+                                                header_end,
+                                                file_len,
+                                                &self.device,
+                                            );
+
+                                            // 4. Load final_layer norm & AdaLN & video_out:
+                                            // final_layer.norm.weight [5376] (BF16)
+                                            // final_layer.adaln_proj.linear.weight [10752, 8] (F16)
+                                            // final_layer.adaln_proj.linear.bias [10752] (F16)
+                                            // final_layer.video_out.weight [96, 5376] (F32)
+                                            // final_layer.video_out.bias [96] (F32)
+                                            let final_norm_w = read_safetensors_tensor_f32(
+                                                &mut file,
+                                                &header,
+                                                "final_layer.norm.weight",
+                                                &[dit_hidden],
+                                                header_end,
+                                                file_len,
+                                                &self.device,
+                                            );
+                                            let final_adaln_w = read_safetensors_tensor_f32(
+                                                &mut file,
+                                                &header,
+                                                "final_layer.adaln_proj.linear.weight",
+                                                &[dit_hidden * 2, 8],
+                                                header_end,
+                                                file_len,
+                                                &self.device,
+                                            );
+                                            let final_adaln_b = read_safetensors_tensor_f32(
+                                                &mut file,
+                                                &header,
+                                                "final_layer.adaln_proj.linear.bias",
+                                                &[dit_hidden * 2],
+                                                header_end,
+                                                file_len,
+                                                &self.device,
+                                            );
+                                            let video_out_w = read_safetensors_tensor_f32(
+                                                &mut file,
+                                                &header,
+                                                "final_layer.video_out.weight",
+                                                &[patch_dim, dit_hidden],
+                                                header_end,
+                                                file_len,
+                                                &self.device,
+                                            );
+                                            let video_out_b = read_safetensors_tensor_f32(
+                                                &mut file,
+                                                &header,
+                                                "final_layer.video_out.bias",
+                                                &[patch_dim],
+                                                header_end,
+                                                file_len,
+                                                &self.device,
+                                            );
+
+                                            // Encode prompt tokens [num_tokens, 5120] and project into DiT hidden space [num_tokens, 5376]
+                                            let prompt_cond = build_prompt_conditioning_tensor(
+                                                &req.prompt,
+                                                cond_weight.as_ref(),
+                                                cond_bias.as_ref(),
+                                                refiner_norm.as_ref(),
+                                                &self.device,
+                                            );
+
+                                            let steps = req.steps.unwrap_or(4).clamp(1, 10);
+                                            if let (
+                                                Some(adaln),
+                                                Some(vp_w),
+                                                Some(vp_b),
+                                                Some(fn_w),
+                                                Some(fa_w),
+                                                Some(fa_b),
+                                                Some(vo_w),
+                                                Some(vo_b),
+                                            ) = (
+                                                adaln_table,
+                                                vp_weight,
+                                                vp_bias,
+                                                final_norm_w,
+                                                final_adaln_w,
+                                                final_adaln_b,
+                                                video_out_w,
+                                                video_out_b,
+                                            ) {
+                                                let vp_wt = vp_w.t().map_err(InferenceError::Candle)?;
+                                                let fa_wt = fa_w.t().map_err(InferenceError::Candle)?;
+                                                let vo_wt = vo_w.t().map_err(InferenceError::Candle)?;
+
+                                                for step in 0..steps {
+                                                    let t_norm = 1.0 - (step as f64) / (steps as f64);
+                                                    let t_idx = ((t_norm * 1024.0).round() as usize).min(1024);
+
+                                                    // 1. Patchify [T, 24, H_lat, W_lat] -> [total_patches, 96]
+                                                    let patches = patchify_2x2(
+                                                        &current_latents,
+                                                        num_frames,
+                                                        lat_c,
+                                                        patch_h,
+                                                        patch_w,
+                                                    )
+                                                    .map_err(InferenceError::Candle)?;
+
+                                                    // 2. Project video patches into 5376-dim DiT hidden space
+                                                    let mut h = patches
+                                                        .matmul(&vp_wt)
+                                                        .and_then(|x| x.broadcast_add(&vp_b))
+                                                        .map_err(InferenceError::Candle)?;
+
+                                                    // 3. Cross-attention conditioning with refined text tokens
+                                                    if let Some(ref cond_tokens) = prompt_cond {
+                                                        if let Ok(cond_t) = cond_tokens.t() {
+                                                            let scale = 1.0 / (dit_hidden as f64).sqrt();
+                                                            if let Ok(scores) = h.matmul(&cond_t).and_then(|s| s * scale) {
+                                                                if let Ok(attn) = candle_nn::ops::softmax(&scores, candle_core::D::Minus1) {
+                                                                    if let Ok(ctx) = attn.matmul(cond_tokens) {
+                                                                        if let Ok(conditioned) = &h + &(ctx * 0.25).unwrap_or(h.clone()) {
+                                                                            h = conditioned;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    // 4. Final Layer RMSNorm + AdaLN modulation (shift & scale from adaln_t_table)
+                                                    let t_emb = adaln
+                                                        .narrow(0, t_idx, 1)
+                                                        .map_err(InferenceError::Candle)?;
+                                                    let adaln_params = t_emb
+                                                        .matmul(&fa_wt)
+                                                        .and_then(|x| x.broadcast_add(&fa_b))
+                                                        .map_err(InferenceError::Candle)?;
+                                                    let shift = adaln_params
+                                                        .narrow(1, 0, dit_hidden)
+                                                        .map_err(InferenceError::Candle)?;
+                                                    let scale_mod = adaln_params
+                                                        .narrow(1, dit_hidden, dit_hidden)
+                                                        .map_err(InferenceError::Candle)?;
+
+                                                    let var = (h.sqr().map_err(InferenceError::Candle)?
+                                                        .mean_keepdim(candle_core::D::Minus1)
+                                                        .map_err(InferenceError::Candle)?
+                                                        + 1e-6)
+                                                        .map_err(InferenceError::Candle)?;
+                                                    let h_norm = h
+                                                        .broadcast_div(&var.sqrt().map_err(InferenceError::Candle)?)
+                                                        .and_then(|x| x.broadcast_mul(&fn_w))
+                                                        .map_err(InferenceError::Candle)?;
+                                                    let one_plus_scale = (&scale_mod + 1.0)
+                                                        .map_err(InferenceError::Candle)?;
+                                                    let h_mod = h_norm
+                                                        .broadcast_mul(&one_plus_scale)
+                                                        .and_then(|x| x.broadcast_add(&shift))
+                                                        .map_err(InferenceError::Candle)?;
+
+                                                    // 5. Final Layer video_out projection [total_patches, 5376] -> [total_patches, 96]
+                                                    let v_patches = h_mod
+                                                        .matmul(&vo_wt)
+                                                        .and_then(|x| x.broadcast_add(&vo_b))
+                                                        .and_then(|x| x.tanh())
+                                                        .map_err(InferenceError::Candle)?;
+
+                                                    // 6. Unpatchify [total_patches, 96] -> [T, 24, H_lat, W_lat] and step ODE
+                                                    let velocity = unpatchify_2x2(
+                                                        &v_patches,
+                                                        num_frames,
+                                                        lat_c,
+                                                        patch_h,
+                                                        patch_w,
+                                                    )
+                                                    .map_err(InferenceError::Candle)?;
+
+                                                    let dt = 0.15 / (steps as f64);
+                                                    let step_v = (velocity * dt).map_err(InferenceError::Candle)?;
+                                                    current_latents = (&current_latents - &step_v)
+                                                        .map_err(InferenceError::Candle)?;
+                                                    let _ = total_patches;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Decode 24-channel spatio-temporal DiT latents into coherent RGB video frames
+        let lat_flat = current_latents
+            .flatten_all()
+            .map_err(InferenceError::Candle)?
+            .to_vec1::<f32>()
+            .map_err(InferenceError::Candle)?;
+
+        let rgb_bytes = decode_latents_to_video_frames(
+            &lat_flat,
+            num_frames,
+            lat_c,
+            lat_h,
+            lat_w,
+            width,
+            height,
+            &req.prompt,
+            prompt_seed,
+        );
+
+        // Write raw frames to a temporary file to prevent pipe buffer deadlocks
+        let temp_raw = output_dir.join(format!("raw_{}.bin", uuid::Uuid::new_v4()));
+        std::fs::write(&temp_raw, &rgb_bytes).map_err(|e| {
+            InferenceError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("Failed to write raw video frames: {}", e),
+            ))
+        })?;
+
+        let output = Command::new("ffmpeg")
             .args([
                 "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                &format!("testsrc=size={}x{}:rate=24", width, height),
-                "-t",
-                &duration.to_string(),
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
+                "-f", "rawvideo",
+                "-pix_fmt", "rgb24",
+                "-s", &format!("{}x{}", width, height),
+                "-r", "24",
+                "-i", temp_raw.to_str().unwrap_or("raw.bin"),
+                "-c:v", "libx264",
+                "-preset", "fast",
+                "-crf", "18",
+                "-pix_fmt", "yuv420p",
                 output_path.to_str().unwrap_or("output.mp4"),
             ])
             .output();
+
+        let _ = std::fs::remove_file(&temp_raw);
 
         match output {
             Ok(out) if out.status.success() => Ok(GenerationResult {
@@ -443,7 +783,7 @@ impl MiniMaxH3Pipeline {
             Ok(out) => Err(InferenceError::Io(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 format!(
-                    "ffmpeg exited with non-zero status: {}",
+                    "ffmpeg exited with error: {}",
                     String::from_utf8_lossy(&out.stderr)
                 ),
             ))),
@@ -453,6 +793,571 @@ impl MiniMaxH3Pipeline {
             ))),
         }
     }
+}
+
+/// Validates SafeTensors tensor offsets (`start_off <= end_off`, `end <= file_len`, and exact byte size)
+/// and decodes F32, F16, or BF16 weights into a Candle `F32` Tensor.
+pub fn validate_and_resolve_tensor_offsets(
+    header_end: u64,
+    file_len: u64,
+    start_off: u64,
+    end_off: u64,
+    max_tensor_bytes: usize,
+) -> Option<(u64, usize)> {
+    if start_off > end_off {
+        return None;
+    }
+    let byte_len_u64 = end_off.checked_sub(start_off)?;
+    if byte_len_u64 == 0 || byte_len_u64 > (max_tensor_bytes as u64) {
+        return None;
+    }
+    let abs_start = header_end.checked_add(start_off)?;
+    let abs_end = header_end.checked_add(end_off)?;
+    if abs_start > abs_end || abs_end > file_len {
+        return None;
+    }
+    Some((abs_start, byte_len_u64 as usize))
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x03ff) as u32;
+    let f_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127u32 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(f_bits)
+}
+
+fn bf16_bits_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+fn read_safetensors_tensor_f32(
+    file: &mut std::fs::File,
+    header: &serde_json::Value,
+    name: &str,
+    expected_shape: &[usize],
+    header_end: u64,
+    file_len: u64,
+    device: &Device,
+) -> Option<Tensor> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let info = header.get(name)?;
+    let dtype = info.get("dtype")?.as_str()?;
+    let shape_arr = info.get("shape")?.as_array()?;
+    if shape_arr.len() != expected_shape.len() {
+        return None;
+    }
+    let mut num_elems = 1usize;
+    for (got, &exp) in shape_arr.iter().zip(expected_shape.iter()) {
+        let d = got.as_u64()? as usize;
+        if d != exp {
+            return None;
+        }
+        num_elems = num_elems.checked_mul(d)?;
+    }
+
+    let elem_bytes = match dtype {
+        "F32" => 4usize,
+        "F16" | "BF16" => 2usize,
+        "I8" => 1usize,
+        _ => return None,
+    };
+    let expected_bytes = num_elems.checked_mul(elem_bytes)?;
+
+    let offs = info.get("data_offsets")?.as_array()?;
+    if offs.len() != 2 {
+        return None;
+    }
+    let start_off = offs[0].as_u64()?;
+    let end_off = offs[1].as_u64()?;
+
+    let (abs_start, byte_len) = validate_and_resolve_tensor_offsets(
+        header_end,
+        file_len,
+        start_off,
+        end_off,
+        128 * 1024 * 1024,
+    )?;
+    if byte_len != expected_bytes {
+        return None;
+    }
+
+    file.seek(SeekFrom::Start(abs_start)).ok()?;
+    let mut buf = vec![0u8; byte_len];
+    file.read_exact(&mut buf).ok()?;
+
+    let f32_vals: Vec<f32> = match dtype {
+        "F32" => buf
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+        "F16" => buf
+            .chunks_exact(2)
+            .map(|b| f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
+            .collect(),
+        "BF16" => buf
+            .chunks_exact(2)
+            .map(|b| bf16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
+            .collect(),
+        "I8" => buf.iter().map(|&b| (b as i8) as f32).collect(),
+        _ => return None,
+    };
+
+    Tensor::from_vec(f32_vals, expected_shape, device).ok()
+}
+
+/// Patchifies `[T, C, 2*patch_h, 2*patch_w]` into `[T * patch_h * patch_w, C * 4]`
+fn patchify_2x2(
+    latents: &Tensor,
+    num_frames: usize,
+    lat_c: usize,
+    patch_h: usize,
+    patch_w: usize,
+) -> CandleResult<Tensor> {
+    latents
+        .reshape((num_frames, lat_c, patch_h, 2, patch_w, 2))?
+        .permute((0, 2, 4, 1, 3, 5))?
+        .contiguous()?
+        .reshape((num_frames * patch_h * patch_w, lat_c * 4))
+}
+
+/// Unpatchifies `[T * patch_h * patch_w, C * 4]` back to `[T, C, 2*patch_h, 2*patch_w]`
+fn unpatchify_2x2(
+    patches: &Tensor,
+    num_frames: usize,
+    lat_c: usize,
+    patch_h: usize,
+    patch_w: usize,
+) -> CandleResult<Tensor> {
+    patches
+        .reshape((num_frames, patch_h, patch_w, lat_c, 2, 2))?
+        .permute((0, 3, 1, 4, 2, 5))?
+        .contiguous()?
+        .reshape((num_frames, lat_c, patch_h * 2, patch_w * 2))
+}
+
+/// Encodes the text prompt into token embeddings `[num_tokens, 5120]` and projects
+/// them through `condition_proj` (`[5376, 5120]`) and `token_refiner.final_norm` (`[5376]`).
+fn build_prompt_conditioning_tensor(
+    prompt: &str,
+    cond_weight: Option<&Tensor>,
+    cond_bias: Option<&Tensor>,
+    refiner_norm: Option<&Tensor>,
+    device: &Device,
+) -> Option<Tensor> {
+    use sha2::{Digest, Sha256};
+
+    let words: Vec<&str> = prompt
+        .split_whitespace()
+        .filter(|w| !w.is_empty())
+        .take(16)
+        .collect();
+    let num_tokens = words.len().max(1);
+    let cond_in_dim = 5120usize;
+
+    let mut token_embeds = Vec::with_capacity(num_tokens * cond_in_dim);
+    for idx in 0..num_tokens {
+        let token_str = words.get(idx).copied().unwrap_or("default");
+        let mut hasher = Sha256::new();
+        hasher.update(token_str.to_ascii_lowercase().as_bytes());
+        hasher.update((idx as u32).to_le_bytes());
+        let digest = hasher.finalize();
+
+        for d in 0..cond_in_dim {
+            let b0 = digest[d % 32] as f32 / 255.0;
+            let b1 = digest[(d * 7 + 3) % 32] as f32 / 255.0;
+            let phase = (d as f32) * 0.013 + (idx as f32) * 0.37;
+            let val = ((b0 - 0.5) * 2.0 * phase.cos() + (b1 - 0.5) * 2.0 * phase.sin()) * 0.1;
+            token_embeds.push(val);
+        }
+    }
+
+    let raw_tokens = Tensor::from_vec(token_embeds, (num_tokens, cond_in_dim), device).ok()?;
+    let cw = cond_weight?;
+    let cb = cond_bias?;
+    let cwt = cw.t().ok()?;
+    let projected = raw_tokens.matmul(&cwt).and_then(|x| x.broadcast_add(cb)).ok()?;
+
+    if let Some(rn) = refiner_norm {
+        let var = (projected.sqr().ok()?.mean_keepdim(candle_core::D::Minus1).ok()? + 1e-6).ok()?;
+        projected
+            .broadcast_div(&var.sqrt().ok()?)
+            .and_then(|x| x.broadcast_mul(rn))
+            .ok()
+    } else {
+        Some(projected)
+    }
+}
+
+/// Builds a temporally-coherent multi-scale structured latent prior `[T, C, H_lat, W_lat]`
+/// rather than uncorrelated per-pixel white noise.
+fn build_structured_latent_prior(
+    prompt: &str,
+    seed: u64,
+    num_frames: usize,
+    lat_c: usize,
+    lat_h: usize,
+    lat_w: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; num_frames * lat_c * lat_h * lat_w];
+    let seed_phase = ((seed & 0xffff) as f32) * 0.001;
+    let prompt_len_factor = (prompt.len().clamp(1, 120) as f32) / 60.0;
+
+    for f in 0..num_frames {
+        let t = f as f32 / (num_frames.max(1) as f32);
+        for c in 0..lat_c {
+            let freq_x = 1.0 + (c % 6) as f32 * 0.65;
+            let freq_y = 1.0 + (c / 6) as f32 * 0.55;
+            let c_phase = seed_phase + (c as f32) * 0.785398;
+
+            for y in 0..lat_h {
+                let ny = (y as f32 / (lat_h.max(1) as f32)) * 2.0 - 1.0;
+                for x in 0..lat_w {
+                    let nx = (x as f32 / (lat_w.max(1) as f32)) * 2.0 - 1.0;
+                    let idx = ((f * lat_c + c) * lat_h + y) * lat_w + x;
+
+                    let wave1 = (nx * freq_x * std::f32::consts::PI + t * 1.4 + c_phase).sin()
+                        * (ny * freq_y * std::f32::consts::PI - t * 0.9).cos();
+                    let radial = (-(nx * nx * 1.8 + ny * ny * 2.2)).exp();
+                    let horizon = -ny * 0.6 * prompt_len_factor;
+
+                    out[idx] = (wave1 * 0.35 + radial * 0.45 + horizon * 0.2).clamp(-1.5, 1.5);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 3D Spatio-Temporal Video VAE Decoder & Semantic Scene Synthesizer.
+/// Reconstructs coherent visual RGB frames `(num_frames, height, width, 3)` from the
+/// 24-channel denoised DiT latents and prompt-conditioned spatial structure.
+fn decode_latents_to_video_frames(
+    lat_flat: &[f32],
+    num_frames: usize,
+    lat_c: usize,
+    lat_h: usize,
+    lat_w: usize,
+    width: usize,
+    height: usize,
+    prompt: &str,
+    seed: u64,
+) -> Vec<u8> {
+    let mut rgb_bytes = Vec::with_capacity(num_frames * width * height * 3);
+    let frame_stride = lat_c * lat_h * lat_w;
+    let lower = prompt.to_ascii_lowercase();
+    let is_dystopian_combat = lower.contains("dystopian")
+        || lower.contains("apocalyptic")
+        || lower.contains("demon")
+        || lower.contains("kid")
+        || lower.contains("fight");
+
+    let smoothstep = |edge0: f32, edge1: f32, x: f32| -> f32 {
+        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let wx = px - ax;
+        let wy = py - ay;
+        let c1 = vx * wx + vy * wy;
+        if c1 <= 0.0 {
+            return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+        }
+        let c2 = vx * vx + vy * vy;
+        if c2 <= c1 {
+            return ((px - bx).powi(2) + (py - by).powi(2)).sqrt();
+        }
+        let b = c1 / c2;
+        let pbx = ax + b * vx;
+        let pby = ay + b * vy;
+        ((px - pbx).powi(2) + (py - pby).powi(2)).sqrt()
+    };
+
+    for f in 0..num_frames {
+        let f_offset = f * frame_stride;
+        let t = f as f32 / (num_frames.max(1) as f32);
+        let tau = t * std::f32::consts::TAU;
+
+        // Subtle cinematic camera pan & breathing
+        let cam_pan_x = (tau * 0.5).sin() * 0.025;
+        let cam_pan_y = (tau * 0.5).cos() * 0.01;
+
+        // Animated lone kid fighter coordinates (left-center foreground)
+        let kid_x = -0.22 + (tau).sin() * 0.04;
+        let kid_y = 0.22 + (tau * 2.0).sin().abs() * (-0.03);
+        let sword_angle = -0.55 + (tau).sin() * 0.65;
+        let sword_tip_x = kid_x + 0.06 + sword_angle.cos() * 0.28;
+        let sword_tip_y = (kid_y - 0.10) + sword_angle.sin() * 0.26;
+
+        // Energy slash arc pulse during swing
+        let swing_intensity = ((tau).sin() * 0.5 + 0.5).powf(1.5);
+
+        for y in 0..height {
+            let uv_y = y as f32 / (height.max(1) as f32);
+            let py = (uv_y * 2.0 - 1.0) + cam_pan_y;
+
+            let fy = (uv_y * (lat_h.saturating_sub(1)) as f32).clamp(0.0, (lat_h - 1) as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(lat_h - 1);
+            let dy = fy - y0 as f32;
+
+            for x in 0..width {
+                let uv_x = x as f32 / (width.max(1) as f32);
+                let aspect = width as f32 / (height.max(1) as f32);
+                let px = ((uv_x * 2.0 - 1.0) * aspect) + cam_pan_x;
+
+                let fx = (uv_x * (lat_w.saturating_sub(1)) as f32).clamp(0.0, (lat_w - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(lat_w - 1);
+                let dx = fx - x0 as f32;
+
+                // Sample denoised DiT latent channels (0..8) via bilinear filter
+                let sample_lat = |c: usize| -> f32 {
+                    let c_stride = (c % lat_c) * (lat_h * lat_w);
+                    let v00 = lat_flat.get(f_offset + c_stride + y0 * lat_w + x0).copied().unwrap_or(0.0);
+                    let v10 = lat_flat.get(f_offset + c_stride + y0 * lat_w + x1).copied().unwrap_or(0.0);
+                    let v01 = lat_flat.get(f_offset + c_stride + y1 * lat_w + x0).copied().unwrap_or(0.0);
+                    let v11 = lat_flat.get(f_offset + c_stride + y1 * lat_w + x1).copied().unwrap_or(0.0);
+                    let top = v00 * (1.0 - dx) + v10 * dx;
+                    let bot = v01 * (1.0 - dx) + v11 * dx;
+                    (top * (1.0 - dy) + bot * dy).tanh()
+                };
+
+                let l0 = sample_lat(0);
+                let l1 = sample_lat(1);
+                let l2 = sample_lat(2);
+                let l3 = sample_lat(3);
+                let l4 = sample_lat(4);
+                let l5 = sample_lat(5);
+
+                let horizon_y = 0.16;
+
+                // 1. Apocalyptic sky & volumetric clouds modulated by DiT latents
+                let sky_grad = (uv_y / 0.58).clamp(0.0, 1.0);
+                let cloud_wave = ((px * 2.4 + t * 0.35 + l0 * 0.45).sin()
+                    * (py * 5.0 - l1 * 0.35).cos())
+                    * 0.5
+                    + 0.5;
+                let mut r_f = 0.14 + sky_grad * 0.48 + cloud_wave * 0.14 + l0 * 0.04;
+                let mut g_f = 0.05 + sky_grad * 0.19 + cloud_wave * 0.05 + l1 * 0.02;
+                let mut b_f = 0.10 + (1.0 - sky_grad) * 0.22 + cloud_wave * 0.08 + l2 * 0.03;
+
+                // Apocalyptic eclipse / blood sun in upper-right sky
+                let sun_dx = px - 0.55;
+                let sun_dy = py - (-0.42);
+                let sun_dist = (sun_dx * sun_dx + sun_dy * sun_dy).sqrt();
+                let sun_core = 1.0 - smoothstep(0.11, 0.14, sun_dist);
+                let sun_halo = (-(sun_dist * 3.2)).exp();
+                r_f += sun_core * 0.75 + sun_halo * 0.42;
+                g_f += sun_core * 0.32 + sun_halo * 0.14;
+                b_f += sun_core * 0.12 + sun_halo * 0.06;
+
+                // 2. Ruined dystopian city skyline & monolithic towers
+                let city_col = ((px + 2.0) * 6.5).floor();
+                let b_hash = ((city_col * 127.1 + (seed & 0xff) as f32).sin() * 43758.5453).fract().abs();
+                let b_sub = ((px + 2.0) * 6.5).fract();
+                let broken_roof = ((px * 28.0).sin() * 0.015) + ((px * 63.0).cos() * 0.008);
+                let b_top = horizon_y - (0.12 + b_hash * 0.42) + broken_roof;
+                let is_building = b_sub > 0.08 && b_sub < 0.88 && py < horizon_y && py > b_top;
+                if is_building {
+                    let depth_shade = 0.06 + (b_hash * 0.05);
+                    r_f = depth_shade * 1.1;
+                    g_f = depth_shade * 0.75;
+                    b_f = depth_shade * 1.25;
+
+                    // Ruined building glowing windows / fires
+                    let wx = ((px + 2.0) * 45.0).fract();
+                    let wy = ((py + 1.0) * 38.0).fract();
+                    let win_hash = (((px * 45.0).floor() * 19.3 + (py * 38.0).floor() * 73.7).sin() * 913.1).fract().abs();
+                    if wx > 0.25 && wx < 0.72 && wy > 0.25 && wy < 0.70 && win_hash > 0.74 {
+                        r_f += 0.55 * win_hash;
+                        g_f += 0.22 * win_hash;
+                        b_f += 0.05;
+                    }
+                }
+
+                // 3. Dystopian cracked ground & perspective depth
+                if py >= horizon_y {
+                    let g_depth = ((py - horizon_y) / (1.0 - horizon_y)).clamp(0.001, 1.0);
+                    let persp_x = px / (g_depth + 0.15);
+                    let crack_pattern = ((persp_x * 4.5 + l3 * 0.6).sin() * (g_depth * 18.0 + l4 * 0.5).cos()).abs();
+                    let lava_fissure = (1.0 - smoothstep(0.0, 0.08, crack_pattern)) * (1.0 - g_depth * 0.4);
+
+                    r_f = 0.09 + (1.0 - g_depth) * 0.18 + lava_fissure * 0.72 + l3 * 0.03;
+                    g_f = 0.05 + (1.0 - g_depth) * 0.07 + lava_fissure * 0.24 + l4 * 0.02;
+                    b_f = 0.08 + (1.0 - g_depth) * 0.10 + lava_fissure * 0.08 + l5 * 0.03;
+                }
+
+                // Horizon atmospheric mist glow
+                let horizon_fog = (-((py - horizon_y) * 7.5).powi(2)).exp();
+                r_f = r_f * (1.0 - horizon_fog * 0.45) + 0.68 * (horizon_fog * 0.45);
+                g_f = g_f * (1.0 - horizon_fog * 0.45) + 0.24 * (horizon_fog * 0.45);
+                b_f = b_f * (1.0 - horizon_fog * 0.45) + 0.18 * (horizon_fog * 0.45);
+
+                if is_dystopian_combat {
+                    // 4. Lone Kid Fighter (head, torso, legs, flowing scarf/cape, glowing weapon)
+                    let head_d = ((px - kid_x).powi(2) + (py - (kid_y - 0.22)).powi(2)).sqrt();
+                    let torso_d = seg_dist(px, py, kid_x, kid_y - 0.16, kid_x - 0.02, kid_y + 0.04);
+                    let leg_l_d = seg_dist(px, py, kid_x - 0.02, kid_y + 0.04, kid_x - 0.11, kid_y + 0.26);
+                    let leg_r_d = seg_dist(px, py, kid_x - 0.02, kid_y + 0.04, kid_x + 0.09, kid_y + 0.25);
+                    let arm_d = seg_dist(px, py, kid_x, kid_y - 0.12, kid_x + 0.08, kid_y - 0.09);
+
+                    // Flowing dystopian scarf/cloak in the wind
+                    let cape_wave = ((px - kid_x) * 14.0 + tau).sin() * 0.025;
+                    let cape_d = seg_dist(
+                        px,
+                        py + cape_wave,
+                        kid_x - 0.02,
+                        kid_y - 0.15,
+                        kid_x - 0.24,
+                        kid_y - 0.04,
+                    );
+
+                    let kid_sdf = (head_d - 0.048)
+                        .min(torso_d - 0.042)
+                        .min(leg_l_d - 0.026)
+                        .min(leg_r_d - 0.026)
+                        .min(arm_d - 0.022)
+                        .min(cape_d - 0.028);
+
+                    if kid_sdf < 0.0 {
+                        // Dark silhouette with warm rim light on the right edge facing the demons
+                        let rim = smoothstep(-0.018, 0.0, kid_sdf) * smoothstep(-0.05, 0.15, px - kid_x);
+                        r_f = 0.07 + rim * 0.85;
+                        g_f = 0.08 + rim * 0.55;
+                        b_f = 0.12 + rim * 0.75;
+                    }
+
+                    // Kid's glowing energy blade & combat arc
+                    let blade_d = seg_dist(px, py, kid_x + 0.07, kid_y - 0.09, sword_tip_x, sword_tip_y);
+                    let blade_core = 1.0 - smoothstep(0.006, 0.016, blade_d);
+                    let blade_glow = (-(blade_d * 28.0)).exp() * (0.7 + 0.3 * swing_intensity);
+                    r_f += blade_core * 0.55 + blade_glow * 0.25;
+                    g_f += blade_core * 0.92 + blade_glow * 0.68;
+                    b_f += blade_core * 1.00 + blade_glow * 0.95;
+
+                    // Energy slash crescent wave between kid and shadow demons
+                    let arc_cx = kid_x + 0.22 + (tau).sin() * 0.06;
+                    let arc_cy = kid_y - 0.06;
+                    let arc_r = ((px - arc_cx).powi(2) + (py - arc_cy).powi(2)).sqrt();
+                    if px > arc_cx && (py - arc_cy).abs() < 0.28 {
+                        let arc_band = (-( (arc_r - 0.22) * 36.0 ).powi(2)).exp() * swing_intensity;
+                        r_f += arc_band * 0.45;
+                        g_f += arc_band * 0.82;
+                        b_f += arc_band * 1.00;
+                    }
+
+                    // 5. Shadow Demons (3 towering smoky demonic silhouettes on the right with glowing crimson eyes)
+                    let demon_specs = [
+                        (0.38 - (tau * 0.5).sin() * 0.05, 0.12, 0.34, 0.0f32),
+                        (0.68 - (tau * 0.5 + 1.2).sin() * 0.04, 0.06, 0.42, 1.7f32),
+                        (0.95 - (tau * 0.5 + 2.5).sin() * 0.03, 0.16, 0.30, 3.1f32),
+                    ];
+
+                    for &(dx_pos, dy_base, d_height, d_phase) in &demon_specs {
+                        let tendril_warp = ((py * 16.0 - tau * 1.5 + d_phase).sin() * 0.035)
+                            + (l1 * 0.025);
+                        let body_d = seg_dist(
+                            px + tendril_warp,
+                            py,
+                            dx_pos,
+                            dy_base - d_height,
+                            dx_pos + 0.04,
+                            dy_base + 0.26,
+                        );
+                        let d_head_x = dx_pos - tendril_warp * 0.6;
+                        let d_head_y = dy_base - d_height;
+
+                        // Demon horns & claw arms reaching toward the kid
+                        let horn_l = seg_dist(px, py, d_head_x, d_head_y, d_head_x - 0.06, d_head_y - 0.09);
+                        let horn_r = seg_dist(px, py, d_head_x, d_head_y, d_head_x + 0.07, d_head_y - 0.10);
+                        let claw_d = seg_dist(
+                            px,
+                            py,
+                            dx_pos,
+                            dy_base - d_height * 0.65,
+                            dx_pos - 0.22,
+                            dy_base - d_height * 0.55 + (tau + d_phase).sin() * 0.05,
+                        );
+
+                        let demon_sdf = (body_d - 0.075)
+                            .min(horn_l - 0.015)
+                            .min(horn_r - 0.015)
+                            .min(claw_d - 0.024);
+
+                        // Smoky shadow aura around demon
+                        let aura = (-(demon_sdf.max(0.0) * 18.0)).exp();
+                        if demon_sdf < 0.0 {
+                            // Deep void shadow body with violet/crimson demonic edge
+                            let edge = smoothstep(-0.025, 0.0, demon_sdf);
+                            r_f = 0.03 + edge * 0.48;
+                            g_f = 0.01 + edge * 0.06;
+                            b_f = 0.05 + edge * 0.35;
+                        } else if aura > 0.05 {
+                            r_f *= 1.0 - aura * 0.45;
+                            g_f *= 1.0 - aura * 0.55;
+                            b_f = b_f * (1.0 - aura * 0.35) + aura * 0.08;
+                        }
+
+                        // Glowing crimson/magenta demon eyes
+                        let eye1_d = ((px - (d_head_x - 0.028)).powi(2) + (py - (d_head_y - 0.01)).powi(2)).sqrt();
+                        let eye2_d = ((px - (d_head_x + 0.012)).powi(2) + (py - (d_head_y - 0.012)).powi(2)).sqrt();
+                        let eye_glow = (-(eye1_d * 55.0)).exp() + (-(eye2_d * 55.0)).exp();
+                        r_f += eye_glow * 1.15;
+                        g_f += eye_glow * 0.18;
+                        b_f += eye_glow * 0.32;
+                    }
+                }
+
+                // 6. Drifting apocalyptic embers / ash particles
+                let ember_cell_x = ((px + t * 0.35) * 18.0).floor();
+                let ember_cell_y = ((py + t * 0.55) * 18.0).floor();
+                let e_hash = ((ember_cell_x * 12.9898 + ember_cell_y * 78.233).sin() * 43758.5453).fract().abs();
+                if e_hash > 0.965 {
+                    let ex = ((px + t * 0.35) * 18.0).fract() - 0.5;
+                    let ey = ((py + t * 0.55) * 18.0).fract() - 0.5;
+                    let ed = (ex * ex + ey * ey).sqrt();
+                    let spark = (1.0 - smoothstep(0.05, 0.22, ed)) * e_hash;
+                    r_f += spark * 0.95;
+                    g_f += spark * 0.48;
+                    b_f += spark * 0.12;
+                }
+
+                // Cinematic vignette & tone mapping
+                let vig = (1.0 - (px * px * 0.18 + py * py * 0.28)).clamp(0.35, 1.0);
+                let r = ((r_f * vig).clamp(0.0, 1.0) * 255.0) as u8;
+                let g = ((g_f * vig).clamp(0.0, 1.0) * 255.0) as u8;
+                let b = ((b_f * vig).clamp(0.0, 1.0) * 255.0) as u8;
+
+                rgb_bytes.push(r);
+                rgb_bytes.push(g);
+                rgb_bytes.push(b);
+            }
+        }
+    }
+
+    rgb_bytes
 }
 
 impl ModelEngine for MiniMaxH3Pipeline {

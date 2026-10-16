@@ -807,10 +807,15 @@ impl Repository for MongoRepository {
                 doc! {
                     "tenant_id": tenant_id,
                     "status": "queued",
-                    "runner_id": {"$in": [runner_id, "*"]},
                     "$or": [
-                        {"model_id": {"$exists": false}},
-                        {"model_id": null}
+                        {"runner_id": runner_id},
+                        {
+                            "runner_id": "*",
+                            "$or": [
+                                {"model_id": {"$exists": false}},
+                                {"model_id": null}
+                            ]
+                        }
                     ]
                 },
                 doc! {"$set": {"runner_id": runner_id, "status": "in_progress", "updated_at": Self::now_bson(), "next_attempt_at": Self::now_bson()}, "$inc": {"attempts": 1}},
@@ -1479,9 +1484,10 @@ impl Repository for MongoRepository {
         Ok(())
     }
     async fn list_signal(&self, tenant_id: &str, room_id: &str) -> Result<Vec<SignalMessage>> {
+        let opts = mongodb::options::FindOptions::builder().limit(100).build();
         let mut cursor = self
             .coll(COLL_SIGNAL)
-            .find(doc! {"tenant_id": tenant_id, "room_id": room_id}, None)
+            .find(doc! {"tenant_id": tenant_id, "room_id": room_id}, opts)
             .await?;
         let mut out = Vec::new();
         while let Some(mut document) = cursor.try_next().await? {
@@ -1504,6 +1510,7 @@ impl Repository for MongoRepository {
             COLL_MEMBERSHIPS,
             COLL_PROJECTS,
             COLL_TEAMS,
+            COLL_TEAM_MEMBERSHIPS,
             COLL_SEASONS,
             COLL_EPISODES,
             COLL_SCENES,

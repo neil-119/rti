@@ -85,28 +85,23 @@ impl ModelStore {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let lower = name.to_ascii_lowercase();
 
-        // Prohibited extensions check (prevent double extensions like model.pt.safetensors or model.safetensors.exe)
-        let prohibited = [".ckpt", ".pt", ".bin", ".pth", ".pickle", ".pkl", ".onnx", ".h5", ".exe", ".dll", ".so", ".dylib", ".bat", ".sh", ".ps1"];
-        for bad_ext in prohibited {
-            if lower.contains(bad_ext) && !lower.ends_with(".safetensors") {
-                return Err(ModelStoreError::UnsafeFormat(format!(
-                    "Rejected dangerous weight format '{}'. RTI policy: SAFETENSORS ONLY.",
-                    name
-                )));
-            }
-            if lower.ends_with(bad_ext) {
-                return Err(ModelStoreError::UnsafeFormat(format!(
-                    "Rejected dangerous executable or legacy extension '{}'.",
-                    name
-                )));
-            }
-        }
-
         if !lower.ends_with(".safetensors") {
             return Err(ModelStoreError::UnsafeFormat(format!(
                 "Invalid extension for '{}'. RTI policy: SAFETENSORS ONLY.",
                 name
             )));
+        }
+
+        // Prohibited extensions check (prevent double extensions like model.pt.safetensors or executable suffixes)
+        let prohibited = [".ckpt", ".pt", ".bin", ".pth", ".pickle", ".pkl", ".onnx", ".h5", ".exe", ".dll", ".so", ".dylib", ".bat", ".sh", ".ps1"];
+        let stem = &lower[..lower.len() - ".safetensors".len()];
+        for bad_ext in prohibited {
+            if stem.ends_with(bad_ext) {
+                return Err(ModelStoreError::UnsafeFormat(format!(
+                    "Rejected dangerous double-extension format '{}'.",
+                    name
+                )));
+            }
         }
 
         Ok(())
@@ -252,32 +247,51 @@ impl ModelStore {
         let mut safetensors = Vec::new();
         let mut total_bytes = 0u64;
 
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
+        let mut to_visit = vec![dir.clone()];
+        while let Some(current_dir) = to_visit.pop() {
+            for entry in std::fs::read_dir(&current_dir)? {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
 
-            // Explicitly reject symlinks to prevent planting links to external files
-            if file_type.is_symlink() {
-                return Err(ModelStoreError::Validation(format!(
-                    "Symlinks are prohibited in model store: {}",
-                    entry.path().display()
-                )));
-            }
-
-            let path = entry.path();
-            if file_type.is_file() {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if name.ends_with(".json") || name == "README.md" || name == ".gitattributes" {
-                    // Allowed metadata files (e.g. config.json, model.safetensors.index.json)
-                    continue;
+                // Explicitly reject symlinks to prevent planting links to external files
+                if file_type.is_symlink() {
+                    return Err(ModelStoreError::Validation(format!(
+                        "Symlinks are prohibited in model store: {}",
+                        entry.path().display()
+                    )));
                 }
 
-                // Strictly validate extension and binary SafeTensors header
-                Self::validate_safetensors_extension(&path)?;
-                Self::validate_safetensors_binary_header(&path)?;
+                let path = entry.path();
+                if file_type.is_dir() {
+                    let canon_sub = path.canonicalize().map_err(|e| {
+                        ModelStoreError::Validation(format!(
+                            "Failed to canonicalize directory {}: {}",
+                            path.display(),
+                            e
+                        ))
+                    })?;
+                    if !canon_sub.starts_with(&canon_root) {
+                        return Err(ModelStoreError::PathTraversal(format!(
+                            "Subdirectory {} escapes model root {}",
+                            path.display(),
+                            self.root.display()
+                        )));
+                    }
+                    to_visit.push(path);
+                } else if file_type.is_file() {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.ends_with(".json") || name == "README.md" || name == ".gitattributes" {
+                        // Allowed metadata files (e.g. config.json, model.safetensors.index.json)
+                        continue;
+                    }
 
-                total_bytes += entry.metadata()?.len();
-                safetensors.push(path);
+                    // Strictly validate extension and binary SafeTensors header
+                    Self::validate_safetensors_extension(&path)?;
+                    Self::validate_safetensors_binary_header(&path)?;
+
+                    total_bytes += entry.metadata()?.len();
+                    safetensors.push(path);
+                }
             }
         }
 

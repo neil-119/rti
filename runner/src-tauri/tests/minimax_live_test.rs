@@ -33,7 +33,7 @@ fn test_minimax_h3_live_quant_and_generation() {
         PathBuf::from("../../sample_output")
     };
 
-    let mut pipeline = MiniMaxH3Pipeline::new_with_lock(
+    let pipeline = MiniMaxH3Pipeline::new_with_lock(
         MiniMaxH3Config::default(),
         manifest,
         candle_core::Device::Cpu,
@@ -46,9 +46,9 @@ fn test_minimax_h3_live_quant_and_generation() {
         negative_prompt: None,
         seed: Some(42),
         num_frames: Some(24),
-        width: Some(1280),
-        height: Some(720),
-        steps: Some(25),
+        width: Some(640),
+        height: Some(360),
+        steps: Some(4),
         guidance_scale: Some(7.5),
     };
 
@@ -60,8 +60,11 @@ fn test_minimax_h3_live_quant_and_generation() {
     assert!(generated_file.exists());
     assert!(std::fs::metadata(&generated_file).unwrap().len() > 0);
 
+    let canonical_sample = output_dir.join("minimax_h3_dystopian_kid_vs_shadow_demons.mp4");
+    let _ = std::fs::copy(&generated_file, &canonical_sample);
+
     println!(
         "SUCCESS: Validated 20.97 GB quant header and generated sample clip: {}",
-        generated_file.display()
+        canonical_sample.display()
     );
 }

@@ -42,6 +42,7 @@ pub async fn list(
                     .as_ref()
                     .is_some_and(|peer| allowed_peers.contains(peer))
         })
+        .take(100)
         .collect();
     Ok(Json(items))
 }
@@ -164,18 +165,15 @@ pub async fn ws_handler(
 
     // Strict origin validation
     if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let is_valid_origin = if !state.config.cors_allow_origins.is_empty() {
-            state.config.cors_allow_origins.iter().any(|allowed| allowed == origin)
-        } else if state.config.allow_test_auth {
-            origin.starts_with("http://localhost:")
-                || origin.starts_with("http://127.0.0.1:")
-                || origin.starts_with("https://localhost:")
-                || origin.starts_with("https://127.0.0.1:")
-                || origin == "tauri://localhost"
-                || origin == "http://tauri.localhost"
-        } else {
-            false
-        };
+        let is_valid_origin = state.config.cors_allow_origins.iter().any(|allowed| allowed == origin)
+            || origin == "tauri://localhost"
+            || origin == "http://tauri.localhost"
+            || (state.config.allow_test_auth && (
+                origin.starts_with("http://localhost:")
+                    || origin.starts_with("http://127.0.0.1:")
+                    || origin.starts_with("https://localhost:")
+                    || origin.starts_with("https://127.0.0.1:")
+            ));
         if !is_valid_origin {
             return (StatusCode::FORBIDDEN, "unauthorized origin").into_response();
         }
@@ -239,9 +237,19 @@ async fn handle_socket(socket: WebSocket, state: AppState, ticket: crate::state:
     let runner_id_check = if is_runner { Some(ticket.peer_id.clone()) } else { None };
 
     let mut send_task = tokio::spawn(async move {
-        while let Ok(msg) = rx.recv().await {
-            if msg.room_id == room_id && msg.target_peer == peer_id {
-                if sender.send(Message::Text(msg.payload)).await.is_err() {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    if msg.room_id == room_id && msg.target_peer == peer_id {
+                        if sender.send(Message::Text(msg.payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, room_id = %room_id, peer_id = %peer_id, "Signal receiver lagged, continuing");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     break;
                 }
             }
@@ -258,6 +266,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, ticket: crate::state:
         let mut message_count = 0usize;
         let mut rate_window_start = tokio::time::Instant::now();
         const MAX_MESSAGES_PER_SEC: usize = 50;
+        let mut allowed_cache = HashSet::from([user_uid.clone()]);
+        let mut last_cache_refresh = tokio::time::Instant::now() - std::time::Duration::from_secs(60);
 
         loop {
             tokio::select! {
@@ -296,15 +306,18 @@ async fn handle_socket(socket: WebSocket, state: AppState, ticket: crate::state:
                                 }
 
                                 // Authorize target_peer: must belong to the tenant and this user
-                                let mut allowed = HashSet::from([user_uid.clone()]);
-                                if let Ok(runners) = state_clone.repo.list_runners(&room_id_recv).await {
-                                    for r in runners {
-                                        if r.firebase_uid == user_uid {
-                                            allowed.insert(r.id);
+                                if last_cache_refresh.elapsed() > std::time::Duration::from_secs(10) {
+                                    allowed_cache = HashSet::from([user_uid.clone()]);
+                                    if let Ok(runners) = state_clone.repo.list_runners(&room_id_recv).await {
+                                        for r in runners {
+                                            if r.firebase_uid == user_uid {
+                                                allowed_cache.insert(r.id);
+                                            }
                                         }
                                     }
+                                    last_cache_refresh = tokio::time::Instant::now();
                                 }
-                                if !allowed.contains(&parsed.target_peer) {
+                                if !allowed_cache.contains(&parsed.target_peer) {
                                     continue;
                                 }
 

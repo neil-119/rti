@@ -27,22 +27,55 @@ pub struct RetryReport {
     pub failed: Vec<String>,
 }
 
-/// Picks the authenticated user's most recently active runner. Jobs must never
-/// fall back to a tenant-wide wildcard because that would allow another
-/// member's runner to claim work created under this identity.
+/// Picks the authenticated user's most recently active runner. If a model_id is
+/// specified, prefers runners that have that model installed in their inventory.
 pub async fn resolve_target_runner(
     repo: &dyn Repository,
     tenant_id: &str,
     firebase_uid: &str,
 ) -> Result<String> {
+    resolve_target_runner_for_model(repo, tenant_id, firebase_uid, None).await
+}
+
+pub async fn resolve_target_runner_for_model(
+    repo: &dyn Repository,
+    tenant_id: &str,
+    firebase_uid: &str,
+    model_id: Option<&str>,
+) -> Result<String> {
     let runners = repo.list_runners(tenant_id).await?;
-    if let Some(r) = runners
+    let active_runners: Vec<_> = runners
         .into_iter()
         .filter(|r| r.firebase_uid == firebase_uid && r.status == RunnerStatus::Active)
-        .max_by_key(|r| r.last_seen_at)
-    {
+        .collect();
+
+    if active_runners.is_empty() {
+        return Err(ApiError::Conflict(
+            "an active runner registered to this user is required".to_string(),
+        ));
+    }
+
+    if let Some(m_id) = model_id {
+        if let Some(capable) = active_runners
+            .iter()
+            .filter(|r| {
+                r.inventory.iter().any(|item| {
+                    item.model_id == m_id
+                        && item.state == crate::models::InventoryState::Installed
+                        && (item.compatibility_state.eq_ignore_ascii_case("supported")
+                            || item.compatibility_state.eq_ignore_ascii_case("ok"))
+                })
+            })
+            .max_by_key(|r| r.last_seen_at)
+        {
+            return Ok(capable.id.clone());
+        }
+    }
+
+    if let Some(r) = active_runners.into_iter().max_by_key(|r| r.last_seen_at) {
         return Ok(r.id);
     }
+
     Err(ApiError::Conflict(
         "an active runner registered to this user is required".to_string(),
     ))
@@ -61,6 +94,10 @@ pub struct TakeJobParams<'a> {
     pub idempotency_key: Option<&'a str>,
     pub model_id: Option<&'a str>,
     pub prompt: Option<&'a str>,
+    pub duration: Option<&'a str>,
+    pub res: Option<&'a str>,
+    pub quality: Option<&'a str>,
+    pub owner_uid: &'a str,
 }
 
 pub async fn queue_take_job(
@@ -76,16 +113,47 @@ pub async fn queue_take_job(
             return Ok((existing.id, existing.status));
         }
     }
-    let job = if let Some(model_id) = p.model_id {
+    let mut job = if let Some(model_id) = p.model_id {
+        let (width, height) = match p.res.unwrap_or("720p") {
+            "360p" | "640x360" => (640, 360),
+            "480p" | "854x480" => (854, 480),
+            "1080p" | "1920x1080" => (1920, 1080),
+            _ => (1280, 720),
+        };
+        let duration_sec: f64 = p.duration.map(|d| {
+            let clean = d.trim_end_matches('s');
+            if let Some((min, sec)) = clean.split_once(':') {
+                min.parse::<f64>().unwrap_or(0.0) * 60.0 + sec.parse::<f64>().unwrap_or(5.0)
+            } else {
+                clean.parse::<f64>().unwrap_or(5.0)
+            }
+        }).unwrap_or(5.0);
+
+        let is_preview = p.quality == Some("preview");
+        let (steps, guidance_scale, final_width, final_height) = if is_preview {
+            (4, 5.0, (width / 2).max(480), (height / 2).max(270))
+        } else {
+            (16, 7.5, width, height)
+        };
+        let num_frames = if is_preview {
+            (duration_sec * 12.0).round().max(12.0) as usize
+        } else {
+            (duration_sec * 24.0).round().max(24.0) as usize
+        };
+
         let payload = serde_json::json!({
             "take_id": p.take_id,
             "scene_id": p.scene_id,
             "take_number": p.take_number,
             "model_id": model_id,
             "prompt": p.prompt.unwrap_or(""),
-            "width": 1280,
-            "height": 720,
-            "duration": 5.0,
+            "width": final_width,
+            "height": final_height,
+            "duration": duration_sec,
+            "quality": if is_preview { "preview" } else { "production" },
+            "steps": steps,
+            "guidance_scale": guidance_scale,
+            "num_frames": num_frames,
         });
         let mut j = Job::new(
             p.tenant_id,
@@ -112,6 +180,7 @@ pub async fn queue_take_job(
             config.job_max_attempts,
         )
     };
+    job.owner_uid = Some(p.owner_uid.to_string());
     repo.create_job(&job).await?;
     Ok((job.id, job.status))
 }

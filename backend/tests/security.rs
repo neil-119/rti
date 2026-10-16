@@ -87,6 +87,7 @@ async fn queue_take_job(
         config,
         runner::TakeJobParams {
             tenant_id: tenant,
+            owner_uid: "test-user",
             scene_id: "scene-1",
             take_id: "take-1",
             take_number: 1,
@@ -94,6 +95,9 @@ async fn queue_take_job(
             idempotency_key: idem,
             model_id: None,
             prompt: None,
+            duration: None,
+            res: None,
+            quality: None,
         },
     )
     .await
@@ -326,6 +330,7 @@ async fn ack_marks_job_received_not_completed() {
             prompt: None,
             duration: None,
             res: None,
+            quality: None,
         },
     );
     take.id = "take-1".into();

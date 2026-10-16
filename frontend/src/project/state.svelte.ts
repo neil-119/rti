@@ -26,11 +26,89 @@ export const state = $state({
   loading: false,
   error: null as string | null,
   project: null as Project | null,
+  takeGenSettings: {
+    duration: '0:05',
+    res: '720p',
+    quality: 'production' as 'preview' | 'production',
+    modelId: 'minimax-h3',
+    prompt: '',
+  },
   seasons: [] as Season[],
   episodes: [] as Episode[],
   scenes: [] as Scene[],
   takes: [] as Take[],
 });
+
+export interface CreateTakeOptions {
+  customPrompt?: string;
+  duration?: string;
+  res?: string;
+  quality?: 'preview' | 'production';
+  modelId?: string;
+}
+
+export function setTakeDuration(d: string): void {
+  state.takeGenSettings.duration = d;
+}
+
+export function setTakeRes(r: string): void {
+  state.takeGenSettings.res = r;
+}
+
+export function setTakeQuality(q: 'preview' | 'production'): void {
+  state.takeGenSettings.quality = q;
+}
+
+export function setTakeModel(m: string): void {
+  state.takeGenSettings.modelId = m;
+  state.modelState.takes = m;
+}
+
+export function setTakePrompt(p: string): void {
+  state.takeGenSettings.prompt = p;
+}
+
+export async function createTake(opts?: CreateTakeOptions | string): Promise<void> {
+  const options: CreateTakeOptions = typeof opts === 'string' ? { customPrompt: opts } : (opts ?? {});
+  try {
+    const sceneId = state.selectedSceneId ?? state.scenes[0]?.id;
+    if (!sceneId) throw new Error('No scene');
+    const api = createRtiApiClient();
+    const modelId = options.modelId || state.takeGenSettings.modelId || state.modelState.takes || 'minimax-h3';
+    const currentScene = state.scenes.find((s) => s.id === sceneId);
+    const prompt = options.customPrompt || state.takeGenSettings.prompt || currentScene?.description || 'Cinematic shot';
+    const duration = options.duration || state.takeGenSettings.duration || '0:05';
+    const res = options.res || state.takeGenSettings.res || '720p';
+    const quality = options.quality || state.takeGenSettings.quality || 'production';
+
+    const newTake = await api.createTake({
+      scene_id: sceneId,
+      take_number: state.takes.length + 1,
+      model_id: modelId,
+      prompt,
+      duration,
+      res,
+      quality,
+      idempotency_key: crypto.randomUUID()
+    });
+    state.takes = [...state.takes, newTake];
+    const qualityBadge = quality === 'preview' ? '⚡ PREVIEW' : '🎬 PRODUCTION';
+    showProjectToast(
+      `${qualityBadge} Generation Started`,
+      `Queued Take ${newTake.take_number} (${duration}, ${res}) with ${modelId.toUpperCase()}.`,
+    );
+
+    // Poll for completion
+    pollTakeStatus(newTake.id);
+  } catch (e) {
+    showProjectToast(
+      e instanceof RtiApiError && e.status === 409 ? 'Active runner required' : 'Error',
+      e instanceof RtiApiError && e.status === 409
+        ? 'Register and connect a runner with this Firebase account before queueing a take.'
+        : 'Failed to create take.',
+    );
+  }
+}
 
 export async function initProject(search: URLSearchParams, projectId: string): Promise<void> {
   const generation = ++projectLoadGeneration;
@@ -266,40 +344,6 @@ export async function createScene(): Promise<void> {
   }
 }
 
-export async function createTake(customPrompt?: string): Promise<void> {
-  try {
-    const sceneId = state.selectedSceneId ?? state.scenes[0]?.id;
-    if (!sceneId) throw new Error('No scene');
-    const api = createRtiApiClient();
-    const modelId = state.modelState.takes || 'minimax-h3';
-    const currentScene = state.scenes.find((s) => s.id === sceneId);
-    const prompt = customPrompt || currentScene?.description || 'Cinematic shot';
-    const newTake = await api.createTake({
-      scene_id: sceneId,
-      take_number: state.takes.length + 1,
-      model_id: modelId,
-      prompt,
-      duration: '0:05',
-      res: '720p',
-      idempotency_key: crypto.randomUUID()
-    });
-    state.takes = [...state.takes, newTake];
-    showProjectToast(
-      '🎬 Generation Started',
-      `Queued take for generation with ${modelId.toUpperCase()}.`,
-    );
-
-    // Poll for completion
-    pollTakeStatus(newTake.id);
-  } catch (e) {
-    showProjectToast(
-      e instanceof RtiApiError && e.status === 409 ? 'Active runner required' : 'Error',
-      e instanceof RtiApiError && e.status === 409
-        ? 'Register and connect a runner with this Firebase account before queueing a take.'
-        : 'Failed to create take.',
-    );
-  }
-}
 
 async function pollTakeStatus(takeId: string): Promise<void> {
   const api = createRtiApiClient();

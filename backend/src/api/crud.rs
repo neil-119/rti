@@ -40,6 +40,46 @@ async fn is_workspace_owner_or_team_member(
     Ok(false)
 }
 
+async fn can_modify_project(
+    state: &AppState,
+    tenant_id: &str,
+    project_id: &str,
+    uid: &str,
+) -> Result<bool> {
+    if let Some(project) = state.repo.get_project(tenant_id, project_id).await? {
+        return is_workspace_owner_or_team_member(state, tenant_id, &project.team_id, uid).await;
+    }
+    Ok(false)
+}
+
+async fn can_modify_season(state: &AppState, tenant_id: &str, season_id: &str, uid: &str) -> Result<bool> {
+    if let Some(season) = state.repo.get_season(tenant_id, season_id).await? {
+        return can_modify_project(state, tenant_id, &season.project_id, uid).await;
+    }
+    Ok(false)
+}
+
+async fn can_modify_episode(state: &AppState, tenant_id: &str, episode_id: &str, uid: &str) -> Result<bool> {
+    if let Some(episode) = state.repo.get_episode(tenant_id, episode_id).await? {
+        return can_modify_season(state, tenant_id, &episode.season_id, uid).await;
+    }
+    Ok(false)
+}
+
+async fn can_modify_scene(state: &AppState, tenant_id: &str, scene_id: &str, uid: &str) -> Result<bool> {
+    if let Some(scene) = state.repo.get_scene(tenant_id, scene_id).await? {
+        return can_modify_episode(state, tenant_id, &scene.episode_id, uid).await;
+    }
+    Ok(false)
+}
+
+async fn can_modify_take(state: &AppState, tenant_id: &str, take_id: &str, uid: &str) -> Result<bool> {
+    if let Some(take) = state.repo.get_take(tenant_id, take_id).await? {
+        return can_modify_scene(state, tenant_id, &take.scene_id, uid).await;
+    }
+    Ok(false)
+}
+
 async fn delete_take_tree(state: &AppState, tenant_id: &str, id: &str) -> Result<bool> {
     let Some(take) = state.repo.get_take(tenant_id, id).await? else {
         return Ok(false);
@@ -96,6 +136,9 @@ async fn delete_team_tree(state: &AppState, tenant_id: &str, id: &str) -> Result
     }
     for project in state.repo.list_projects(tenant_id, Some(id)).await? {
         delete_project_tree(state, tenant_id, &project.id).await?;
+    }
+    for member in state.repo.list_team_memberships(tenant_id, id).await? {
+        let _ = state.repo.delete_team_membership(tenant_id, &member.id).await;
     }
     state.repo.delete_team(tenant_id, id).await
 }
@@ -174,6 +217,11 @@ pub async fn update_team(
     Json(dto): Json<TeamUpdate>,
 ) -> Result<Json<Team>> {
     let claims = resolve_claims(&state, &headers).await?;
+    if !is_workspace_owner_or_team_member(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can update this team".to_string(),
+        ));
+    }
     let existing = state
         .repo
         .get_team(&claims.tenant_id, &id)
@@ -417,6 +465,11 @@ pub async fn create_season(
 ) -> Result<(StatusCode, Json<Season>)> {
     let claims = resolve_claims(&state, &headers).await?;
     require_project(&state, &claims.tenant_id, &dto.project_id).await?;
+    if !can_modify_project(&state, &claims.tenant_id, &dto.project_id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can create seasons in this project".to_string(),
+        ));
+    }
     let model = Season::new(&claims.tenant_id, dto);
     state.repo.create_season(&model).await?;
     Ok((StatusCode::CREATED, Json(model)))
@@ -456,6 +509,11 @@ pub async fn update_season(
     Json(dto): Json<SeasonUpdate>,
 ) -> Result<Json<Season>> {
     let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_season(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can modify this season".to_string(),
+        ));
+    }
     let existing = state
         .repo
         .get_season(&claims.tenant_id, &id)
@@ -463,6 +521,11 @@ pub async fn update_season(
         .ok_or(ApiError::NotFound)?;
     if let Some(project_id) = dto.project_id.as_ref() {
         require_project(&state, &claims.tenant_id, project_id).await?;
+        if !can_modify_project(&state, &claims.tenant_id, project_id, &claims.uid).await? {
+            return Err(ApiError::Forbidden(
+                "cannot move season to a project you are not a member of".to_string(),
+            ));
+        }
     }
     let updated = apply_season(existing, dto);
     let saved = state
@@ -479,6 +542,11 @@ pub async fn delete_season(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_season(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can delete this season".to_string(),
+        ));
+    }
     if delete_season_tree(&state, &claims.tenant_id, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -495,6 +563,11 @@ pub async fn create_episode(
 ) -> Result<(StatusCode, Json<Episode>)> {
     let claims = resolve_claims(&state, &headers).await?;
     require_season(&state, &claims.tenant_id, &dto.season_id).await?;
+    if !can_modify_season(&state, &claims.tenant_id, &dto.season_id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can create episodes in this season".to_string(),
+        ));
+    }
     let model = Episode::new(&claims.tenant_id, dto);
     state.repo.create_episode(&model).await?;
     Ok((StatusCode::CREATED, Json(model)))
@@ -534,6 +607,11 @@ pub async fn update_episode(
     Json(dto): Json<EpisodeUpdate>,
 ) -> Result<Json<Episode>> {
     let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_episode(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can modify this episode".to_string(),
+        ));
+    }
     let existing = state
         .repo
         .get_episode(&claims.tenant_id, &id)
@@ -541,6 +619,11 @@ pub async fn update_episode(
         .ok_or(ApiError::NotFound)?;
     if let Some(season_id) = dto.season_id.as_ref() {
         require_season(&state, &claims.tenant_id, season_id).await?;
+        if !can_modify_season(&state, &claims.tenant_id, season_id, &claims.uid).await? {
+            return Err(ApiError::Forbidden(
+                "cannot move episode to a season you are not a member of".to_string(),
+            ));
+        }
     }
     let updated = apply_episode(existing, dto);
     let saved = state
@@ -557,6 +640,11 @@ pub async fn delete_episode(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_episode(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can delete this episode".to_string(),
+        ));
+    }
     if delete_episode_tree(&state, &claims.tenant_id, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -573,6 +661,11 @@ pub async fn create_scene(
 ) -> Result<(StatusCode, Json<Scene>)> {
     let claims = resolve_claims(&state, &headers).await?;
     require_episode(&state, &claims.tenant_id, &dto.episode_id).await?;
+    if !can_modify_episode(&state, &claims.tenant_id, &dto.episode_id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can create scenes in this episode".to_string(),
+        ));
+    }
     let model = Scene::new(&claims.tenant_id, dto);
     state.repo.create_scene(&model).await?;
     Ok((StatusCode::CREATED, Json(model)))
@@ -612,6 +705,11 @@ pub async fn update_scene(
     Json(dto): Json<SceneUpdate>,
 ) -> Result<Json<Scene>> {
     let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_scene(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can modify this scene".to_string(),
+        ));
+    }
     let existing = state
         .repo
         .get_scene(&claims.tenant_id, &id)
@@ -619,6 +717,11 @@ pub async fn update_scene(
         .ok_or(ApiError::NotFound)?;
     if let Some(episode_id) = dto.episode_id.as_ref() {
         require_episode(&state, &claims.tenant_id, episode_id).await?;
+        if !can_modify_episode(&state, &claims.tenant_id, episode_id, &claims.uid).await? {
+            return Err(ApiError::Forbidden(
+                "cannot move scene to an episode you are not a member of".to_string(),
+            ));
+        }
     }
     let updated = apply_scene(existing, dto);
     let saved = state
@@ -635,6 +738,11 @@ pub async fn delete_scene(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_scene(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can delete this scene".to_string(),
+        ));
+    }
     if delete_scene_tree(&state, &claims.tenant_id, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -669,6 +777,11 @@ pub async fn create_take(
 ) -> Result<(StatusCode, Json<Take>)> {
     let claims = resolve_claims(&state, &headers).await?;
     require_scene(&state, &claims.tenant_id, &dto.scene_id).await?;
+    if !can_modify_scene(&state, &claims.tenant_id, &dto.scene_id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can create takes in this scene".to_string(),
+        ));
+    }
     if dto.take_number <= 0 {
         return Err(ApiError::BadRequest(
             "take_number must be a positive integer".to_string(),
@@ -721,6 +834,10 @@ pub async fn create_take(
             idempotency_key: dto.idempotency_key.as_deref(),
             model_id: take.model_id.as_deref(),
             prompt: take.prompt.as_deref(),
+            duration: take.duration.as_deref(),
+            res: take.res.as_deref(),
+            quality: take.quality.as_deref(),
+            owner_uid: &claims.uid,
         },
     )
     .await;
@@ -777,6 +894,11 @@ pub async fn delete_take(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_take(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can delete this take".to_string(),
+        ));
+    }
     if delete_take_tree(&state, &claims.tenant_id, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -801,6 +923,11 @@ pub async fn update_take(
     Json(dto): Json<TakeUpdate>,
 ) -> Result<Json<Take>> {
     let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_take(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can modify this take".to_string(),
+        ));
+    }
     let existing = state
         .repo
         .get_take(&claims.tenant_id, &id)
@@ -830,6 +957,11 @@ pub async fn prioritize_take(
     payload: Option<Json<PrioritizeRequest>>,
 ) -> Result<Json<Take>> {
     let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_take(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can prioritize this take".to_string(),
+        ));
+    }
     let mut take = state
         .repo
         .get_take(&claims.tenant_id, &id)

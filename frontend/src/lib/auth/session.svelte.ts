@@ -1,8 +1,19 @@
 import type { RtiApiClient, SessionResponse } from '../api/rti';
 
+function getInitialTenant(): string | null {
+  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined' && window.localStorage) {
+    try {
+      return window.localStorage.getItem('rti_selected_tenant_id');
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 export const sessionState = $state({
   data: null as SessionResponse | null,
-  selectedTenantId: null as string | null,
+  selectedTenantId: getInitialTenant(),
   loading: false,
   error: null as string | null,
 });
@@ -48,11 +59,19 @@ export async function fetchSession(apiClient: RtiApiClient) {
     const data = await apiClient.getSession();
     sessionState.data = data;
     
-    if (data.memberships.length === 1) {
-      sessionState.selectedTenantId = data.memberships[0].tenant_id;
-    } else if (data.memberships.length > 1) {
-      if (!data.memberships.find(m => m.tenant_id === sessionState.selectedTenantId)) {
-        sessionState.selectedTenantId = null;
+    const persisted = getInitialTenant();
+    if (data.memberships.length > 0) {
+      if (persisted && data.memberships.some(m => m.tenant_id === persisted)) {
+        sessionState.selectedTenantId = persisted;
+      } else if (sessionState.selectedTenantId && data.memberships.some(m => m.tenant_id === sessionState.selectedTenantId)) {
+        // Retain current valid selection
+      } else {
+        sessionState.selectedTenantId = data.memberships[0].tenant_id;
+      }
+      if (typeof window !== 'undefined' && window.localStorage && sessionState.selectedTenantId) {
+        try {
+          window.localStorage.setItem('rti_selected_tenant_id', sessionState.selectedTenantId);
+        } catch {}
       }
     } else {
       sessionState.selectedTenantId = null;
@@ -79,6 +98,11 @@ export async function bootstrapTenant(apiClient: RtiApiClient, name: string) {
 export function selectTenant(tenantId: string) {
   if (sessionState.data?.memberships.some(m => m.tenant_id === tenantId)) {
     sessionState.selectedTenantId = tenantId;
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        window.localStorage.setItem('rti_selected_tenant_id', tenantId);
+      } catch {}
+    }
   } else {
     throw new Error("Invalid tenant selection");
   }
@@ -89,5 +113,10 @@ export function clearSession() {
   sessionState.selectedTenantId = null;
   sessionState.error = null;
   sessionState.loading = false;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.removeItem('rti_selected_tenant_id');
+    } catch {}
+  }
   supporterState.reset();
 }

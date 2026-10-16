@@ -150,8 +150,8 @@ pub fn resolve_safe_path(base_dir: &Path, file_name: &str) -> Result<PathBuf, En
         return Err(EnclaveError::InvalidFilename);
     }
 
-    // Validate that the file is an allowed media type (or an in-progress .part file)
-    if !is_allowed_media_file(trimmed) && !trimmed.ends_with(".part") {
+    // Validate that the file is strictly an allowed media type
+    if !is_allowed_media_file(trimmed) {
         return Err(EnclaveError::DisallowedFileType);
     }
 

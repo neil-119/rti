@@ -328,39 +328,7 @@ pub async fn create_message(
     );
     let created = state.repo.create_runner_message(&message).await?;
     let persisted = if created {
-        // If this message signals job completion or failure, update the corresponding Take and Job
-        if message.kind == "job_complete" {
-            if let Some(take_id) = message.payload.get("take_id").and_then(|v| v.as_str()) {
-                if let Ok(Some(mut take)) = state.repo.get_take(&claims.tenant_id, take_id).await {
-                    take.status = crate::models::TakeStatus::Completed;
-                    take.job_status = Some(crate::models::JobStatus::Completed);
-                    if let Some(asset_id) = message.payload.get("asset_id").and_then(|v| v.as_str()) {
-                        take.image = Some(asset_id.to_string());
-                    }
-                    let _ = state.repo.update_take(&take).await;
-                }
-            }
-            if let Some(job_id) = message.payload.get("job_id").and_then(|v| v.as_str()) {
-                if let Ok(Some(mut job)) = state.repo.get_job(&claims.tenant_id, job_id).await {
-                    job.status = crate::models::JobStatus::Completed;
-                    let _ = state.repo.update_job(&job).await;
-                }
-            }
-        } else if message.kind == "job_failed" {
-            if let Some(take_id) = message.payload.get("take_id").and_then(|v| v.as_str()) {
-                if let Ok(Some(mut take)) = state.repo.get_take(&claims.tenant_id, take_id).await {
-                    take.status = crate::models::TakeStatus::Failed;
-                    take.job_status = Some(crate::models::JobStatus::Failed);
-                    let _ = state.repo.update_take(&take).await;
-                }
-            }
-            if let Some(job_id) = message.payload.get("job_id").and_then(|v| v.as_str()) {
-                if let Ok(Some(mut job)) = state.repo.get_job(&claims.tenant_id, job_id).await {
-                    job.status = crate::models::JobStatus::Failed;
-                    let _ = state.repo.update_job(&job).await;
-                }
-            }
-        }
+        handle_runner_message(&state, &claims.tenant_id, &runner_id, &message).await;
         message
     } else {
         state
@@ -379,6 +347,54 @@ pub async fn create_message(
             created,
         }),
     ))
+}
+
+async fn handle_runner_message(
+    state: &AppState,
+    tenant_id: &str,
+    runner_id: &str,
+    message: &RunnerMessage,
+) {
+    if message.kind == "job_complete" || message.kind == "job_failed" {
+        let is_complete = message.kind == "job_complete";
+        let Some(job_id) = message.payload.get("job_id").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let Ok(Some(mut job)) = state.repo.get_job(tenant_id, job_id).await else {
+            return;
+        };
+        if job.runner_id != runner_id {
+            return;
+        }
+        job.status = if is_complete {
+            crate::models::JobStatus::Completed
+        } else {
+            crate::models::JobStatus::Failed
+        };
+        job.updated_at = chrono::Utc::now();
+        let _ = state.repo.update_job(&job).await;
+
+        if let Some(take_id) = message.payload.get("take_id").and_then(|v| v.as_str()) {
+            if let Ok(Some(mut take)) = state.repo.get_take(tenant_id, take_id).await {
+                if take.job_id.as_deref() == Some(job_id) {
+                    if is_complete {
+                        take.status = crate::models::TakeStatus::Completed;
+                        take.job_status = Some(crate::models::JobStatus::Completed);
+                        if let Some(asset_id) =
+                            message.payload.get("asset_id").and_then(|v| v.as_str())
+                        {
+                            take.image = Some(asset_id.to_string());
+                        }
+                    } else {
+                        take.status = crate::models::TakeStatus::Failed;
+                        take.job_status = Some(crate::models::JobStatus::Failed);
+                    }
+                    take.updated_at = chrono::Utc::now();
+                    let _ = state.repo.update_take(&take).await;
+                }
+            }
+        }
+    }
 }
 
 const MAX_RUNNER_METADATA_LABEL_BYTES: usize = 128;

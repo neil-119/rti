@@ -65,10 +65,7 @@ impl WebRtcTransport {
         let api = APIBuilder::new().build();
         let config = RTCConfiguration {
             ice_servers: vec![RTCIceServer {
-                urls: vec![
-                    "stun:stun.cloudflare.com:3478".to_string(),
-                    "stun:stun.l.google.com:19302".to_string(),
-                ],
+                urls: vec!["stun:stun.cloudflare.com:3478".to_string()],
                 ..Default::default()
             }],
             ..Default::default()
@@ -432,14 +429,7 @@ impl DataChannelHandler {
                 // Format: .{id}.{uuid}.part so it remains hidden, non-colliding, and filtered from asset lists
                 let upload_token = uuid::Uuid::new_v4().simple();
                 let temp_name = format!(".{}.{}.part", id, upload_token);
-                let temp_path = match crate::enclave::resolve_safe_path(&self.assets_dir, &temp_name) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return HandlerResponse::Text(
-                            serde_json::json!({ "action": "error", "message": e.to_string() }).to_string(),
-                        );
-                    }
-                };
+                let temp_path = target_path.with_file_name(&temp_name);
 
                 match std::fs::OpenOptions::new()
                     .write(true)

@@ -317,6 +317,8 @@ pub struct Take {
     pub pos: Option<String>,
     pub duration: Option<String>,
     pub res: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
     #[serde(default)]
     pub priority: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -342,6 +344,8 @@ pub struct TakeCreate {
     pub duration: Option<String>,
     #[serde(default)]
     pub res: Option<String>,
+    #[serde(default)]
+    pub quality: Option<String>,
 }
 
 impl Take {
@@ -360,6 +364,7 @@ impl Take {
             pos: None,
             duration: dto.duration.clone(),
             res: dto.res.clone(),
+            quality: dto.quality.clone(),
             priority: dto.priority.unwrap_or(0),
             model_id: dto.model_id.clone(),
             prompt: dto.prompt.clone(),
@@ -876,6 +881,7 @@ pub struct TakeUpdate {
     pub pos: Option<String>,
     pub duration: Option<String>,
     pub res: Option<String>,
+    pub quality: Option<String>,
     pub priority: Option<u32>,
 }
 
@@ -885,6 +891,32 @@ pub const STARVATION_TIMEOUT_SECS: i64 = 1800; // 30 minutes
 /// Emergency starvation threshold in seconds: cold jobs waiting longer than 60 minutes
 /// preempt warm processing to prevent permanent lockout.
 pub const EMERGENCY_STARVATION_SECS: i64 = 3600; // 60 minutes
+
+pub fn apply_take(mut t: Take, u: TakeUpdate) -> Take {
+    if let Some(v) = u.status {
+        t.status = v;
+    }
+    if let Some(v) = u.image {
+        t.image = Some(v);
+    }
+    if let Some(v) = u.pos {
+        t.pos = Some(v);
+    }
+    if let Some(v) = u.duration {
+        t.duration = Some(v);
+    }
+    if let Some(v) = u.res {
+        t.res = Some(v);
+    }
+    if let Some(v) = u.quality {
+        t.quality = Some(v);
+    }
+    if let Some(v) = u.priority {
+        t.priority = v;
+    }
+    t.updated_at = now();
+    t
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunnerJobQueueItem {
@@ -996,28 +1028,6 @@ pub fn apply_scene(mut s: Scene, u: SceneUpdate) -> Scene {
     s
 }
 
-pub fn apply_take(mut t: Take, u: TakeUpdate) -> Take {
-    if let Some(v) = u.status {
-        t.status = v;
-    }
-    if let Some(v) = u.image {
-        t.image = Some(v);
-    }
-    if let Some(v) = u.pos {
-        t.pos = Some(v);
-    }
-    if let Some(v) = u.duration {
-        t.duration = Some(v);
-    }
-    if let Some(v) = u.res {
-        t.res = Some(v);
-    }
-    if let Some(v) = u.priority {
-        t.priority = v;
-    }
-    t.updated_at = now();
-    t
-}
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct RunnerUpdate {
@@ -1046,7 +1056,7 @@ pub fn apply_runner(mut r: Runner, u: RunnerUpdate) -> Result<Runner, crate::err
                 || !item
                     .model_id
                     .chars()
-                    .all(|c| c.is_alphanumeric() || c == '-')
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.')
             {
                 return Err(crate::error::ApiError::BadRequest(format!(
                     "invalid model_id: {}",

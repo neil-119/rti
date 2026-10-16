@@ -3,20 +3,72 @@
   import Tabs from './Tabs.svelte';
   import ModelPicker from './ModelPicker.svelte';
   import TakeRow from './TakeRow.svelte';
-  import { state, toggleContinuity, setTransition, promote, sceneFromScratch, sceneFromAssets, selectedModelName, prototype, createTake } from './state.svelte.ts';
+  import {
+    state as projectState,
+    toggleContinuity,
+    setTransition,
+    promote,
+    sceneFromScratch,
+    sceneFromAssets,
+    prototype,
+    createTake,
+    setTakeDuration,
+    setTakeRes,
+    setTakeQuality,
+    setTakeModel,
+  } from './state.svelte.ts';
   import { showProjectToast } from './toasts.svelte.ts';
 
   const transitions = ['Cut', 'Cross dissolve', 'Match cut', 'Fade to black', 'AI smooth bridge'];
+  const durations = [
+    { label: '3s (Quick Shot)', value: '0:03' },
+    { label: '5s (Standard Take)', value: '0:05' },
+    { label: '10s (Extended Sequence)', value: '0:10' },
+  ];
+  const resolutions = [
+    { label: '360p (Fast / Draft)', value: '360p' },
+    { label: '720p (HD 1280x720)', value: '720p' },
+    { label: '1080p (FHD 1920x1080)', value: '1080p' },
+  ];
+  const models = [
+    { id: 'minimax-h3', name: 'MiniMax H3 (Hailuo 3)' },
+    { id: 'wan-2.1', name: 'Wan 2.1 Video' },
+    { id: 'ltx-video', name: 'LTX Video' },
+  ];
+
   const currentScene = $derived(
-    state.scenes.find((scene) => scene.id === state.selectedSceneId) ?? state.scenes[0],
+    projectState.scenes.find((scene) => scene.id === projectState.selectedSceneId) ?? projectState.scenes[0],
   );
+
+  let customPrompt = $state('');
+  let isGeneratorOpen = $state(true);
+
+  function handleQuickPreview() {
+    createTake({
+      duration: projectState.takeGenSettings.duration,
+      res: '360p',
+      quality: 'preview',
+      modelId: projectState.takeGenSettings.modelId,
+      customPrompt: customPrompt || currentScene?.description,
+    });
+  }
+
+  function handleFullProduction() {
+    createTake({
+      duration: projectState.takeGenSettings.duration,
+      res: projectState.takeGenSettings.res,
+      quality: projectState.takeGenSettings.quality,
+      modelId: projectState.takeGenSettings.modelId,
+      customPrompt: customPrompt || currentScene?.description,
+    });
+  }
 </script>
 
 <div class="scene-top">
-  <div><h1>{currentScene?.name || 'Scene'} <span class="pill">In Progress</span></h1><div class="breadcrumbs"><span>Season {state.seasons[0]?.number || 1}</span><Icon name="chevron" size={12} /><span>Episode {state.episodes[0]?.number || 1}</span><Icon name="chevron" size={12} /><strong>{currentScene?.name || 'New Scene'}</strong></div></div>
+  <div><h1>{currentScene?.name || 'Scene'} <span class="pill">In Progress</span></h1><div class="breadcrumbs"><span>Season {projectState.seasons[0]?.number || 1}</span><Icon name="chevron" size={12} /><span>Episode {projectState.episodes[0]?.number || 1}</span><Icon name="chevron" size={12} /><strong>{currentScene?.name || 'New Scene'}</strong></div></div>
   <div class="scene-top-actions">
-    <span class="switch-wrap">Continue from previous scene <button class="switch {state.continueFromPrevious ? 'on' : ''}" onclick={toggleContinuity} aria-label="Continue from previous scene" aria-pressed={state.continueFromPrevious}><span></span></button></span>
-    <label class="switch-wrap">Transition <select class="transition-select" value={state.transition} onchange={(e) => setTransition((e.currentTarget as HTMLSelectElement).value)}>{#each transitions as t (t)}<option>{t}</option>{/each}</select></label>
+    <span class="switch-wrap">Continue from previous scene <button class="switch {projectState.continueFromPrevious ? 'on' : ''}" onclick={toggleContinuity} aria-label="Continue from previous scene" aria-pressed={projectState.continueFromPrevious}><span></span></button></span>
+    <label class="switch-wrap">Transition <select class="transition-select" value={projectState.transition} onchange={(e) => setTransition((e.currentTarget as HTMLSelectElement).value)}>{#each transitions as t (t)}<option>{t}</option>{/each}</select></label>
     <button class="button secondary" onclick={sceneFromScratch}>New Scene</button>
   </div>
 </div>
@@ -36,9 +88,113 @@
     <div class="form-actions"><button class="button secondary small" onclick={prototype}>Cancel</button><button class="button primary small" onclick={() => showProjectToast('Scene saved', 'Scene details and continuity settings were saved.')}><Icon name="check" size={14} /> Save Scene</button></div>
   </section>
   <section class="panel takes-panel">
-    <div class="takes-head"><h2>Takes for {currentScene?.name || 'Scene'} <span style="color:#747d96;font-size:10px">{state.takes.length} takes</span></h2><button class="button primary small" onclick={() => createTake()}><Icon name="magic" size={14} /> Generate Take</button></div>
-    <div class="take-list">{#each state.takes as take (take.id)}<TakeRow {take} />{/each}</div>
-    <div class="promotion-bar"><p>{state.promotedTake ? `Take ${state.promotedTake} is currently promoted for this scene.` : 'No take promoted yet.'}</p><div><button class="button primary small" onclick={promote}><Icon name="check" size={14} /> Promote Selected</button></div></div>
+    <div class="takes-head">
+      <div>
+        <h2>Takes for {currentScene?.name || 'Scene'}</h2>
+        <span style="color:#747d96;font-size:10px">{projectState.takes.length} takes recorded</span>
+      </div>
+      <button class="button secondary small" onclick={() => isGeneratorOpen = !isGeneratorOpen}>
+        <Icon name="magic" size={13} /> {isGeneratorOpen ? 'Collapse Controls' : 'Studio Generator'}
+      </button>
+    </div>
+
+    {#if isGeneratorOpen}
+      <div class="take-generator-suite">
+        <div class="gen-suite-top">
+          <span class="gen-suite-title"><Icon name="clapper" size={14} /> <strong>Take Generation Settings</strong></span>
+          <div class="quality-pills">
+            <button
+              class="quality-pill {projectState.takeGenSettings.quality === 'preview' ? 'active-preview' : ''}"
+              onclick={() => setTakeQuality('preview')}
+            >
+              ⚡ Preview (Fast / Low Quality)
+            </button>
+            <button
+              class="quality-pill {projectState.takeGenSettings.quality === 'production' ? 'active-prod' : ''}"
+              onclick={() => setTakeQuality('production')}
+            >
+              🎬 Production (High Quality)
+            </button>
+          </div>
+        </div>
+
+        <div class="gen-controls-grid">
+          <div class="gen-field">
+            <label for="gen-model">Model</label>
+            <select
+              id="gen-model"
+              class="gen-input"
+              value={projectState.takeGenSettings.modelId}
+              onchange={(e) => setTakeModel((e.currentTarget as HTMLSelectElement).value)}
+            >
+              {#each models as m (m.id)}
+                <option value={m.id}>{m.name}</option>
+              {/each}
+            </select>
+          </div>
+
+          <div class="gen-field">
+            <label for="gen-duration">Duration</label>
+            <select
+              id="gen-duration"
+              class="gen-input"
+              value={projectState.takeGenSettings.duration}
+              onchange={(e) => setTakeDuration((e.currentTarget as HTMLSelectElement).value)}
+            >
+              {#each durations as d (d.value)}
+                <option value={d.value}>{d.label}</option>
+              {/each}
+            </select>
+          </div>
+
+          <div class="gen-field">
+            <label for="gen-res">Resolution</label>
+            <select
+              id="gen-res"
+              class="gen-input"
+              value={projectState.takeGenSettings.res}
+              onchange={(e) => setTakeRes((e.currentTarget as HTMLSelectElement).value)}
+            >
+              {#each resolutions as r (r.value)}
+                <option value={r.value}>{r.label}</option>
+              {/each}
+            </select>
+          </div>
+        </div>
+
+        <div class="gen-field full-width">
+          <label for="gen-prompt">Generation Prompt (optional override)</label>
+          <textarea
+            id="gen-prompt"
+            class="gen-input"
+            rows="2"
+            placeholder={currentScene?.description || 'Cinematic shot prompt...'}
+            bind:value={customPrompt}
+          ></textarea>
+        </div>
+
+        <div class="gen-footer">
+          <div class="mode-info">
+            {#if projectState.takeGenSettings.quality === 'preview'}
+              <span class="info-tag preview">⚡ 4 Sampling Steps · 360p Draft · Low compute overhead</span>
+            {:else}
+              <span class="info-tag prod">🎬 16 Sampling Steps · {projectState.takeGenSettings.res} · Full precision neural video</span>
+            {/if}
+          </div>
+          <div class="gen-btns">
+            <button class="button secondary small" onclick={handleQuickPreview} title="Generate a rapid preview draft">
+              ⚡ Quick Preview
+            </button>
+            <button class="button primary small" onclick={handleFullProduction} title="Queue take with selected settings">
+              <Icon name="magic" size={14} /> Generate Take
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    <div class="take-list">{#each projectState.takes as take (take.id)}<TakeRow {take} />{/each}</div>
+    <div class="promotion-bar"><p>{projectState.promotedTake ? `Take ${projectState.promotedTake} is currently promoted for this scene.` : 'No take promoted yet.'}</p><div><button class="button primary small" onclick={promote}><Icon name="check" size={14} /> Promote Selected</button></div></div>
   </section>
 </div>
 <div class="scene-bottom">
@@ -51,7 +207,124 @@
   </section>
   <section class="panel bottom-card">
     <h3>Continuity & transition</h3>
-    <div class="transition-row"><label for="to-next-scene">To next scene</label><select id="to-next-scene" class="transition-select" value={state.transition} onchange={(e) => setTransition((e.currentTarget as HTMLSelectElement).value)}>{#each transitions as t (t)}<option>{t}</option>{/each}</select><ModelPicker id="transition" kind="transition" label="Transition model" /></div>
+    <div class="transition-row"><label for="to-next-scene">To next scene</label><select id="to-next-scene" class="transition-select" value={projectState.transition} onchange={(e) => setTransition((e.currentTarget as HTMLSelectElement).value)}>{#each transitions as t (t)}<option>{t}</option>{/each}</select><ModelPicker id="transition" kind="transition" label="Transition model" /></div>
     <p style="color:#7f879f;font-size:9px;line-height:1.5;margin:10px 0 0">Continuity and transition controls are UI-only prototype settings and are not sent to a runner.</p>
   </section>
 </div>
+
+<style>
+  .take-generator-suite {
+    background: rgba(15, 23, 42, 0.7);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 8px;
+    padding: 12px;
+    margin-bottom: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .gen-suite-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    padding-bottom: 8px;
+  }
+  .gen-suite-title {
+    font-size: 12px;
+    color: #e2e8f0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .quality-pills {
+    display: flex;
+    gap: 6px;
+  }
+  .quality-pill {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #94a3b8;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .quality-pill:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: #f8fafc;
+  }
+  .quality-pill.active-preview {
+    background: rgba(56, 189, 248, 0.2);
+    border-color: #38bdf8;
+    color: #38bdf8;
+    box-shadow: 0 0 10px rgba(56, 189, 248, 0.2);
+  }
+  .quality-pill.active-prod {
+    background: rgba(168, 85, 247, 0.2);
+    border-color: #c084fc;
+    color: #c084fc;
+    box-shadow: 0 0 10px rgba(168, 85, 247, 0.2);
+  }
+  .gen-controls-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+  .gen-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .gen-field.full-width {
+    width: 100%;
+  }
+  .gen-field label {
+    font-size: 10.5px;
+    color: #94a3b8;
+    font-weight: 600;
+  }
+  .gen-input {
+    background: #090d16;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 11.5px;
+    color: #f1f5f9;
+  }
+  .gen-input:focus {
+    outline: none;
+    border-color: #38bdf8;
+  }
+  .gen-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 4px;
+    flex-wrap: wrap;
+  }
+  .mode-info {
+    font-size: 10.5px;
+  }
+  .info-tag.preview {
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.1);
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+  .info-tag.prod {
+    color: #c084fc;
+    background: rgba(168, 85, 247, 0.1);
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+  .gen-btns {
+    display: flex;
+    gap: 8px;
+  }
+</style>
