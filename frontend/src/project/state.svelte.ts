@@ -30,9 +30,12 @@ export const state = $state({
     duration: '0:05',
     res: '720p',
     quality: 'production' as 'preview' | 'production',
-    modelId: 'minimax-h3',
-    quant: 'int8',
+    modelId: 'wan-2.1',
+    quant: 'fp16',
     prompt: '',
+    intentMode: 't2v' as 't2v' | 'continuation' | 'reference',
+    selectedReferenceAssetId: null as string | null,
+    firstFrame: null as string | null,
   },
   seasons: [] as Season[],
   episodes: [] as Episode[],
@@ -47,6 +50,50 @@ export interface CreateTakeOptions {
   quality?: 'preview' | 'production';
   modelId?: string;
   quant?: string;
+  intentMode?: 't2v' | 'continuation' | 'reference';
+  firstFrame?: string | null;
+  references?: string[];
+}
+
+export function getPreviousScene(): Scene | null {
+  if (!state.selectedSceneId || state.scenes.length <= 1) return null;
+  const currIdx = state.scenes.findIndex((s) => s.id === state.selectedSceneId);
+  if (currIdx > 0) {
+    return state.scenes[currIdx - 1];
+  }
+  return null;
+}
+
+export function setTakeIntent(mode: 't2v' | 'continuation' | 'reference'): void {
+  state.takeGenSettings.intentMode = mode;
+  if (mode === 'continuation') {
+    state.continueFromPrevious = true;
+    if (state.takeGenSettings.modelId === 'auto-video' || !['wan-2.1', 'ltx-video', 'minimax-h3'].includes(state.takeGenSettings.modelId)) {
+      setTakeModel('wan-2.1');
+      setTakeQuant('fp16');
+    }
+    const prevScene = getPreviousScene();
+    if (prevScene) {
+      showProjectToast('Scene Continuation Mode', `Continuing from Scene ${prevScene.number}: "${prevScene.name}". Model set to ${state.takeGenSettings.modelId.toUpperCase()}.`);
+    } else {
+      showProjectToast('Scene 1 Active', 'First scene in episode. Generating new opening sequence.');
+    }
+  } else if (mode === 'reference') {
+    state.continueFromPrevious = false;
+    if (!['wan-2.1', 'ltx-video'].includes(state.takeGenSettings.modelId)) {
+      setTakeModel('wan-2.1');
+      setTakeQuant('fp16');
+    }
+    showProjectToast('Reference Guidance Active', `Model routed to ${state.takeGenSettings.modelId.toUpperCase()} with visual cross-attention.`);
+  } else {
+    state.continueFromPrevious = false;
+    showProjectToast('Fresh Scene Mode', 'Text-to-Video generation from description.');
+  }
+}
+
+export function setTakeReference(assetId: string | null): void {
+  state.takeGenSettings.selectedReferenceAssetId = assetId;
+  showProjectToast('Reference Image Attached', assetId ? `Selected ${assetId} for character/style conditioning.` : 'Reference cleared.');
 }
 
 export function setTakeDuration(d: string): void {
@@ -64,6 +111,14 @@ export function setTakeQuality(q: 'preview' | 'production'): void {
 export function setTakeModel(m: string): void {
   state.takeGenSettings.modelId = m;
   state.modelState.takes = m;
+  // Set default quantization for chosen model
+  if (m === 'ltx-video') {
+    state.takeGenSettings.quant = 'bf16';
+  } else if (m === 'wan-2.1') {
+    state.takeGenSettings.quant = 'fp16';
+  } else if (m === 'minimax-h3') {
+    state.takeGenSettings.quant = 'int8';
+  }
 }
 
 export function setTakeQuant(q: string): void {
@@ -80,13 +135,28 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
     const sceneId = state.selectedSceneId ?? state.scenes[0]?.id;
     if (!sceneId) throw new Error('No scene');
     const api = createRtiApiClient();
-    const modelId = options.modelId || state.takeGenSettings.modelId || state.modelState.takes || 'minimax-h3';
+    const modelId = options.modelId || state.takeGenSettings.modelId || state.modelState.takes || 'wan-2.1';
     const currentScene = state.scenes.find((s) => s.id === sceneId);
     const prompt = options.customPrompt || state.takeGenSettings.prompt || currentScene?.description || 'Cinematic shot';
     const duration = options.duration || state.takeGenSettings.duration || '0:05';
     const res = options.res || state.takeGenSettings.res || '720p';
     const quality = options.quality || state.takeGenSettings.quality || 'production';
-    const quant = options.quant || state.takeGenSettings.quant || 'int8';
+    const quant = options.quant || state.takeGenSettings.quant || 'fp16';
+
+    const intentMode = options.intentMode || state.takeGenSettings.intentMode || (state.continueFromPrevious ? 'continuation' : 't2v');
+    let firstFrame = options.firstFrame ?? state.takeGenSettings.firstFrame;
+    let references = options.references ?? [];
+
+    if (intentMode === 'continuation') {
+      const prevScene = getPreviousScene();
+      if (prevScene) {
+        firstFrame = firstFrame || prevScene.image || '/assets/scifi-city.png';
+      }
+    } else if (intentMode === 'reference') {
+      if (state.takeGenSettings.selectedReferenceAssetId) {
+        references = [state.takeGenSettings.selectedReferenceAssetId];
+      }
+    }
 
     const newTake = await api.createTake({
       scene_id: sceneId,
@@ -97,13 +167,17 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
       res,
       quality,
       quant,
+      first_frame: firstFrame || undefined,
+      references: references.length > 0 ? references : undefined,
+      continuation: intentMode === 'continuation',
       idempotency_key: crypto.randomUUID()
     });
     state.takes = [...state.takes, newTake];
     const qualityBadge = quality === 'preview' ? '⚡ PREVIEW' : '🎬 PRODUCTION';
+    const modeBadge = intentMode === 'continuation' ? ' · 🔄 Continuation' : intentMode === 'reference' ? ' · 🎨 Reference' : '';
     showProjectToast(
       `${qualityBadge} Generation Started`,
-      `Queued Take ${newTake.take_number} (${duration}, ${res}, ${quant.toUpperCase()}) with ${modelId.toUpperCase()}.`,
+      `Queued Take ${newTake.take_number} (${duration}, ${res}, ${quant.toUpperCase()}${modeBadge}) with ${modelId.toUpperCase()}.`,
     );
 
     // Poll for completion
@@ -280,12 +354,11 @@ export function promote(): void {
 
 export function toggleContinuity(): void {
   state.continueFromPrevious = !state.continueFromPrevious;
-  showProjectToast(
-    'Continuity updated',
-    state.continueFromPrevious
-      ? 'Continuity is enabled in this UI prototype; the setting is not sent to a runner yet.'
-      : 'Continuity is disabled in this UI prototype.',
-  );
+  if (state.continueFromPrevious) {
+    setTakeIntent('continuation');
+  } else {
+    setTakeIntent('t2v');
+  }
 }
 
 export function sceneFromAssets(): void {

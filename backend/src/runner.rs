@@ -97,6 +97,10 @@ pub struct TakeJobParams<'a> {
     pub duration: Option<&'a str>,
     pub res: Option<&'a str>,
     pub quality: Option<&'a str>,
+    pub quant: Option<&'a str>,
+    pub first_frame: Option<&'a str>,
+    pub references: Option<&'a [String]>,
+    pub continuation: Option<bool>,
     pub owner_uid: &'a str,
 }
 
@@ -141,7 +145,7 @@ pub async fn queue_take_job(
             (duration_sec * 24.0).round().max(24.0) as usize
         };
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "take_id": p.take_id,
             "scene_id": p.scene_id,
             "take_number": p.take_number,
@@ -155,6 +159,20 @@ pub async fn queue_take_job(
             "guidance_scale": guidance_scale,
             "num_frames": num_frames,
         });
+
+        if let Some(q) = p.quant {
+            payload["quant"] = serde_json::json!(q);
+        }
+        if let Some(ff) = p.first_frame {
+            payload["first_frame"] = serde_json::json!(ff);
+        }
+        if let Some(refs) = p.references {
+            payload["references"] = serde_json::json!(refs);
+        }
+        if let Some(c) = p.continuation {
+            payload["continuation"] = serde_json::json!(c);
+        }
+
         let mut j = Job::new(
             p.tenant_id,
             p.runner_id,

@@ -837,6 +837,10 @@ pub async fn create_take(
             duration: take.duration.as_deref(),
             res: take.res.as_deref(),
             quality: take.quality.as_deref(),
+            quant: dto.quant.as_deref(),
+            first_frame: dto.first_frame.as_deref(),
+            references: dto.references.as_deref(),
+            continuation: dto.continuation,
             owner_uid: &claims.uid,
         },
     )

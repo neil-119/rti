@@ -185,50 +185,126 @@ pub async fn process_job(
             }
         };
 
-        if let Ok(pipeline) = crate::inference::minimax_h3::MiniMaxH3Pipeline::new_with_lock(
-            crate::inference::minimax_h3::MiniMaxH3Config::default(),
-            manifest,
-            candle_core::Device::Cpu,
-            false,
-        ) {
-            let req = crate::inference::GenerationRequest {
-                prompt: prompt.to_string(),
-                negative_prompt: None,
-                seed: None,
-                num_frames: Some(num_frames),
-                width: Some(width),
-                height: Some(height),
-                steps: Some(steps),
-                guidance_scale: Some(guidance_scale),
-            };
+        let first_frame = job
+            .payload
+            .get("first_frame")
+            .and_then(|v| v.as_str())
+            .map(|s| {
+                let p = std::path::PathBuf::from(s);
+                if p.is_absolute() && p.exists() {
+                    s.to_string()
+                } else {
+                    let in_enclave = enclave_dir.join(s);
+                    if in_enclave.exists() {
+                        in_enclave.to_string_lossy().to_string()
+                    } else {
+                        s.to_string()
+                    }
+                }
+            });
 
-            match pipeline.generate_to_file(&req, &enclave_dir) {
-                Ok(gen_res) => {
-                    let msg = RunnerMessageRequest {
-                        client_message_id: format!("done-{}", job.id),
-                        kind: "job_complete".to_string(),
-                        payload: serde_json::json!({
-                            "job_id": job.id,
-                            "take_id": take_id,
-                            "asset_id": gen_res.asset_filename,
-                            "status": "completed",
-                        }),
-                    };
-                    let _ = post_metadata(plane, msg).await;
+        let reference_frames: Vec<String> = job
+            .payload
+            .get("references")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let continuation = job
+            .payload
+            .get("continuation")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(first_frame.is_some());
+
+        let req = crate::inference::GenerationRequest {
+            prompt: prompt.to_string(),
+            negative_prompt: None,
+            seed: None,
+            num_frames: Some(num_frames),
+            width: Some(width),
+            height: Some(height),
+            steps: Some(steps),
+            guidance_scale: Some(guidance_scale),
+            first_frame,
+            reference_frames,
+            continuation,
+        };
+
+        let gen_result = match model_id {
+            "wan-2.1" => {
+                if let Ok(pipeline) = crate::inference::wan2_1::Wan2_1Pipeline::new_with_lock(
+                    crate::inference::wan2_1::Wan2_1Config::default(),
+                    manifest,
+                    candle_core::Device::Cpu,
+                    false,
+                ) {
+                    pipeline.generate_to_file(&req, &enclave_dir)
+                } else {
+                    Err(crate::inference::InferenceError::Config(
+                        "Failed to initialize Wan 2.1 pipeline".into(),
+                    ))
                 }
-                Err(e) => {
-                    let msg = RunnerMessageRequest {
-                        client_message_id: format!("fail-{}", job.id),
-                        kind: "job_failed".to_string(),
-                        payload: serde_json::json!({
-                            "job_id": job.id,
-                            "take_id": take_id,
-                            "status": "failed",
-                            "error": e.to_string(),
-                        }),
-                    };
-                    let _ = post_metadata(plane, msg).await;
+            }
+            "ltx-video" => {
+                if let Ok(pipeline) = crate::inference::ltx_video::LtxVideoPipeline::new_with_lock(
+                    crate::inference::ltx_video::LtxVideoConfig::default(),
+                    manifest,
+                    candle_core::Device::Cpu,
+                    false,
+                ) {
+                    pipeline.generate_to_file(&req, &enclave_dir)
+                } else {
+                    Err(crate::inference::InferenceError::Config(
+                        "Failed to initialize LTX-Video pipeline".into(),
+                    ))
                 }
+            }
+            _ => {
+                if let Ok(pipeline) = crate::inference::minimax_h3::MiniMaxH3Pipeline::new_with_lock(
+                    crate::inference::minimax_h3::MiniMaxH3Config::default(),
+                    manifest,
+                    candle_core::Device::Cpu,
+                    false,
+                ) {
+                    pipeline.generate_to_file(&req, &enclave_dir)
+                } else {
+                    Err(crate::inference::InferenceError::Config(
+                        "Failed to initialize MiniMax H3 pipeline".into(),
+                    ))
+                }
+            }
+        };
+
+        match gen_result {
+            Ok(gen_res) => {
+                let msg = RunnerMessageRequest {
+                    client_message_id: format!("done-{}", job.id),
+                    kind: "job_complete".to_string(),
+                    payload: serde_json::json!({
+                        "job_id": job.id,
+                        "take_id": take_id,
+                        "asset_id": gen_res.asset_filename,
+                        "status": "completed",
+                    }),
+                };
+                let _ = post_metadata(plane, msg).await;
+            }
+            Err(e) => {
+                let msg = RunnerMessageRequest {
+                    client_message_id: format!("fail-{}", job.id),
+                    kind: "job_failed".to_string(),
+                    payload: serde_json::json!({
+                        "job_id": job.id,
+                        "take_id": take_id,
+                        "status": "failed",
+                        "error": e.to_string(),
+                    }),
+                };
+                let _ = post_metadata(plane, msg).await;
             }
         }
     }

@@ -1,4 +1,6 @@
+pub mod ltx_video;
 pub mod minimax_h3;
+pub mod wan2_1;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -38,7 +40,7 @@ pub enum Modality {
 // Modality-specific Request & Response Payloads
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GenerationRequest {
     pub prompt: String,
     pub negative_prompt: Option<String>,
@@ -48,6 +50,26 @@ pub struct GenerationRequest {
     pub height: Option<usize>,
     pub steps: Option<usize>,
     pub guidance_scale: Option<f64>,
+    /// Optional first frame for scene continuation / image-to-video (path or asset id)
+    #[serde(default)]
+    pub first_frame: Option<String>,
+    /// Optional reference frames for character / style conditioning
+    #[serde(default)]
+    pub reference_frames: Vec<String>,
+    /// Whether this generation is continuing from a previous scene
+    #[serde(default)]
+    pub continuation: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelCapabilities {
+    pub model_id: String,
+    pub display_name: String,
+    pub supports_first_frame: bool,
+    pub supports_references: bool,
+    pub default_quant: String,
+    pub available_quants: Vec<String>,
+    pub default_resolution: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

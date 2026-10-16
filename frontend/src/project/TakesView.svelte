@@ -17,7 +17,11 @@
     setTakeQuality,
     setTakeModel,
     setTakeQuant,
+    setTakeIntent,
+    setTakeReference,
+    getPreviousScene,
   } from './state.svelte.ts';
+  import { localAssets } from './data.ts';
   import { showProjectToast } from './toasts.svelte.ts';
 
   const transitions = ['Cut', 'Cross dissolve', 'Match cut', 'Fade to black', 'AI smooth bridge'];
@@ -32,9 +36,9 @@
     { label: '1080p (FHD 1920x1080)', value: '1080p' },
   ];
   const models = [
-    { id: 'minimax-h3', name: 'MiniMax H3 (Hailuo 3)' },
-    { id: 'wan-2.1', name: 'Wan 2.1 Video' },
-    { id: 'ltx-video', name: 'LTX Video' },
+    { id: 'wan-2.1', name: 'Wan 2.1 Video (1.3B)', badge: '⚡ I2V · 🎨 Refs · FP16' },
+    { id: 'ltx-video', name: 'LTX Video (2B)', badge: '⚡ I2V · 🎨 Refs · BF16' },
+    { id: 'minimax-h3', name: 'MiniMax H3 (Hailuo 3)', badge: '⚡ I2V · INT8' },
   ];
   const quants = [
     { id: 'int8', label: 'INT8 Quant (Optimal VRAM)' },
@@ -46,6 +50,7 @@
   const currentScene = $derived(
     projectState.scenes.find((scene) => scene.id === projectState.selectedSceneId) ?? projectState.scenes[0],
   );
+  const previousScene = $derived(getPreviousScene());
 
   let customPrompt = $state('');
   let isGeneratorOpen = $state(true);
@@ -127,6 +132,79 @@
           </div>
         </div>
 
+        <div class="intent-bar">
+          <span class="intent-title">Creative Intent:</span>
+          <div class="intent-pills">
+            <button
+              type="button"
+              class="intent-pill {projectState.takeGenSettings.intentMode === 't2v' ? 'active-intent' : ''}"
+              onclick={() => setTakeIntent('t2v')}
+            >
+              ⚡ Fresh Scene (T2V)
+            </button>
+            <button
+              type="button"
+              class="intent-pill {projectState.takeGenSettings.intentMode === 'continuation' ? 'active-intent' : ''}"
+              onclick={() => setTakeIntent('continuation')}
+            >
+              🔄 Continue Previous Scene (I2V)
+            </button>
+            <button
+              type="button"
+              class="intent-pill {projectState.takeGenSettings.intentMode === 'reference' ? 'active-intent' : ''}"
+              onclick={() => setTakeIntent('reference')}
+            >
+              🎨 Reference Guided
+            </button>
+          </div>
+        </div>
+
+        {#if projectState.takeGenSettings.intentMode === 'continuation'}
+          <div class="continuation-card">
+            <div class="continuation-meta">
+              <span class="continuation-badge"><Icon name="clapper" size={12} /> Scene Continuation Active</span>
+              <span class="continuation-title">Continuing from Scene {previousScene ? previousScene.number : 1}: {previousScene ? previousScene.name : 'Sequence Start'}</span>
+              <p class="continuation-desc">
+                The final frame of Scene {previousScene ? previousScene.number : 1} is piped into the Candle DiT pipeline as frame 0 ($t=0$). Motion evolves smoothly from the previous scene's composition.
+              </p>
+              <span class="model-auto-tag">
+                <Icon name="check" size={12} /> Auto-routed to <strong>{projectState.takeGenSettings.modelId.toUpperCase()}</strong> (First-Frame I2V conditioning)
+              </span>
+            </div>
+            {#if previousScene?.image}
+              <div class="continuation-thumb">
+                <img src={previousScene.image} alt="Scene start frame" />
+                <span class="thumb-tag">Frame 0 Anchor</span>
+              </div>
+            {/if}
+          </div>
+        {:else if projectState.takeGenSettings.intentMode === 'reference'}
+          <div class="reference-card">
+            <div class="ref-top">
+              <span class="continuation-badge">🎨 Visual Reference Conditioning</span>
+              <p class="ref-desc">Select an image from your model library / runner assets. The model conditions cross-attention on this anchor:</p>
+            </div>
+            <div class="ref-grid">
+              {#each localAssets as asset (asset.id)}
+                <button
+                  type="button"
+                  class="ref-item {projectState.takeGenSettings.selectedReferenceAssetId === asset.id ? 'selected' : ''}"
+                  onclick={() => setTakeReference(projectState.takeGenSettings.selectedReferenceAssetId === asset.id ? null : asset.id)}
+                >
+                  <img src={asset.image} alt={asset.name} />
+                  <div class="ref-item-info">
+                    <span class="name">{asset.name}</span>
+                    <span class="loc">{asset.location}</span>
+                  </div>
+                  {#if projectState.takeGenSettings.selectedReferenceAssetId === asset.id}
+                    <span class="ref-check"><Icon name="check" size={12} /></span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
         <div class="gen-controls-grid">
           <div class="gen-field">
             <label for="gen-model">Model</label>
@@ -137,7 +215,7 @@
               onchange={(e) => setTakeModel((e.currentTarget as HTMLSelectElement).value)}
             >
               {#each models as m (m.id)}
-                <option value={m.id}>{m.name}</option>
+                <option value={m.id}>{m.name} ({m.badge})</option>
               {/each}
             </select>
           </div>
@@ -349,5 +427,183 @@
   .gen-btns {
     display: flex;
     gap: 8px;
+  }
+  .intent-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 10px;
+    background: rgba(0, 0, 0, 0.35);
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.05);
+  }
+  .intent-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: #94a3b8;
+    white-space: nowrap;
+  }
+  .intent-pills {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .intent-pill {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #cbd5e1;
+    font-size: 10.5px;
+    padding: 4px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .intent-pill:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: #f8fafc;
+  }
+  .intent-pill.active-intent {
+    background: rgba(56, 189, 248, 0.2);
+    border-color: #38bdf8;
+    color: #38bdf8;
+    font-weight: 600;
+  }
+  .continuation-card {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 14px;
+    background: linear-gradient(135deg, rgba(30, 41, 59, 0.7), rgba(15, 23, 42, 0.8));
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    border-radius: 6px;
+    padding: 10px 12px;
+  }
+  .continuation-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .continuation-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 9.5px;
+    text-transform: uppercase;
+    font-weight: 700;
+    color: #38bdf8;
+    letter-spacing: 0.5px;
+  }
+  .continuation-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #f1f5f9;
+  }
+  .continuation-desc {
+    font-size: 10.5px;
+    color: #94a3b8;
+    margin: 2px 0 0;
+    line-height: 1.4;
+  }
+  .model-auto-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    color: #4ade80;
+    margin-top: 2px;
+  }
+  .continuation-thumb {
+    position: relative;
+    width: 80px;
+    height: 50px;
+    border-radius: 4px;
+    overflow: hidden;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    flex-shrink: 0;
+  }
+  .continuation-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .thumb-tag {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    background: rgba(0, 0, 0, 0.75);
+    color: #38bdf8;
+    font-size: 8px;
+    text-align: center;
+    padding: 1px 0;
+  }
+  .reference-card {
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(168, 85, 247, 0.3);
+    border-radius: 6px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ref-desc {
+    font-size: 10.5px;
+    color: #94a3b8;
+    margin: 2px 0 0;
+  }
+  .ref-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+    gap: 8px;
+  }
+  .ref-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 4px;
+    padding: 4px 6px;
+    cursor: pointer;
+    text-align: left;
+    transition: all 0.15s ease;
+    position: relative;
+  }
+  .ref-item:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .ref-item.selected {
+    background: rgba(168, 85, 247, 0.15);
+    border-color: #c084fc;
+  }
+  .ref-item img {
+    width: 28px;
+    height: 28px;
+    border-radius: 3px;
+    object-fit: cover;
+    flex-shrink: 0;
+  }
+  .ref-item-info {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .ref-item-info .name {
+    font-size: 10px;
+    font-weight: 600;
+    color: #f1f5f9;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ref-item-info .loc {
+    font-size: 8.5px;
+    color: #64748b;
+  }
+  .ref-check {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    color: #c084fc;
   }
 </style>

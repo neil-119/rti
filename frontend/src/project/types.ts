@@ -46,4 +46,7 @@ export interface ModelDescriptor {
   licenseStatus?: string;
   sizeEstimate?: string;
   readinessState: ModelReadinessState;
+  supportsFirstFrame?: boolean;
+  supportsReferences?: boolean;
+  recommendedFor?: ('t2v' | 'continuation' | 'reference')[];
 }

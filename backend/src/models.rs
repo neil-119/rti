@@ -346,6 +346,14 @@ pub struct TakeCreate {
     pub res: Option<String>,
     #[serde(default)]
     pub quality: Option<String>,
+    #[serde(default)]
+    pub quant: Option<String>,
+    #[serde(default)]
+    pub first_frame: Option<String>,
+    #[serde(default)]
+    pub references: Option<Vec<String>>,
+    #[serde(default)]
+    pub continuation: Option<bool>,
 }
 
 impl Take {

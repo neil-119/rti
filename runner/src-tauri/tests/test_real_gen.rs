@@ -43,6 +43,7 @@ fn test_real_minimax_h3_generation() {
         height: Some(360),
         steps: Some(4),
         guidance_scale: Some(7.5),
+        ..Default::default()
     };
 
     let res = pipeline

@@ -16,8 +16,10 @@ export const modelCatalog: Record<ModelKind, ModelDescriptor[]> = {
     { provider: 'Cloud', modelId: 'board-cloud', displayName: 'Premium Storyboard', capabilityTags: ['Cloud credits'], readinessState: 'future-download' },
   ],
   video: [
-    { provider: 'MiniMax', modelId: 'minimax-h3', displayName: 'MiniMax H3 (Hailuo 3)', capabilityTags: ['SafeTensors', 'Local RTX 5090', 'DiT'], readinessState: 'installed', runtimeRequirements: 'INT8 Quant · 19.5 GB VRAM' },
-    { provider: 'RTI', modelId: 'auto-video', displayName: 'RTI Auto — Video', capabilityTags: ['Best compatible local recipe'], readinessState: 'installed' },
+    { provider: 'Wan', modelId: 'wan-2.1', displayName: 'Wan 2.1 Video (1.3B)', capabilityTags: ['SafeTensors', 'Native I2V', 'References', 'FP16/BF16'], readinessState: 'installed', runtimeRequirements: 'FP16 · 1.3B DiT + VAE', supportsFirstFrame: true, supportsReferences: true, recommendedFor: ['t2v', 'continuation', 'reference'] },
+    { provider: 'Lightricks', modelId: 'ltx-video', displayName: 'LTX-Video (2B)', capabilityTags: ['SafeTensors', 'Fast 3D DiT', 'First-Frame I2V', 'References'], readinessState: 'installed', runtimeRequirements: 'BF16 · 2B DiT + Causal VAE', supportsFirstFrame: true, supportsReferences: true, recommendedFor: ['t2v', 'continuation', 'reference'] },
+    { provider: 'MiniMax', modelId: 'minimax-h3', displayName: 'MiniMax H3 (Hailuo 3)', capabilityTags: ['SafeTensors', 'Cinematic DiT', 'Continuation', 'INT8/FP8/FP16'], readinessState: 'installed', runtimeRequirements: 'INT8 Quant · 19.5 GB VRAM', supportsFirstFrame: true, supportsReferences: false, recommendedFor: ['t2v', 'continuation'] },
+    { provider: 'RTI', modelId: 'auto-video', displayName: 'RTI Auto — Video', capabilityTags: ['Auto-Intent Routing', 'Best compatible local recipe'], readinessState: 'installed', supportsFirstFrame: true, supportsReferences: true, recommendedFor: ['t2v', 'continuation', 'reference'] },
     { provider: 'RTI', modelId: 'video-fast', displayName: 'Local Video — Fast', capabilityTags: ['Lower latency'], readinessState: 'installed' },
     { provider: 'RTI', modelId: 'video-quality', displayName: 'Local Video — Quality', capabilityTags: ['Best local quality'], readinessState: 'future-download' },
     { provider: 'Cloud', modelId: 'video-cloud', displayName: 'Premium Video', capabilityTags: ['Cloud credits'], readinessState: 'unsupported' },

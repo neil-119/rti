@@ -50,6 +50,7 @@ fn test_minimax_h3_live_quant_and_generation() {
         height: Some(360),
         steps: Some(4),
         guidance_scale: Some(7.5),
+        ..Default::default()
     };
 
     let result = pipeline

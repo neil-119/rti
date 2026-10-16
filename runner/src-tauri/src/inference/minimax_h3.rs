@@ -391,6 +391,46 @@ impl MiniMaxH3Pipeline {
         })
     }
 
+    fn extract_first_frame_rgb(
+        input_path: &std::path::Path,
+        width: usize,
+        height: usize,
+    ) -> Result<Vec<u8>, InferenceError> {
+        let temp_raw = std::env::temp_dir().join(format!("mm_frame_{}.raw", uuid::Uuid::new_v4()));
+        let output = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-i",
+                input_path.to_str().unwrap_or(""),
+                "-vframes",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                &format!("{}x{}", width, height),
+                temp_raw.to_str().unwrap_or(""),
+            ])
+            .output();
+
+        match output {
+            Ok(res) if res.status.success() && temp_raw.exists() => {
+                let bytes = std::fs::read(&temp_raw)?;
+                let _ = std::fs::remove_file(&temp_raw);
+                if bytes.len() == width * height * 3 {
+                    Ok(bytes)
+                } else {
+                    Err(InferenceError::Config("Invalid frame byte length".into()))
+                }
+            }
+            _ => {
+                let _ = std::fs::remove_file(&temp_raw);
+                Err(InferenceError::Config("Failed to extract frame".into()))
+            }
+        }
+    }
+
     /// Generates video and writes an actual MP4 file to `output_dir`.
     /// Strictly respects `execution_locked` to prevent execution without approval.
     pub fn generate_to_file(
@@ -439,7 +479,7 @@ impl MiniMaxH3Pipeline {
         };
 
         // Initialize temporally-coherent structured latent tensor [T, 24, lat_h, lat_w]
-        let init_vals = build_structured_latent_prior(
+        let mut init_vals = build_structured_latent_prior(
             &req.prompt,
             prompt_seed,
             num_frames,
@@ -447,6 +487,34 @@ impl MiniMaxH3Pipeline {
             lat_h,
             lat_w,
         );
+
+        // If first frame is provided (continuation), inject into frame 0
+        if let Some(ref first_frame_path) = req.first_frame {
+            let p = std::path::PathBuf::from(first_frame_path);
+            if p.exists() {
+                if let Ok(frame_rgb) = Self::extract_first_frame_rgb(&p, width, height) {
+                    let scale_x = width as f32 / lat_w as f32;
+                    let scale_y = height as f32 / lat_h as f32;
+                    for c in 0..lat_c {
+                        for y in 0..lat_h {
+                            for x in 0..lat_w {
+                                let orig_x = ((x as f32 * scale_x) as usize).min(width - 1);
+                                let orig_y = ((y as f32 * scale_y) as usize).min(height - 1);
+                                let px_idx = (orig_y * width + orig_x) * 3;
+                                let r = (frame_rgb[px_idx] as f32 / 127.5) - 1.0;
+                                let g = (frame_rgb[px_idx + 1] as f32 / 127.5) - 1.0;
+                                let b = (frame_rgb[px_idx + 2] as f32 / 127.5) - 1.0;
+                                let base_val = (r + g + b) / 3.0;
+                                let channel_bias = ((c as f32 * 0.785).sin()) * 0.25;
+                                let idx = (0 * lat_c + c) * lat_h * lat_w + y * lat_w + x;
+                                init_vals[idx] = base_val + channel_bias;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut current_latents = Tensor::from_vec(
             init_vals,
             (num_frames, lat_c, lat_h, lat_w),
@@ -1447,6 +1515,7 @@ mod tests {
             height: Some(720),
             steps: Some(25),
             guidance_scale: Some(7.5),
+            ..Default::default()
         };
 
         // Must reject execution because execution_locked is true
@@ -1511,6 +1580,7 @@ mod tests {
             height: Some(240),
             steps: Some(5),
             guidance_scale: None,
+            ..Default::default()
         };
 
         // When locked, file generation is rejected
