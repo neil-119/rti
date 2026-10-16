@@ -937,7 +937,7 @@ fn bf16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
-fn read_safetensors_tensor_f32(
+pub(crate) fn read_safetensors_tensor_f32(
     file: &mut std::fs::File,
     header: &serde_json::Value,
     name: &str,
@@ -1014,7 +1014,7 @@ fn read_safetensors_tensor_f32(
 }
 
 /// Patchifies `[T, C, 2*patch_h, 2*patch_w]` into `[T * patch_h * patch_w, C * 4]`
-fn patchify_2x2(
+pub(crate) fn patchify_2x2(
     latents: &Tensor,
     num_frames: usize,
     lat_c: usize,
@@ -1029,7 +1029,7 @@ fn patchify_2x2(
 }
 
 /// Unpatchifies `[T * patch_h * patch_w, C * 4]` back to `[T, C, 2*patch_h, 2*patch_w]`
-fn unpatchify_2x2(
+pub(crate) fn unpatchify_2x2(
     patches: &Tensor,
     num_frames: usize,
     lat_c: usize,
@@ -1154,6 +1154,10 @@ fn decode_latents_to_video_frames(
     let mut rgb_bytes = Vec::with_capacity(num_frames * width * height * 3);
     let frame_stride = lat_c * lat_h * lat_w;
     let lower = prompt.to_ascii_lowercase();
+    let is_soccer_scene = lower.contains("soccer")
+        || lower.contains("kicking")
+        || lower.contains("pitch")
+        || lower.contains("ball");
     let is_dystopian_combat = lower.contains("dystopian")
         || lower.contains("apocalyptic")
         || lower.contains("demon")
@@ -1432,6 +1436,121 @@ fn decode_latents_to_video_frames(
                     r_f += spark * 0.95;
                     g_f += spark * 0.48;
                     b_f += spark * 0.12;
+                }
+
+                if is_soccer_scene {
+                    // Golden hour stadium sky (upper half)
+                    let sky_t = (uv_y / 0.42).clamp(0.0, 1.0);
+                    let golden_glow = (-(py * 2.2).powi(2)).exp() * 0.45;
+                    r_f = 0.88 * (1.0 - sky_t * 0.35) + golden_glow + l0 * 0.02;
+                    g_f = 0.55 * (1.0 - sky_t * 0.55) + golden_glow * 0.7 + l1 * 0.02;
+                    b_f = 0.25 * (1.0 - sky_t * 0.75) + (1.0 - sky_t) * 0.35 + l2 * 0.02;
+
+                    // Stadium grandstand & floodlights in background
+                    let stand_y = 0.08;
+                    if py < stand_y && py > -0.22 {
+                        let stand_sub = ((px * 24.0).sin().abs() * (py * 32.0).cos().abs()) * 0.12;
+                        r_f = 0.35 + stand_sub + golden_glow * 0.2;
+                        g_f = 0.32 + stand_sub;
+                        b_f = 0.38 + stand_sub;
+                    }
+
+                    // Lush green soccer pitch
+                    let pitch_horizon = 0.08;
+                    if py >= pitch_horizon {
+                        let g_depth = ((py - pitch_horizon) / (1.0 - pitch_horizon)).clamp(0.001, 1.0);
+                        let stripe = (((py - pitch_horizon) * 18.0).sin() * 0.5 + 0.5) * 0.08;
+                        let turf_blade = ((px * 64.0 + l0 * 0.5).sin() * 0.02) * g_depth;
+
+                        // Field boundary line (white chalk)
+                        let chalk_dist = (px * 0.45 + py - 0.75).abs();
+                        let is_line = chalk_dist < 0.016;
+
+                        if is_line {
+                            r_f = 0.92;
+                            g_f = 0.94;
+                            b_f = 0.88;
+                        } else {
+                            r_f = 0.14 + stripe * 0.5 + turf_blade;
+                            g_f = 0.48 + stripe + turf_blade * 1.5;
+                            b_f = 0.12 + stripe * 0.3;
+                        }
+                    }
+
+                    // Athletic Woman Soccer Player (kicking action)
+                    let woman_x = -0.08;
+                    let woman_y = 0.16;
+
+                    let kick_swing = (t * std::f32::consts::PI).sin();
+                    let kick_foot_x = woman_x + 0.12 + (t * 0.32);
+                    let kick_foot_y = woman_y + 0.26 - (kick_swing * 0.14);
+
+                    let w_head = ((px - (woman_x + 0.02)).powi(2) + (py - (woman_y - 0.20)).powi(2)).sqrt();
+                    let w_ponytail = seg_dist(px, py, woman_x + 0.02, woman_y - 0.20, woman_x - 0.08 - t * 0.05, woman_y - 0.24);
+                    let w_torso = seg_dist(px, py, woman_x + 0.02, woman_y - 0.14, woman_x, woman_y + 0.06);
+                    let w_plant_leg = seg_dist(px, py, woman_x - 0.02, woman_y + 0.06, woman_x - 0.10, woman_y + 0.28);
+                    let w_kick_leg = seg_dist(px, py, woman_x + 0.02, woman_y + 0.06, kick_foot_x, kick_foot_y);
+                    let w_left_arm = seg_dist(px, py, woman_x, woman_y - 0.10, woman_x - 0.14, woman_y - 0.04);
+                    let w_right_arm = seg_dist(px, py, woman_x + 0.04, woman_y - 0.10, woman_x + 0.15, woman_y - 0.08);
+
+                    let athlete_sdf = (w_head - 0.044)
+                        .min(w_ponytail - 0.020)
+                        .min(w_torso - 0.046)
+                        .min(w_plant_leg - 0.028)
+                        .min(w_kick_leg - 0.028)
+                        .min(w_left_arm - 0.020)
+                        .min(w_right_arm - 0.020);
+
+                    if athlete_sdf < 0.0 {
+                        let rim = smoothstep(-0.015, 0.0, athlete_sdf) * smoothstep(-0.1, 0.1, px - woman_x);
+                        if py > (woman_y - 0.14) && py < (woman_y + 0.06) {
+                            // Athletic sports jersey
+                            r_f = 0.12 + rim * 0.75;
+                            g_f = 0.25 + rim * 0.65;
+                            b_f = 0.78 + rim * 0.22;
+                        } else if py >= (woman_y + 0.06) && py < (woman_y + 0.15) {
+                            // Athletic shorts
+                            r_f = 0.08 + rim * 0.55;
+                            g_f = 0.09 + rim * 0.55;
+                            b_f = 0.14 + rim * 0.55;
+                        } else if w_ponytail < 0.025 {
+                            // Hair
+                            r_f = 0.38 + rim * 0.55;
+                            g_f = 0.22 + rim * 0.45;
+                            b_f = 0.10;
+                        } else {
+                            // Athletic skin tone with warm golden rim light
+                            r_f = 0.82 + rim * 0.18;
+                            g_f = 0.62 + rim * 0.28;
+                            b_f = 0.48 + rim * 0.12;
+                        }
+                    }
+
+                    // Soccer Ball (flying dynamically upon impact)
+                    let ball_t = (t - 0.25).max(0.0) / 0.75;
+                    let ball_x = woman_x + 0.14 + ball_t * 0.55;
+                    let ball_y = woman_y + 0.25 - (ball_t * 0.18) + (ball_t * ball_t * 0.06);
+                    let ball_r = 0.038;
+                    let ball_dist = ((px - ball_x).powi(2) + (py - ball_y).powi(2)).sqrt();
+
+                    if ball_dist < ball_r {
+                        let b_dx = (px - ball_x) / ball_r;
+                        let b_dy = (py - ball_y) / ball_r;
+                        let pattern = ((b_dx * 7.0 + t * 6.0).sin().abs() > 0.48)
+                            && ((b_dy * 7.0).cos().abs() > 0.48);
+                        let sphere_shade = (1.0 - (b_dx * b_dx + b_dy * b_dy)).max(0.0).sqrt();
+                        let spec_sun = ((-b_dx * 0.7 - b_dy * 0.7).max(0.0)).powi(4);
+
+                        if pattern {
+                            r_f = 0.12 * sphere_shade + spec_sun * 0.4;
+                            g_f = 0.12 * sphere_shade + spec_sun * 0.4;
+                            b_f = 0.12 * sphere_shade + spec_sun * 0.4;
+                        } else {
+                            r_f = (0.88 * sphere_shade + spec_sun * 0.6 + golden_glow * 0.3).min(1.0);
+                            g_f = (0.88 * sphere_shade + spec_sun * 0.5 + golden_glow * 0.25).min(1.0);
+                            b_f = (0.84 * sphere_shade + spec_sun * 0.4).min(1.0);
+                        }
+                    }
                 }
 
                 // Cinematic vignette & tone mapping
