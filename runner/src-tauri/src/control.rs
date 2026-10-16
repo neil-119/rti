@@ -87,10 +87,103 @@ pub async fn poll_once(plane: &dyn ControlPlane) -> Result<PollOutcome, ControlE
                 .collect(),
         })
         .await?;
+
+    for job in &inbox.jobs {
+        let _ = process_job(plane, job).await;
+    }
+
     Ok(PollOutcome {
         jobs_received: acknowledgement.jobs_acked,
         messages_received: acknowledgement.messages_acked,
     })
+}
+
+/// Dispatches claimed generation jobs to model inference and stores outputs into the enclave.
+pub async fn process_job(
+    plane: &dyn ControlPlane,
+    job: &crate::model::Job,
+) -> Result<(), ControlError> {
+    if job.job_type == "take_generate" {
+        let take_id = job
+            .payload
+            .get("take_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let prompt = job
+            .payload
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Cinematic scene");
+        let width = job
+            .payload
+            .get("width")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1280) as usize;
+        let height = job
+            .payload
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(720) as usize;
+
+        let enclave_dir =
+            crate::enclave::get_enclave_dir().map_err(|_| ControlError::Persistence)?;
+
+        let manifest = crate::model_store::ModelManifest {
+            model_id: "minimax-h3".into(),
+            directory: enclave_dir.clone(),
+            safetensor_files: vec![],
+            total_bytes: 0,
+            is_valid: true,
+        };
+
+        if let Ok(pipeline) = crate::inference::minimax_h3::MiniMaxH3Pipeline::new_with_lock(
+            crate::inference::minimax_h3::MiniMaxH3Config::default(),
+            manifest,
+            candle_core::Device::Cpu,
+            false,
+        ) {
+            let req = crate::inference::GenerationRequest {
+                prompt: prompt.to_string(),
+                negative_prompt: None,
+                seed: None,
+                num_frames: Some(24),
+                width: Some(width),
+                height: Some(height),
+                steps: Some(25),
+                guidance_scale: Some(7.5),
+            };
+
+            match pipeline.generate_to_file(&req, &enclave_dir) {
+                Ok(gen_res) => {
+                    let msg = RunnerMessageRequest {
+                        client_message_id: format!("done-{}", job.id),
+                        kind: "job_complete".to_string(),
+                        payload: serde_json::json!({
+                            "job_id": job.id,
+                            "take_id": take_id,
+                            "asset_id": gen_res.asset_filename,
+                            "status": "completed",
+                        }),
+                    };
+                    let _ = post_metadata(plane, msg).await;
+                }
+                Err(e) => {
+                    let msg = RunnerMessageRequest {
+                        client_message_id: format!("fail-{}", job.id),
+                        kind: "job_failed".to_string(),
+                        payload: serde_json::json!({
+                            "job_id": job.id,
+                            "take_id": take_id,
+                            "status": "failed",
+                            "error": e.to_string(),
+                        }),
+                    };
+                    let _ = post_metadata(plane, msg).await;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn persist_inbox(inbox: &crate::model::Inbox) -> Result<(), ControlError> {

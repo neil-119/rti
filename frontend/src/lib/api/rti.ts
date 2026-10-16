@@ -224,6 +224,10 @@ export class RtiApiClient {
     return this.request<Take>('/takes', { method: 'POST', body });
   }
 
+  async getTake(takeId: string): Promise<Take> {
+    return this.request<Take>(`/takes/${encodeURIComponent(takeId)}`);
+  }
+
   async updateTake(takeId: string, body: Record<string, unknown>): Promise<Take> {
     return this.request<Take>(`/takes/${encodeURIComponent(takeId)}`, {
       method: 'PATCH',

@@ -22,8 +22,8 @@
 </div>
 <Tabs active="scenes" />
 <div class="model-banner">
-  <div><strong>Model preference preview</strong><p>This prototype selection is not sent to the runner and does not start generation.</p></div>
-  <ModelPicker id="takes" kind="video" label="Prototype model" />
+  <div><strong>Active Model Architecture</strong><p>Video generation executes on connected runners using verified SafeTensors weights.</p></div>
+  <ModelPicker id="takes" kind="video" label="Generation model" />
 </div>
 <div class="scene-layout" style="margin-top:12px">
   <section class="panel scene-form">
@@ -36,7 +36,7 @@
     <div class="form-actions"><button class="button secondary small" onclick={prototype}>Cancel</button><button class="button primary small" onclick={() => showProjectToast('Scene saved', 'Scene details and continuity settings were saved.')}><Icon name="check" size={14} /> Save Scene</button></div>
   </section>
   <section class="panel takes-panel">
-    <div class="takes-head"><h2>Takes for {currentScene?.name || 'Scene'} <span style="color:#747d96;font-size:10px">{state.takes.length} takes</span></h2><button class="button primary small" onclick={createTake}><Icon name="magic" size={14} /> Queue Take Metadata</button></div>
+    <div class="takes-head"><h2>Takes for {currentScene?.name || 'Scene'} <span style="color:#747d96;font-size:10px">{state.takes.length} takes</span></h2><button class="button primary small" onclick={() => createTake()}><Icon name="magic" size={14} /> Generate Take</button></div>
     <div class="take-list">{#each state.takes as take (take.id)}<TakeRow {take} />{/each}</div>
     <div class="promotion-bar"><p>{state.promotedTake ? `Take ${state.promotedTake} is currently promoted for this scene.` : 'No take promoted yet.'}</p><div><button class="button primary small" onclick={promote}><Icon name="check" size={14} /> Promote Selected</button></div></div>
   </section>

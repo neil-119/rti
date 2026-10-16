@@ -8,6 +8,8 @@ pub mod transport;
 pub mod webrtc;
 pub mod hardware;
 pub mod session_lifecycle;
+pub mod model_store;
+pub mod inference;
 
 use std::sync::Arc;
 

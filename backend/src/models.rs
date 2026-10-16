@@ -319,6 +319,10 @@ pub struct Take {
     pub res: Option<String>,
     #[serde(default)]
     pub priority: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -330,6 +334,14 @@ pub struct TakeCreate {
     pub idempotency_key: Option<String>,
     #[serde(default)]
     pub priority: Option<u32>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub duration: Option<String>,
+    #[serde(default)]
+    pub res: Option<String>,
 }
 
 impl Take {
@@ -346,9 +358,11 @@ impl Take {
             job_status: None,
             image: None,
             pos: None,
-            duration: None,
-            res: None,
+            duration: dto.duration.clone(),
+            res: dto.res.clone(),
             priority: dto.priority.unwrap_or(0),
+            model_id: dto.model_id.clone(),
+            prompt: dto.prompt.clone(),
             created_at: ts,
             updated_at: ts,
         }
@@ -857,6 +871,7 @@ pub struct SceneUpdate {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct TakeUpdate {
+    pub status: Option<TakeStatus>,
     pub image: Option<String>,
     pub pos: Option<String>,
     pub duration: Option<String>,
@@ -982,6 +997,9 @@ pub fn apply_scene(mut s: Scene, u: SceneUpdate) -> Scene {
 }
 
 pub fn apply_take(mut t: Take, u: TakeUpdate) -> Take {
+    if let Some(v) = u.status {
+        t.status = v;
+    }
     if let Some(v) = u.image {
         t.image = Some(v);
     }

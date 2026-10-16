@@ -92,6 +92,8 @@ async fn queue_take_job(
             take_number: 1,
             runner_id,
             idempotency_key: idem,
+            model_id: None,
+            prompt: None,
         },
     )
     .await
@@ -320,6 +322,10 @@ async fn ack_marks_job_received_not_completed() {
             take_number: 1,
             idempotency_key: Some("receive-only".into()),
             priority: None,
+            model_id: None,
+            prompt: None,
+            duration: None,
+            res: None,
         },
     );
     take.id = "take-1".into();

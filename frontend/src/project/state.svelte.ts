@@ -266,21 +266,31 @@ export async function createScene(): Promise<void> {
   }
 }
 
-export async function createTake(): Promise<void> {
+export async function createTake(customPrompt?: string): Promise<void> {
   try {
     const sceneId = state.selectedSceneId ?? state.scenes[0]?.id;
     if (!sceneId) throw new Error('No scene');
     const api = createRtiApiClient();
+    const modelId = state.modelState.takes || 'minimax-h3';
+    const currentScene = state.scenes.find((s) => s.id === sceneId);
+    const prompt = customPrompt || currentScene?.description || 'Cinematic shot';
     const newTake = await api.createTake({
       scene_id: sceneId,
       take_number: state.takes.length + 1,
+      model_id: modelId,
+      prompt,
+      duration: '0:05',
+      res: '720p',
       idempotency_key: crypto.randomUUID()
     });
     state.takes = [...state.takes, newTake];
     showProjectToast(
-      'Take metadata queued',
-      'The runner control plane received a take job; model execution has not started.',
+      '🎬 Generation Started',
+      `Queued take for generation with ${modelId.toUpperCase()}.`,
     );
+
+    // Poll for completion
+    pollTakeStatus(newTake.id);
   } catch (e) {
     showProjectToast(
       e instanceof RtiApiError && e.status === 409 ? 'Active runner required' : 'Error',
@@ -288,6 +298,29 @@ export async function createTake(): Promise<void> {
         ? 'Register and connect a runner with this Firebase account before queueing a take.'
         : 'Failed to create take.',
     );
+  }
+}
+
+async function pollTakeStatus(takeId: string): Promise<void> {
+  const api = createRtiApiClient();
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    try {
+      const updated = await api.getTake(takeId);
+      const idx = state.takes.findIndex((t) => t.id === takeId);
+      if (idx !== -1) {
+        state.takes[idx] = updated;
+      }
+      const st = (updated.status || '').toLowerCase();
+      if (st === 'completed' || st === 'ready' || st === 'failed') {
+        if (st === 'completed' || st === 'ready') {
+          showProjectToast('✨ Generation Complete', `Take ${updated.take_number ?? takeId} is ready for playback!`);
+        }
+        break;
+      }
+    } catch {
+      // transient error, retry
+    }
   }
 }
 

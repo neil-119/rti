@@ -1,0 +1,178 @@
+pub mod minimax_h3;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum InferenceError {
+    #[error("Candle tensor error: {0}")]
+    Candle(#[from] candle_core::Error),
+    #[error("Model store error: {0}")]
+    ModelStore(#[from] crate::model_store::ModelStoreError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Invalid configuration: {0}")]
+    Config(String),
+    #[error("Execution Locked: Model inference is currently dormant pending user review and approval")]
+    ExecutionLocked,
+    #[error("Input mismatch: expected {expected:?} for model {model_id}")]
+    InputMismatch {
+        expected: Modality,
+        model_id: String,
+    },
+    #[error("Unsupported model: {0}")]
+    UnsupportedModel(String),
+}
+
+/// Modality supported by RTI runners
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Modality {
+    Video,
+    Audio,
+    Image,
+    Llm,
+}
+
+// ---------------------------------------------------------------------------
+// Modality-specific Request & Response Payloads
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationRequest {
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+    pub seed: Option<u64>,
+    pub num_frames: Option<usize>,
+    pub width: Option<usize>,
+    pub height: Option<usize>,
+    pub steps: Option<usize>,
+    pub guidance_scale: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationResult {
+    pub model_id: String,
+    pub asset_filename: String,
+    pub width: usize,
+    pub height: usize,
+    pub duration_seconds: f64,
+    pub format: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioGenerationRequest {
+    pub prompt: String,
+    pub duration_seconds: Option<f64>,
+    pub sample_rate: Option<u32>,
+    pub seed: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioGenerationResult {
+    pub model_id: String,
+    pub asset_filename: String,
+    pub duration_seconds: f64,
+    pub sample_rate: u32,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageGenerationRequest {
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+    pub width: Option<usize>,
+    pub height: Option<usize>,
+    pub seed: Option<u64>,
+    pub steps: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageGenerationResult {
+    pub model_id: String,
+    pub asset_filename: String,
+    pub width: usize,
+    pub height: usize,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmCompletionRequest {
+    pub prompt: String,
+    pub max_tokens: Option<usize>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub stop_sequences: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmCompletionResult {
+    pub model_id: String,
+    pub text: String,
+    pub tokens_generated: usize,
+    pub finish_reason: String,
+}
+
+// ---------------------------------------------------------------------------
+// Unified Input / Output Enums
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "modality", content = "payload")]
+pub enum InferenceInput {
+    Video(GenerationRequest),
+    Audio(AudioGenerationRequest),
+    Image(ImageGenerationRequest),
+    Llm(LlmCompletionRequest),
+}
+
+impl InferenceInput {
+    pub fn modality(&self) -> Modality {
+        match self {
+            Self::Video(_) => Modality::Video,
+            Self::Audio(_) => Modality::Audio,
+            Self::Image(_) => Modality::Image,
+            Self::Llm(_) => Modality::Llm,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "modality", content = "payload")]
+pub enum InferenceOutput {
+    Video(GenerationResult),
+    Audio(AudioGenerationResult),
+    Image(ImageGenerationResult),
+    Llm(LlmCompletionResult),
+}
+
+impl InferenceOutput {
+    pub fn modality(&self) -> Modality {
+        match self {
+            Self::Video(_) => Modality::Video,
+            Self::Audio(_) => Modality::Audio,
+            Self::Image(_) => Modality::Image,
+            Self::Llm(_) => Modality::Llm,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extensible ModelEngine Trait
+// ---------------------------------------------------------------------------
+
+/// Universal trait implemented by all model inference backends across all modalities.
+pub trait ModelEngine: Send + Sync {
+    /// Canonical model identifier (e.g. "minimax-h3", "flux-1-schnell", "qwen-2.5-7b")
+    fn model_id(&self) -> &str;
+
+    /// Primary modality served by this engine
+    fn modality(&self) -> Modality;
+
+    /// Whether the engine's inference loop is currently locked
+    fn is_locked(&self) -> bool;
+
+    /// Executes inference with unified inputs/outputs
+    fn execute(&self, input: &InferenceInput) -> Result<InferenceOutput, InferenceError>;
+}

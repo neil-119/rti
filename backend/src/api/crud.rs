@@ -719,6 +719,8 @@ pub async fn create_take(
             take_number: take.take_number,
             runner_id: &runner_id,
             idempotency_key: dto.idempotency_key.as_deref(),
+            model_id: take.model_id.as_deref(),
+            prompt: take.prompt.as_deref(),
         },
     )
     .await;

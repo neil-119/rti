@@ -16,6 +16,7 @@ export const modelCatalog: Record<ModelKind, ModelDescriptor[]> = {
     { provider: 'Cloud', modelId: 'board-cloud', displayName: 'Premium Storyboard', capabilityTags: ['Cloud credits'], readinessState: 'future-download' },
   ],
   video: [
+    { provider: 'MiniMax', modelId: 'minimax-h3', displayName: 'MiniMax H3 (Hailuo 3)', capabilityTags: ['SafeTensors', 'Local RTX 5090', 'DiT'], readinessState: 'installed', runtimeRequirements: 'INT8 Quant · 19.5 GB VRAM' },
     { provider: 'RTI', modelId: 'auto-video', displayName: 'RTI Auto — Video', capabilityTags: ['Best compatible local recipe'], readinessState: 'installed' },
     { provider: 'RTI', modelId: 'video-fast', displayName: 'Local Video — Fast', capabilityTags: ['Lower latency'], readinessState: 'installed' },
     { provider: 'RTI', modelId: 'video-quality', displayName: 'Local Video — Quality', capabilityTags: ['Best local quality'], readinessState: 'future-download' },
@@ -34,8 +35,8 @@ export const modelStateDefaults: Record<string, string> = {
   ingest: 'auto-story',
   episode: 'auto-story',
   scenes: 'auto-board',
-  takes: 'auto-video',
-  sceneCreate: 'auto-video',
+  takes: 'minimax-h3',
+  sceneCreate: 'minimax-h3',
   transition: 'auto-transition',
 };
 

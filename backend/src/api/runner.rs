@@ -328,6 +328,39 @@ pub async fn create_message(
     );
     let created = state.repo.create_runner_message(&message).await?;
     let persisted = if created {
+        // If this message signals job completion or failure, update the corresponding Take and Job
+        if message.kind == "job_complete" {
+            if let Some(take_id) = message.payload.get("take_id").and_then(|v| v.as_str()) {
+                if let Ok(Some(mut take)) = state.repo.get_take(&claims.tenant_id, take_id).await {
+                    take.status = crate::models::TakeStatus::Completed;
+                    take.job_status = Some(crate::models::JobStatus::Completed);
+                    if let Some(asset_id) = message.payload.get("asset_id").and_then(|v| v.as_str()) {
+                        take.image = Some(asset_id.to_string());
+                    }
+                    let _ = state.repo.update_take(&take).await;
+                }
+            }
+            if let Some(job_id) = message.payload.get("job_id").and_then(|v| v.as_str()) {
+                if let Ok(Some(mut job)) = state.repo.get_job(&claims.tenant_id, job_id).await {
+                    job.status = crate::models::JobStatus::Completed;
+                    let _ = state.repo.update_job(&job).await;
+                }
+            }
+        } else if message.kind == "job_failed" {
+            if let Some(take_id) = message.payload.get("take_id").and_then(|v| v.as_str()) {
+                if let Ok(Some(mut take)) = state.repo.get_take(&claims.tenant_id, take_id).await {
+                    take.status = crate::models::TakeStatus::Failed;
+                    take.job_status = Some(crate::models::JobStatus::Failed);
+                    let _ = state.repo.update_take(&take).await;
+                }
+            }
+            if let Some(job_id) = message.payload.get("job_id").and_then(|v| v.as_str()) {
+                if let Ok(Some(mut job)) = state.repo.get_job(&claims.tenant_id, job_id).await {
+                    job.status = crate::models::JobStatus::Failed;
+                    let _ = state.repo.update_job(&job).await;
+                }
+            }
+        }
         message
     } else {
         state

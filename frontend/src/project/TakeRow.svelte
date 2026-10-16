@@ -17,12 +17,17 @@
   const selected = $derived(projectState.selectedTake === take.id);
   const promoted = $derived(projectState.promotedTake === take.id);
   const isPrioritized = $derived((take.priority ?? 0) > 0);
+  const isGenerating = $derived(
+    take.status === 'Running' || take.status === 'running' || take.status === 'Generating' || take.status === 'generating'
+  );
   const statusClass = $derived(
-    take.status === 'Ready' || take.status === 'completed'
+    take.status === 'Ready' || take.status === 'completed' || take.status === 'Completed'
       ? 'ready'
-      : take.status === 'Queued' || take.status === 'queued'
-        ? 'queued'
-        : 'pending',
+      : isGenerating
+        ? 'generating'
+        : take.status === 'Queued' || take.status === 'queued'
+          ? 'queued'
+          : 'pending',
   );
 
   function toggleMenu(e: MouseEvent) {
@@ -117,11 +122,21 @@
     </div>
   </div>
   <div class="take-actions">
-    <span class="status {statusClass}">{take.status}</span>
-    {#if take.status === 'Ready' || take.status === 'completed'}
+    <span class="status {statusClass}">
+      {#if isGenerating}
+        <span class="pulse-dot"></span> Generating...
+      {:else}
+        {take.status}
+      {/if}
+    </span>
+    {#if take.status === 'Ready' || take.status === 'completed' || take.status === 'Completed'}
       <button class="icon-button" onclick={(e) => {
         e.stopPropagation();
-        showProjectToast(`Take ${take.id}`, 'Preview playback would open here.');
+        if (take.image) {
+          showProjectToast(`Take ${take.take_number ?? take.id}`, `Asset ready in enclave: ${take.image}`);
+        } else {
+          showProjectToast(`Take ${take.take_number ?? take.id}`, 'Preview playback would open here.');
+        }
       }}><Icon name="play" size={15} /></button>
     {/if}
     <div class="dots-wrapper">
@@ -230,5 +245,18 @@
   :global(.take-row.is-prioritized) {
     border-color: rgba(245, 158, 11, 0.45) !important;
     box-shadow: inset 3px 0 0 #f59e0b;
+  }
+  .pulse-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background-color: #38bdf8;
+    margin-right: 4px;
+    animation: pulse 1.5s infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.3; transform: scale(0.8); }
   }
 </style>

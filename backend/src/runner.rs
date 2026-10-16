@@ -59,6 +59,8 @@ pub struct TakeJobParams<'a> {
     pub take_number: i32,
     pub runner_id: &'a str,
     pub idempotency_key: Option<&'a str>,
+    pub model_id: Option<&'a str>,
+    pub prompt: Option<&'a str>,
 }
 
 pub async fn queue_take_job(
@@ -74,19 +76,42 @@ pub async fn queue_take_job(
             return Ok((existing.id, existing.status));
         }
     }
-    let payload = serde_json::json!({
-        "take_id": p.take_id,
-        "scene_id": p.scene_id,
-        "take_number": p.take_number,
-    });
-    let job = Job::new(
-        p.tenant_id,
-        p.runner_id,
-        JOB_TYPE_TAKE_INGEST,
-        payload,
-        p.idempotency_key.map(|s| s.to_string()),
-        config.job_max_attempts,
-    );
+    let job = if let Some(model_id) = p.model_id {
+        let payload = serde_json::json!({
+            "take_id": p.take_id,
+            "scene_id": p.scene_id,
+            "take_number": p.take_number,
+            "model_id": model_id,
+            "prompt": p.prompt.unwrap_or(""),
+            "width": 1280,
+            "height": 720,
+            "duration": 5.0,
+        });
+        let mut j = Job::new(
+            p.tenant_id,
+            p.runner_id,
+            "take_generate",
+            payload,
+            p.idempotency_key.map(|s| s.to_string()),
+            config.job_max_attempts,
+        );
+        j.model_id = Some(model_id.to_string());
+        j
+    } else {
+        let payload = serde_json::json!({
+            "take_id": p.take_id,
+            "scene_id": p.scene_id,
+            "take_number": p.take_number,
+        });
+        Job::new(
+            p.tenant_id,
+            p.runner_id,
+            JOB_TYPE_TAKE_INGEST,
+            payload,
+            p.idempotency_key.map(|s| s.to_string()),
+            config.job_max_attempts,
+        )
+    };
     repo.create_job(&job).await?;
     Ok((job.id, job.status))
 }

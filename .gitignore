@@ -1,0 +1,24 @@
+# Build artifacts
+target/
+**/target/
+node_modules/
+**/node_modules/
+
+# Local model weights and test outputs
+models/
+test_models/
+sample_output/
+*.mp4
+*.safetensors
+rti_models/
+
+# Environment files
+.env
+**/.env
+!.env.example
+
+# OS and Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~
