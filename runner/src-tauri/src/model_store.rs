@@ -19,14 +19,61 @@ pub enum ModelStoreError {
     PathTraversal(String),
 }
 
-/// Represents the validated local files for a model.
+/// Represents details of a discovered quantization variant within a model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuantizationInfo {
+    pub quant_id: String,           // e.g. "int8", "fp8", "fp16", "bf16", "q4_k"
+    pub format: String,             // e.g. "safetensors"
+    pub files: Vec<PathBuf>,
+    pub total_bytes: u64,
+}
+
+/// Represents the validated local files and quantization variants for a model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelManifest {
     pub model_id: String,
     pub directory: PathBuf,
     pub safetensor_files: Vec<PathBuf>,
     pub total_bytes: u64,
+    #[serde(default)]
+    pub available_quants: Vec<QuantizationInfo>,
+    #[serde(default)]
+    pub active_quant: Option<String>,
     pub is_valid: bool,
+}
+
+impl ModelManifest {
+    /// Detects quantization identifier from a file or directory name
+    pub fn detect_quant_id(name: &str) -> String {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("int8") {
+            "int8".to_string()
+        } else if lower.contains("fp8") || lower.contains("e4m3fn") || lower.contains("e5m2") {
+            "fp8".to_string()
+        } else if lower.contains("int4") || lower.contains("q4_") || lower.contains("q4k") {
+            "int4".to_string()
+        } else if lower.contains("fp16") {
+            "fp16".to_string()
+        } else if lower.contains("bf16") {
+            "bf16".to_string()
+        } else if lower.contains("fp32") {
+            "fp32".to_string()
+        } else {
+            "default".to_string()
+        }
+    }
+
+    /// Returns the files for a specific requested quantization format if available,
+    /// or falls back to the default/primary safetensor files.
+    pub fn files_for_quant(&self, target_quant: Option<&str>) -> Vec<PathBuf> {
+        if let Some(target) = target_quant {
+            let target_lower = target.to_ascii_lowercase();
+            if let Some(q) = self.available_quants.iter().find(|q| q.quant_id.to_ascii_lowercase() == target_lower) {
+                return q.files.clone();
+            }
+        }
+        self.safetensor_files.clone()
+    }
 }
 
 /// Manages and strictly validates model weights on disk.
@@ -309,11 +356,36 @@ impl ModelStore {
             Self::natural_sort_key(a_str).cmp(&Self::natural_sort_key(b_str))
         });
 
+        // Group discovered safetensors files by quantization variant
+        let mut quant_map: std::collections::BTreeMap<String, (Vec<PathBuf>, u64)> = std::collections::BTreeMap::new();
+        for file in &safetensors {
+            let fname = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let q_id = ModelManifest::detect_quant_id(fname);
+            let file_size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+            let entry = quant_map.entry(q_id).or_insert_with(|| (Vec::new(), 0));
+            entry.0.push(file.clone());
+            entry.1 += file_size;
+        }
+
+        let available_quants: Vec<QuantizationInfo> = quant_map
+            .into_iter()
+            .map(|(quant_id, (files, total_bytes))| QuantizationInfo {
+                quant_id,
+                format: "safetensors".to_string(),
+                files,
+                total_bytes,
+            })
+            .collect();
+
+        let active_quant = available_quants.first().map(|q| q.quant_id.clone());
+
         Ok(ModelManifest {
             model_id: model_id.to_string(),
             directory: dir,
             safetensor_files: safetensors,
             total_bytes,
+            available_quants,
+            active_quant,
             is_valid: true,
         })
     }

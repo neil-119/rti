@@ -1423,6 +1423,8 @@ mod tests {
             directory: std::path::PathBuf::from("/tmp/minimax-h3"),
             safetensor_files: vec![std::path::PathBuf::from("/tmp/minimax-h3/model.safetensors")],
             total_bytes: 1024,
+            available_quants: vec![],
+            active_quant: None,
             is_valid: true,
         };
 
@@ -1487,6 +1489,8 @@ mod tests {
             directory: temp_dir.clone(),
             safetensor_files: vec![],
             total_bytes: 0,
+            available_quants: vec![],
+            active_quant: None,
             is_valid: true,
         };
 

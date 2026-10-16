@@ -16,6 +16,7 @@
     setTakeRes,
     setTakeQuality,
     setTakeModel,
+    setTakeQuant,
   } from './state.svelte.ts';
   import { showProjectToast } from './toasts.svelte.ts';
 
@@ -35,6 +36,12 @@
     { id: 'wan-2.1', name: 'Wan 2.1 Video' },
     { id: 'ltx-video', name: 'LTX Video' },
   ];
+  const quants = [
+    { id: 'int8', label: 'INT8 Quant (Optimal VRAM)' },
+    { id: 'fp8', label: 'FP8 Quant (Fast Tensor Core)' },
+    { id: 'fp16', label: 'FP16 (High Precision)' },
+    { id: 'bf16', label: 'BF16 (Bfloat16 Native)' },
+  ];
 
   const currentScene = $derived(
     projectState.scenes.find((scene) => scene.id === projectState.selectedSceneId) ?? projectState.scenes[0],
@@ -49,6 +56,7 @@
       res: '360p',
       quality: 'preview',
       modelId: projectState.takeGenSettings.modelId,
+      quant: projectState.takeGenSettings.quant,
       customPrompt: customPrompt || currentScene?.description,
     });
   }
@@ -59,6 +67,7 @@
       res: projectState.takeGenSettings.res,
       quality: projectState.takeGenSettings.quality,
       modelId: projectState.takeGenSettings.modelId,
+      quant: projectState.takeGenSettings.quant,
       customPrompt: customPrompt || currentScene?.description,
     });
   }
@@ -134,6 +143,20 @@
           </div>
 
           <div class="gen-field">
+            <label for="gen-quant">Quantization</label>
+            <select
+              id="gen-quant"
+              class="gen-input"
+              value={projectState.takeGenSettings.quant}
+              onchange={(e) => setTakeQuant((e.currentTarget as HTMLSelectElement).value)}
+            >
+              {#each quants as q (q.id)}
+                <option value={q.id}>{q.label}</option>
+              {/each}
+            </select>
+          </div>
+
+          <div class="gen-field">
             <label for="gen-duration">Duration</label>
             <select
               id="gen-duration"
@@ -178,7 +201,7 @@
             {#if projectState.takeGenSettings.quality === 'preview'}
               <span class="info-tag preview">⚡ 4 Sampling Steps · 360p Draft · Low compute overhead</span>
             {:else}
-              <span class="info-tag prod">🎬 16 Sampling Steps · {projectState.takeGenSettings.res} · Full precision neural video</span>
+              <span class="info-tag prod">🎬 16 Sampling Steps · {projectState.takeGenSettings.res} · {projectState.takeGenSettings.quant.toUpperCase()} · Full precision neural video</span>
             {/if}
           </div>
           <div class="gen-btns">
@@ -272,7 +295,7 @@
   }
   .gen-controls-grid {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     gap: 10px;
   }
   .gen-field {

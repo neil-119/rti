@@ -31,6 +31,7 @@ export const state = $state({
     res: '720p',
     quality: 'production' as 'preview' | 'production',
     modelId: 'minimax-h3',
+    quant: 'int8',
     prompt: '',
   },
   seasons: [] as Season[],
@@ -45,6 +46,7 @@ export interface CreateTakeOptions {
   res?: string;
   quality?: 'preview' | 'production';
   modelId?: string;
+  quant?: string;
 }
 
 export function setTakeDuration(d: string): void {
@@ -64,6 +66,10 @@ export function setTakeModel(m: string): void {
   state.modelState.takes = m;
 }
 
+export function setTakeQuant(q: string): void {
+  state.takeGenSettings.quant = q;
+}
+
 export function setTakePrompt(p: string): void {
   state.takeGenSettings.prompt = p;
 }
@@ -80,6 +86,7 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
     const duration = options.duration || state.takeGenSettings.duration || '0:05';
     const res = options.res || state.takeGenSettings.res || '720p';
     const quality = options.quality || state.takeGenSettings.quality || 'production';
+    const quant = options.quant || state.takeGenSettings.quant || 'int8';
 
     const newTake = await api.createTake({
       scene_id: sceneId,
@@ -89,13 +96,14 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
       duration,
       res,
       quality,
+      quant,
       idempotency_key: crypto.randomUUID()
     });
     state.takes = [...state.takes, newTake];
     const qualityBadge = quality === 'preview' ? '⚡ PREVIEW' : '🎬 PRODUCTION';
     showProjectToast(
       `${qualityBadge} Generation Started`,
-      `Queued Take ${newTake.take_number} (${duration}, ${res}) with ${modelId.toUpperCase()}.`,
+      `Queued Take ${newTake.take_number} (${duration}, ${res}, ${quant.toUpperCase()}) with ${modelId.toUpperCase()}.`,
     );
 
     // Poll for completion

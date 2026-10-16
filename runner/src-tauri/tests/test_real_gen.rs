@@ -20,6 +20,8 @@ fn test_real_minimax_h3_generation() {
         directory: model_path.parent().unwrap().to_path_buf(),
         safetensor_files: vec![model_path],
         total_bytes: 0,
+        available_quants: vec![],
+        active_quant: Some("int8".to_string()),
         is_valid: true,
     };
 

@@ -145,25 +145,44 @@ pub async fn process_job(
             .and_then(|v| v.as_str())
             .unwrap_or("minimax-h3");
 
+        let quant_id = job
+            .payload
+            .get("quant")
+            .or_else(|| job.payload.get("quantization"))
+            .and_then(|v| v.as_str());
+
         let enclave_dir =
             crate::enclave::get_enclave_dir().map_err(|_| ControlError::Persistence)?;
 
-        let model_file = std::path::PathBuf::from(format!(
-            r"C:\repos\rti\models\{}\minimax_h3_fl2va_pruned_int8_convrot.safetensors",
-            model_id
-        ));
-        let safetensor_files = if model_file.exists() {
-            vec![model_file]
-        } else {
-            vec![]
-        };
+        let store_dir = crate::model_store::ModelStore::default_dir();
+        let store = crate::model_store::ModelStore::new(store_dir);
 
-        let manifest = crate::model_store::ModelManifest {
-            model_id: model_id.into(),
-            directory: enclave_dir.clone(),
-            safetensor_files,
-            total_bytes: 0,
-            is_valid: true,
+        let manifest = if let Ok(mut discovered) = store.inspect_model(model_id) {
+            if let Some(target_q) = quant_id {
+                discovered.safetensor_files = discovered.files_for_quant(Some(target_q));
+                discovered.active_quant = Some(target_q.to_string());
+            }
+            discovered
+        } else {
+            let model_file = std::path::PathBuf::from(format!(
+                r"C:\repos\rti\models\{}\minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                model_id
+            ));
+            let safetensor_files = if model_file.exists() {
+                vec![model_file]
+            } else {
+                vec![]
+            };
+
+            crate::model_store::ModelManifest {
+                model_id: model_id.into(),
+                directory: enclave_dir.clone(),
+                safetensor_files,
+                total_bytes: 0,
+                available_quants: vec![],
+                active_quant: quant_id.map(|s| s.to_string()),
+                is_valid: true,
+            }
         };
 
         if let Ok(pipeline) = crate::inference::minimax_h3::MiniMaxH3Pipeline::new_with_lock(
