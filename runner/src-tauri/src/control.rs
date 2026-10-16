@@ -157,7 +157,13 @@ pub async fn process_job(
         let store_dir = crate::model_store::ModelStore::default_dir();
         let store = crate::model_store::ModelStore::new(store_dir);
 
-        let manifest = if let Ok(mut discovered) = store.inspect_model(model_id) {
+        let safe_model_id = if crate::model_store::ModelStore::sanitize_model_id(model_id).is_ok() {
+            model_id.to_string()
+        } else {
+            "minimax-h3".to_string()
+        };
+
+        let manifest = if let Ok(mut discovered) = store.inspect_model(&safe_model_id) {
             if let Some(target_q) = quant_id {
                 discovered.safetensor_files = discovered.files_for_quant(Some(target_q));
                 discovered.active_quant = Some(target_q.to_string());
@@ -166,7 +172,7 @@ pub async fn process_job(
         } else {
             let model_file = std::path::PathBuf::from(format!(
                 r"C:\repos\rti\models\{}\minimax_h3_fl2va_pruned_int8_convrot.safetensors",
-                model_id
+                safe_model_id
             ));
             let safetensor_files = if model_file.exists() {
                 vec![model_file]
@@ -175,7 +181,7 @@ pub async fn process_job(
             };
 
             crate::model_store::ModelManifest {
-                model_id: model_id.into(),
+                model_id: safe_model_id.clone(),
                 directory: enclave_dir.clone(),
                 safetensor_files,
                 total_bytes: 0,
@@ -185,23 +191,21 @@ pub async fn process_job(
             }
         };
 
+        let resolve_enclave_asset = |raw: &str| -> Option<String> {
+            let cleaned = raw.trim().strip_prefix("/assets/").unwrap_or(raw.trim());
+            if let Ok(safe_path) = crate::enclave::resolve_safe_path(&enclave_dir, cleaned) {
+                if safe_path.is_file() {
+                    return Some(safe_path.to_string_lossy().to_string());
+                }
+            }
+            None
+        };
+
         let first_frame = job
             .payload
             .get("first_frame")
             .and_then(|v| v.as_str())
-            .map(|s| {
-                let p = std::path::PathBuf::from(s);
-                if p.is_absolute() && p.exists() {
-                    s.to_string()
-                } else {
-                    let in_enclave = enclave_dir.join(s);
-                    if in_enclave.exists() {
-                        in_enclave.to_string_lossy().to_string()
-                    } else {
-                        s.to_string()
-                    }
-                }
-            });
+            .and_then(resolve_enclave_asset);
 
         let reference_frames: Vec<String> = job
             .payload
@@ -209,7 +213,8 @@ pub async fn process_job(
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                    .take(16)
+                    .filter_map(|item| item.as_str().and_then(resolve_enclave_asset))
                     .collect()
             })
             .unwrap_or_default();

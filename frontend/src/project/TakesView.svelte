@@ -165,7 +165,7 @@
               <span class="continuation-badge"><Icon name="clapper" size={12} /> Scene Continuation Active</span>
               <span class="continuation-title">Continuing from Scene {previousScene ? previousScene.number : 1}: {previousScene ? previousScene.name : 'Sequence Start'}</span>
               <p class="continuation-desc">
-                The final frame of Scene {previousScene ? previousScene.number : 1} is piped into the Candle DiT pipeline as frame 0 ($t=0$). Motion evolves smoothly from the previous scene's composition.
+                The final frame of Scene {previousScene ? previousScene.number : 1} is piped into the Candle DiT pipeline as frame 0 (t = 0). Motion evolves smoothly from the previous scene's composition.
               </p>
               <span class="model-auto-tag">
                 <Icon name="check" size={12} /> Auto-routed to <strong>{projectState.takeGenSettings.modelId.toUpperCase()}</strong> (First-Frame I2V conditioning)

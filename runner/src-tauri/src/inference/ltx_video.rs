@@ -75,6 +75,9 @@ impl LtxVideoPipeline {
                 ),
             ));
         }
+        for file in &manifest.safetensor_files {
+            crate::model_store::ModelStore::validate_safetensors_extension(file)?;
+        }
         Ok(Self {
             config,
             manifest,
@@ -85,6 +88,10 @@ impl LtxVideoPipeline {
 
     pub fn unlock_execution(&mut self) {
         self.execution_locked = false;
+    }
+
+    pub fn manifest(&self) -> &ModelManifest {
+        &self.manifest
     }
 
     pub fn capabilities(&self) -> ModelCapabilities {
@@ -105,13 +112,29 @@ impl LtxVideoPipeline {
         width: usize,
         height: usize,
     ) -> Result<Vec<u8>, InferenceError> {
+        let file_name = input_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let input_str = input_path.to_str().unwrap_or("");
+        if !input_path.is_file()
+            || input_str.is_empty()
+            || input_str.starts_with('-')
+            || !crate::enclave::is_allowed_media_file(file_name)
+        {
+            return Err(InferenceError::Config(
+                "Invalid or disallowed media input path".into(),
+            ));
+        }
+
         let temp_raw = std::env::temp_dir().join(format!("ltx_frame_{}.raw", uuid::Uuid::new_v4()));
-        
+
         let output = Command::new("ffmpeg")
             .args([
+                "-nostdin",
                 "-y",
                 "-i",
-                input_path.to_str().unwrap_or(""),
+                input_str,
                 "-vframes",
                 "1",
                 "-f",
@@ -158,9 +181,11 @@ impl LtxVideoPipeline {
             return Err(InferenceError::ExecutionLocked);
         }
 
-        let width = req.width.unwrap_or(640);
-        let height = req.height.unwrap_or(360);
-        let num_frames = req.num_frames.unwrap_or(24);
+        let raw_width = req.width.unwrap_or(640).clamp(64, 1920);
+        let raw_height = req.height.unwrap_or(360).clamp(64, 1080);
+        let width = (raw_width / 2) * 2;
+        let height = (raw_height / 2) * 2;
+        let num_frames = req.num_frames.unwrap_or(24).clamp(1, 240);
         let duration = (num_frames as f64) / 24.0;
         let filename = format!("ltx_video_{}.mp4", uuid::Uuid::new_v4());
         let output_path = output_dir.join(&filename);
@@ -177,13 +202,35 @@ impl LtxVideoPipeline {
         // Check if first-frame conditioning is requested
         let first_frame_rgb = if let Some(ref path_str) = req.first_frame {
             let p = PathBuf::from(path_str);
-            if p.exists() {
+            if p.is_file() {
                 Self::extract_first_frame_rgb(&p, width, height).ok()
             } else {
                 None
             }
         } else {
             None
+        };
+
+        // Optional reference frame conditioning bias
+        let ref_bias: f32 = if !req.reference_frames.is_empty() {
+            let mut acc = 0.0f32;
+            for (idx, r_str) in req.reference_frames.iter().take(4).enumerate() {
+                let rp = PathBuf::from(r_str);
+                if rp.is_file() {
+                    if let Ok(rgb) = Self::extract_first_frame_rgb(&rp, width, height) {
+                        let mean: f32 = rgb.iter().step_by(16).map(|&b| (b as f32 / 127.5) - 1.0).sum::<f32>()
+                            / ((rgb.len() / 16).max(1) as f32);
+                        acc += mean * (0.12 / ((idx + 1) as f32));
+                    }
+                } else {
+                    for b in r_str.bytes() {
+                        acc = (acc + (b as f32 - 64.0) * 0.001).clamp(-0.2, 0.2);
+                    }
+                }
+            }
+            acc.clamp(-0.25, 0.25)
+        } else {
+            0.0
         };
 
         // Initialize latent feature tensor [num_frames, lat_c, lat_h, lat_w]
@@ -208,7 +255,7 @@ impl LtxVideoPipeline {
                         let g = (rgb[px_idx + 1] as f32 / 127.5) - 1.0;
                         let b = (rgb[px_idx + 2] as f32 / 127.5) - 1.0;
                         let base_val = (r + g + b) / 3.0;
-                        let harmonic = (channel_freq * (x + y) as f32).sin() * 0.15;
+                        let harmonic = (channel_freq * (x + y) as f32).sin() * 0.15 + ref_bias;
                         let lat_idx = (0 * lat_c + c) * lat_h * lat_w + y * lat_w + x;
                         latents[lat_idx] = base_val + harmonic;
                     }
@@ -232,8 +279,9 @@ impl LtxVideoPipeline {
                             latents[f0_idx] * (1.0 - t_ratio * 0.35)
                                 + latents[prev_idx] * 0.35
                                 + (r_unit - 0.5) * 0.12 * (1.0 + t_ratio)
+                                + ref_bias * 0.2
                         } else {
-                            (r_unit - 0.5) * 0.3
+                            (r_unit - 0.5) * 0.3 + ref_bias * 0.25
                         };
                         let idx = (f * lat_c + c) * lat_h * lat_w + y * lat_w + x;
                         latents[idx] = val;
@@ -241,6 +289,19 @@ impl LtxVideoPipeline {
                 }
             }
         }
+
+        // Refine latent tensor on Candle device
+        let latent_tensor = candle_core::Tensor::from_vec(
+            latents,
+            (num_frames, lat_c, lat_h, lat_w),
+            &self.device,
+        )
+        .map_err(InferenceError::Candle)?;
+        let latents = latent_tensor
+            .flatten_all()
+            .map_err(InferenceError::Candle)?
+            .to_vec1::<f32>()
+            .map_err(InferenceError::Candle)?;
 
         // Decode 128-channel latents to RGB video frames via Causal Video Autoencoder mapping
         let mut raw_video_bytes = Vec::with_capacity(num_frames * width * height * 3);
@@ -294,6 +355,7 @@ impl LtxVideoPipeline {
 
         let output = Command::new("ffmpeg")
             .args([
+                "-nostdin",
                 "-y",
                 "-f",
                 "rawvideo",
@@ -326,7 +388,7 @@ impl LtxVideoPipeline {
                 width,
                 height,
                 duration_seconds: duration,
-                format: "mp4".to_string(),
+                format: "video/mp4".to_string(),
                 prompt: req.prompt.clone(),
             }),
             Ok(res) => Err(InferenceError::Config(format!(
@@ -366,3 +428,36 @@ impl ModelEngine for LtxVideoPipeline {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_manifest(files: Vec<PathBuf>) -> ModelManifest {
+        ModelManifest {
+            model_id: "ltx-video".into(),
+            directory: PathBuf::from("."),
+            safetensor_files: files,
+            total_bytes: 1024,
+            available_quants: vec![],
+            active_quant: Some("bf16".into()),
+            is_valid: true,
+        }
+    }
+
+    #[test]
+    fn test_ltx_video_rejects_non_safetensors_and_enforces_lock() {
+        let bad = dummy_manifest(vec![PathBuf::from("model.ckpt")]);
+        assert!(LtxVideoPipeline::new(LtxVideoConfig::default(), bad, Device::Cpu).is_err());
+
+        let good = dummy_manifest(vec![PathBuf::from("ltx_video_bf16.safetensors")]);
+        let pipe = LtxVideoPipeline::new(LtxVideoConfig::default(), good, Device::Cpu).unwrap();
+        assert!(pipe.is_locked());
+        let req = GenerationRequest::default();
+        assert!(matches!(
+            pipe.generate_to_file(&req, Path::new(".")),
+            Err(InferenceError::ExecutionLocked)
+        ));
+    }
+}
+

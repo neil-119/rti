@@ -814,14 +814,20 @@ pub async fn create_take(
     }
     let mut take = Take::new(&claims.tenant_id, &dto);
     state.repo.create_take(&take).await?;
-    let runner_id =
-        match runner::resolve_target_runner(&*state.repo, &claims.tenant_id, &claims.uid).await {
-            Ok(runner_id) => runner_id,
-            Err(error) => {
-                let _ = state.repo.delete_take(&claims.tenant_id, &take.id).await;
-                return Err(error);
-            }
-        };
+    let runner_id = match runner::resolve_target_runner_for_model(
+        &*state.repo,
+        &claims.tenant_id,
+        &claims.uid,
+        take.model_id.as_deref(),
+    )
+    .await
+    {
+        Ok(runner_id) => runner_id,
+        Err(error) => {
+            let _ = state.repo.delete_take(&claims.tenant_id, &take.id).await;
+            return Err(error);
+        }
+    };
     let queued = runner::queue_take_job(
         &*state.repo,
         &state.config,

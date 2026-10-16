@@ -428,10 +428,27 @@ export async function createScene(): Promise<void> {
 
 async function pollTakeStatus(takeId: string): Promise<void> {
   const api = createRtiApiClient();
+  const startProjGen = projectLoadGeneration;
+  const startSceneGen = sceneLoadGeneration;
+  const startSceneId = state.selectedSceneId;
   for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 2000));
+    if (
+      projectLoadGeneration !== startProjGen ||
+      sceneLoadGeneration !== startSceneGen ||
+      state.selectedSceneId !== startSceneId
+    ) {
+      break;
+    }
     try {
       const updated = await api.getTake(takeId);
+      if (
+        projectLoadGeneration !== startProjGen ||
+        sceneLoadGeneration !== startSceneGen ||
+        state.selectedSceneId !== startSceneId
+      ) {
+        break;
+      }
       const idx = state.takes.findIndex((t) => t.id === takeId);
       if (idx !== -1) {
         state.takes[idx] = updated;

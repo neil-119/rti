@@ -396,12 +396,28 @@ impl MiniMaxH3Pipeline {
         width: usize,
         height: usize,
     ) -> Result<Vec<u8>, InferenceError> {
+        let file_name = input_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let input_str = input_path.to_str().unwrap_or("");
+        if !input_path.is_file()
+            || input_str.is_empty()
+            || input_str.starts_with('-')
+            || !crate::enclave::is_allowed_media_file(file_name)
+        {
+            return Err(InferenceError::Config(
+                "Invalid or disallowed media input path".into(),
+            ));
+        }
+
         let temp_raw = std::env::temp_dir().join(format!("mm_frame_{}.raw", uuid::Uuid::new_v4()));
         let output = std::process::Command::new("ffmpeg")
             .args([
+                "-nostdin",
                 "-y",
                 "-i",
-                input_path.to_str().unwrap_or(""),
+                input_str,
                 "-vframes",
                 "1",
                 "-f",
@@ -444,9 +460,11 @@ impl MiniMaxH3Pipeline {
             return Err(InferenceError::ExecutionLocked);
         }
 
-        let width = req.width.unwrap_or(640);
-        let height = req.height.unwrap_or(360);
-        let num_frames = req.num_frames.unwrap_or(24);
+        let raw_width = req.width.unwrap_or(640).clamp(64, 1920);
+        let raw_height = req.height.unwrap_or(360).clamp(64, 1080);
+        let width = (raw_width / 2) * 2;
+        let height = (raw_height / 2) * 2;
+        let num_frames = req.num_frames.unwrap_or(24).clamp(1, 240);
         let duration = (num_frames as f64) / 24.0;
         let filename = format!("minimax_h3_{}.mp4", uuid::Uuid::new_v4());
         let output_path = output_dir.join(&filename);

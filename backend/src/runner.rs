@@ -124,14 +124,28 @@ pub async fn queue_take_job(
             "1080p" | "1920x1080" => (1920, 1080),
             _ => (1280, 720),
         };
-        let duration_sec: f64 = p.duration.map(|d| {
-            let clean = d.trim_end_matches('s');
-            if let Some((min, sec)) = clean.split_once(':') {
-                min.parse::<f64>().unwrap_or(0.0) * 60.0 + sec.parse::<f64>().unwrap_or(5.0)
-            } else {
-                clean.parse::<f64>().unwrap_or(5.0)
-            }
-        }).unwrap_or(5.0);
+        let raw_duration: f64 = p
+            .duration
+            .map(|d| {
+                let clean = d.trim_end_matches('s');
+                if let Some((min, sec)) = clean.split_once(':') {
+                    let m = min.parse::<f64>().unwrap_or(0.0);
+                    let s = sec.parse::<f64>().unwrap_or(5.0);
+                    if m.is_finite() && s.is_finite() && m >= 0.0 && s >= 0.0 {
+                        m * 60.0 + s
+                    } else {
+                        5.0
+                    }
+                } else {
+                    clean.parse::<f64>().unwrap_or(5.0)
+                }
+            })
+            .unwrap_or(5.0);
+        let duration_sec = if raw_duration.is_finite() {
+            raw_duration.clamp(1.0, 15.0)
+        } else {
+            5.0
+        };
 
         let is_preview = p.quality == Some("preview");
         let (steps, guidance_scale, final_width, final_height) = if is_preview {
@@ -140,9 +154,9 @@ pub async fn queue_take_job(
             (16, 7.5, width, height)
         };
         let num_frames = if is_preview {
-            (duration_sec * 12.0).round().max(12.0) as usize
+            (duration_sec * 12.0).round().clamp(12.0, 180.0) as usize
         } else {
-            (duration_sec * 24.0).round().max(24.0) as usize
+            (duration_sec * 24.0).round().clamp(24.0, 360.0) as usize
         };
 
         let mut payload = serde_json::json!({
@@ -161,17 +175,63 @@ pub async fn queue_take_job(
         });
 
         if let Some(q) = p.quant {
-            payload["quant"] = serde_json::json!(q);
+            let trimmed_q = q.trim();
+            if trimmed_q.len() > 16
+                || !trimmed_q
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(ApiError::BadRequest(
+                    "quant must be a valid quantization identifier".to_string(),
+                ));
+            }
+            payload["quant"] = serde_json::json!(trimmed_q);
         }
         if let Some(ff) = p.first_frame {
-            payload["first_frame"] = serde_json::json!(ff);
+            let trimmed_ff = ff.trim();
+            if trimmed_ff.len() > 255
+                || trimmed_ff.contains("..")
+                || trimmed_ff.contains('\0')
+                || trimmed_ff.starts_with("data:")
+            {
+                return Err(ApiError::BadRequest(
+                    "first_frame must be a valid asset reference, not a path traversal or data URI"
+                        .to_string(),
+                ));
+            }
+            payload["first_frame"] = serde_json::json!(trimmed_ff);
         }
         if let Some(refs) = p.references {
+            if refs.len() > 16 {
+                return Err(ApiError::BadRequest(
+                    "references cannot exceed 16 asset identifiers".to_string(),
+                ));
+            }
+            for r in refs {
+                let tr = r.trim();
+                if tr.len() > 255
+                    || tr.contains("..")
+                    || tr.contains('\0')
+                    || tr.starts_with("data:")
+                {
+                    return Err(ApiError::BadRequest(
+                        "reference item must be a valid asset identifier".to_string(),
+                    ));
+                }
+            }
             payload["references"] = serde_json::json!(refs);
         }
         if let Some(c) = p.continuation {
             payload["continuation"] = serde_json::json!(c);
         }
+
+        let user_metadata = serde_json::json!({
+            "prompt": p.prompt.unwrap_or(""),
+            "quant": p.quant,
+            "first_frame": p.first_frame,
+            "references": p.references,
+        });
+        crate::signal::validate_control_payload(&user_metadata, crate::signal::MAX_METADATA_BYTES)?;
 
         let mut j = Job::new(
             p.tenant_id,
