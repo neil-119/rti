@@ -7,8 +7,16 @@ use rti_runner::inference::wan2_1::{Wan2_1Config, Wan2_1Pipeline};
 use rti_runner::inference::GenerationRequest;
 use rti_runner::model_store::ModelManifest;
 
+fn get_ffmpeg_bin() -> &'static str {
+    if Path::new(r"C:\bin\ffmpeg.exe").exists() {
+        r"C:\bin\ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    }
+}
+
 fn extract_frame_at_end(video_path: &Path, output_frame: &Path) {
-    let status = Command::new("ffmpeg")
+    let status = Command::new(get_ffmpeg_bin())
         .args([
             "-nostdin",
             "-y",
@@ -29,7 +37,7 @@ fn extract_frame_at_end(video_path: &Path, output_frame: &Path) {
 }
 
 fn extract_first_frame(video_path: &Path, output_frame: &Path) {
-    let status = Command::new("ffmpeg")
+    let status = Command::new(get_ffmpeg_bin())
         .args([
             "-nostdin",
             "-y",

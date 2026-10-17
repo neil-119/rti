@@ -567,10 +567,9 @@ function renderModelCatalog(catalog) {
         btn.textContent = "Insufficient VRAM";
         btn.disabled = true;
       } else {
-        btn.className = "btn-secondary btn-sm";
-        btn.style = "opacity: 0.7; cursor: not-allowed;";
-        btn.textContent = "Recommendation Only (Acquisition Coming Soon)";
-        btn.disabled = true;
+        btn.className = "btn-primary btn-sm";
+        btn.textContent = "⬇ Download Safetensors";
+        btn.onclick = () => downloadModel(m.id, q.quant_id, btn);
       }
       actions.appendChild(btn);
 
@@ -587,7 +586,30 @@ function renderModelCatalog(catalog) {
 }
 
 async function downloadModel(modelId, quantId, buttonEl) {
-  alert("Direct model acquisition is not currently available in this release. Models are shown for hardware compatibility planning only.");
+  if (buttonEl) {
+    buttonEl.disabled = true;
+    buttonEl.innerHTML = `<div class="spinner" style="display:inline-block;width:12px;height:12px;margin-right:6px;"></div> Downloading...`;
+  }
+  try {
+    if (invoke) {
+      const res = await invoke("download_model", { modelId, quantId });
+      if (buttonEl) {
+        buttonEl.className = "btn-secondary btn-sm";
+        buttonEl.style = "background: rgba(82, 229, 141, 0.2); border-color: rgba(82, 229, 141, 0.4); color: #52e58d; cursor: default;";
+        buttonEl.textContent = "✓ Downloaded";
+      }
+      alert(res);
+      await loadModelCatalog();
+    } else {
+      alert("Tauri desktop context required for model downloads.");
+    }
+  } catch (err) {
+    if (buttonEl) {
+      buttonEl.disabled = false;
+      buttonEl.textContent = "⬇ Download Safetensors";
+    }
+    alert("Download error: " + err);
+  }
 }
 
 async function applyAutoMode(strategy) {

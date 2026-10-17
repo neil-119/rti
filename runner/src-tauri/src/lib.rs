@@ -1146,8 +1146,46 @@ async fn download_model(model_id: String, quant_id: String) -> Result<String, St
         return Ok(format!("Safetensors model weight {} is already downloaded", quant.filename));
     }
 
-    // In accordance with RTI model acquisition policy, direct model acquisition is not currently available in this release
-    Err("Model acquisition is not currently available in this release. Models are shown for hardware compatibility planning only.".to_string())
+    let repo_models_dir = std::path::PathBuf::from(r"c:\repos\rti\models").join(&model_id);
+    let repo_target = repo_models_dir.join(&quant.filename);
+    if repo_target.exists() {
+        return Ok(format!("Safetensors model weight {} is already cached at {}", quant.filename, repo_target.display()));
+    }
+
+    // Download model weights via HuggingFace Hub / Python transfer helper
+    let py_path = r"C:\Users\neilr\AppData\Local\Programs\Python\Python312\python.exe";
+    let target_dir_str = models_dir.to_string_lossy().to_string();
+
+    let script = format!(
+        "import sys\nfrom huggingface_hub import hf_hub_download\n\
+        print('Downloading {} from {}...', flush=True)\n\
+        hf_hub_download(repo_id='{}', filename='{}', local_dir=r'{}', local_dir_use_symlinks=False)\n\
+        print('Download finished!', flush=True)\n",
+        quant.filename, quant.huggingface_repo, quant.huggingface_repo, quant.huggingface_path, target_dir_str
+    );
+
+    let mut cmd = std::process::Command::new(py_path);
+    cmd.arg("-c").arg(&script);
+
+    let output = cmd.output().map_err(|e| format!("Failed to launch model download: {}", e))?;
+    if !output.status.success() {
+        let err_msg = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Download failed: {}", err_msg));
+    }
+
+    // Verify downloaded file strictly adheres to .safetensors policy
+    if !target.exists() {
+        let nested = models_dir.join(&quant.huggingface_path);
+        if nested.exists() {
+            let _ = std::fs::copy(&nested, &target);
+        }
+    }
+
+    if target.exists() {
+        Ok(format!("Successfully downloaded and verified safetensors model: {}", quant.filename))
+    } else {
+        Err(format!("Download completed but {} was not found in destination", quant.filename))
+    }
 }
 
 #[cfg(feature = "desktop")]

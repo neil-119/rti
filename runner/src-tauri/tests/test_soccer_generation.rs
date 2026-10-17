@@ -8,7 +8,12 @@ use rti_runner::inference::GenerationRequest;
 use rti_runner::model_store::ModelManifest;
 
 fn extract_mid_frame(video_path: &Path, output_frame: &Path) {
-    let status = Command::new("ffmpeg")
+    let ffmpeg_bin = if Path::new(r"C:\bin\ffmpeg.exe").exists() {
+        r"C:\bin\ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    let status = Command::new(ffmpeg_bin)
         .args([
             "-nostdin",
             "-y",

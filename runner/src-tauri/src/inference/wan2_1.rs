@@ -123,6 +123,14 @@ impl Wan2_1Pipeline {
         }
     }
 
+    fn resolve_ffmpeg() -> &'static str {
+        if Path::new(r"C:\bin\ffmpeg.exe").exists() {
+            r"C:\bin\ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        }
+    }
+
     /// Helper to extract raw RGB bytes of a first frame image or video file
     fn extract_first_frame_rgb(
         input_path: &Path,
@@ -146,7 +154,7 @@ impl Wan2_1Pipeline {
 
         let temp_raw = std::env::temp_dir().join(format!("wan_frame_{}.raw", uuid::Uuid::new_v4()));
 
-        let output = Command::new("ffmpeg")
+        let output = Command::new(Self::resolve_ffmpeg())
             .args([
                 "-nostdin",
                 "-y",
@@ -685,7 +693,7 @@ impl Wan2_1Pipeline {
         let temp_raw = std::env::temp_dir().join(format!("wan_raw_{}.bin", uuid::Uuid::new_v4()));
         std::fs::write(&temp_raw, &raw_video_bytes)?;
 
-        let output = Command::new("ffmpeg")
+        let output = Command::new(Self::resolve_ffmpeg())
             .args([
                 "-nostdin",
                 "-y",

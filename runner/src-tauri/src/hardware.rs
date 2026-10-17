@@ -315,6 +315,22 @@ pub fn get_models_directory(enclave_dir: &Path) -> PathBuf {
     dir
 }
 
+fn check_model_downloaded(model_id: &str, filename: &str, models_dir: &Path) -> bool {
+    if models_dir.join(filename).exists() {
+        return true;
+    }
+    if std::path::PathBuf::from(r"c:\repos\rti\models").join(model_id).join(filename).exists() {
+        return true;
+    }
+    if std::path::PathBuf::from(r"c:\repos\rti\models\minimax-h3").join(filename).exists() {
+        return true;
+    }
+    if std::path::PathBuf::from(r"c:\repos\rti\test_models").join(model_id).join(filename).exists() {
+        return true;
+    }
+    false
+}
+
 pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalogResponse {
     let _models_dir = get_models_directory(enclave_dir);
 
@@ -330,8 +346,8 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             size_gb: 14.88,
             min_vram_gb: 16.0,
             is_compatible: specs.gpu_vram_gb >= 16.0,
-            is_downloaded: false,
-            download_progress: None,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_w6a8.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_w6a8.safetensors", &_models_dir) { Some(1.0) } else { None },
             recommended_for: Some("parallelism".to_string()),
         },
         ModelQuant {
@@ -344,8 +360,8 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             size_gb: 19.52,
             min_vram_gb: 24.0,
             is_compatible: specs.gpu_vram_gb >= 24.0,
-            is_downloaded: false,
-            download_progress: None,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_fp8_scaled.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_fp8_scaled.safetensors", &_models_dir) { Some(1.0) } else { None },
             recommended_for: Some("quality_balanced".to_string()),
         },
         ModelQuant {
@@ -358,8 +374,8 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             size_gb: 19.53,
             min_vram_gb: 24.0,
             is_compatible: specs.gpu_vram_gb >= 24.0,
-            is_downloaded: false,
-            download_progress: None,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
             recommended_for: None,
         },
         ModelQuant {
@@ -372,8 +388,8 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             size_gb: 31.70,
             min_vram_gb: 36.0,
             is_compatible: specs.gpu_vram_gb >= 36.0,
-            is_downloaded: false,
-            download_progress: None,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_fl2va_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
             recommended_for: Some("quality".to_string()),
         },
         ModelQuant {
@@ -386,8 +402,8 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             size_gb: 37.46,
             min_vram_gb: 44.0,
             is_compatible: specs.gpu_vram_gb >= 44.0,
-            is_downloaded: false,
-            download_progress: None,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_bf16.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_bf16.safetensors", &_models_dir) { Some(1.0) } else { None },
             recommended_for: None,
         },
         ModelQuant {
@@ -400,8 +416,8 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             size_gb: 61.73,
             min_vram_gb: 72.0,
             is_compatible: specs.gpu_vram_gb >= 72.0,
-            is_downloaded: false,
-            download_progress: None,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_bf16.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_fl2va_bf16.safetensors", &_models_dir) { Some(1.0) } else { None },
             recommended_for: None,
         },
     ];
