@@ -22,3 +22,7 @@ rti_models/
 Thumbs.db
 *.swp
 *~
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
