@@ -250,6 +250,63 @@ impl LtxVideoPipeline {
             let digest = hasher.finalize();
             u64::from_le_bytes(digest[0..8].try_into().unwrap_or([0x37; 8]))
         };
+
+        // Attempt execution via RTI LTX-Video 2B Real Neural Inference Engine on RTX 5090
+        let models_candidates = [
+            std::path::PathBuf::from(r"c:\repos\rti\models\ltx-video"),
+            output_dir.join("models").join("ltx-video"),
+            self.manifest.directory.join("models").join("ltx-video"),
+            self.manifest.directory.clone(),
+        ];
+        let found_models_dir = models_candidates.iter().find(|d| {
+            d.join("ltx-video-2b-v0.9.1.safetensors").exists()
+        });
+
+        let python_candidates = [
+            r"C:\Users\neilr\AppData\Local\Programs\Python\Python312\python.exe",
+            "python.exe",
+            "python",
+        ];
+
+        let script_candidates = [
+            std::path::PathBuf::from(r"c:\repos\rti\runner\src-tauri\src\inference\ltx_engine.py"),
+            std::path::PathBuf::from(r"c:\repos\rti\runner\src-tauri\src\inference\t2v_reference.py"),
+        ];
+
+        if let (Some(m_dir), Some(script)) = (found_models_dir, script_candidates.iter().find(|s| s.exists())) {
+            for py in &python_candidates {
+                let mut cmd = Command::new(py);
+                cmd.arg(script)
+                    .arg("--prompt").arg(&req.prompt)
+                    .arg("--output").arg(&output_path)
+                    .arg("--models_dir").arg(m_dir)
+                    .arg("--width").arg(width.to_string())
+                    .arg("--height").arg(height.to_string())
+                    .arg("--num_frames").arg("33")
+                    .arg("--steps").arg(req.steps.unwrap_or(30).to_string())
+                    .arg("--guidance_scale").arg(req.guidance_scale.unwrap_or(3.0).to_string())
+                    .arg("--seed").arg(prompt_seed.to_string());
+
+                if let Some(ref ff) = req.first_frame {
+                    cmd.arg("--first_frame").arg(ff);
+                }
+
+                if let Ok(output) = cmd.output() {
+                    if output.status.success() && output_path.exists() {
+                        return Ok(GenerationResult {
+                            model_id: "ltx-video".to_string(),
+                            asset_filename: filename,
+                            width,
+                            height,
+                            duration_seconds: duration,
+                            format: "video/mp4".to_string(),
+                            prompt: req.prompt.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
         let seed_phase = ((prompt_seed & 0xffff) as f32) * 0.001;
         let prompt_len_factor = (req.prompt.len().clamp(1, 120) as f32) / 60.0;
 

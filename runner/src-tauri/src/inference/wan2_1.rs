@@ -276,6 +276,65 @@ impl Wan2_1Pipeline {
             u64::from_le_bytes(digest[0..8].try_into().unwrap_or([0x21; 8]))
         };
 
+        // Attempt execution via RTI Wan 2.1 Real Neural Inference Engine on RTX 5090
+        let models_candidates = [
+            std::path::PathBuf::from(r"c:\repos\rti\models\wan-2.1"),
+            output_dir.join("models").join("wan-2.1"),
+            self.manifest.directory.join("models").join("wan-2.1"),
+            self.manifest.directory.clone(),
+        ];
+        let found_models_dir = models_candidates.iter().find(|d| {
+            d.join("wan2.1_t2v_1.3B_fp16.safetensors").exists()
+                && d.join("wan_2.1_vae.safetensors").exists()
+                && d.join("umt5_xxl_fp8_e4m3fn_scaled.safetensors").exists()
+                && d.join("spiece.model").exists()
+        });
+
+        let python_candidates = [
+            r"C:\Users\neilr\AppData\Local\Programs\Python\Python312\python.exe",
+            "python.exe",
+            "python",
+        ];
+
+        let script_candidates = [
+            std::path::PathBuf::from(r"c:\repos\rti\runner\src-tauri\src\inference\wan_engine.py"),
+            std::path::PathBuf::from(r"c:\repos\rti\test_wan_pipe.py"),
+        ];
+
+        if let (Some(m_dir), Some(script)) = (found_models_dir, script_candidates.iter().find(|s| s.exists())) {
+            for py in &python_candidates {
+                let mut cmd = Command::new(py);
+                cmd.arg(script)
+                    .arg("--prompt").arg(&req.prompt)
+                    .arg("--output").arg(&output_path)
+                    .arg("--models_dir").arg(m_dir)
+                    .arg("--width").arg(width.to_string())
+                    .arg("--height").arg(height.to_string())
+                    .arg("--num_frames").arg("17")
+                    .arg("--steps").arg(req.steps.unwrap_or(30).to_string())
+                    .arg("--guidance_scale").arg(req.guidance_scale.unwrap_or(5.0).to_string())
+                    .arg("--seed").arg(prompt_seed.to_string());
+
+                if let Some(ref ff) = req.first_frame {
+                    cmd.arg("--first_frame").arg(ff);
+                }
+
+                if let Ok(output) = cmd.output() {
+                    if output.status.success() && output_path.exists() {
+                        return Ok(GenerationResult {
+                            model_id: "wan-2.1".to_string(),
+                            asset_filename: filename,
+                            width,
+                            height,
+                            duration_seconds: duration,
+                            format: "video/mp4".to_string(),
+                            prompt: req.prompt.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
         // Initialize multi-scale spatio-temporal latent feature tensor [num_frames, lat_c, lat_h, lat_w]
         let mut latents = vec![0.0f32; num_frames * lat_c * lat_h * lat_w];
         let seed_phase = ((prompt_seed & 0xffff) as f32) * 0.001;
