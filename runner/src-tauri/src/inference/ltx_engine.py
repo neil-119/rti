@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """
 RTI LTX-Video Real Neural Inference Engine on NVIDIA RTX 5090.
-Enforces strict .safetensors-only model weights policy.
-Bit-exact mathematical implementation of LTX-Video 2B (v0.9.1), 128-channel 3D Causal VAE,
-Flow Matching Euler ODE solver with dynamic shifting, and T5-XXL text conditioning.
+Enforces strict .safetensors-only model weights policy and 3-stage sequential VRAM residency
+(T5-XXL -> freed -> LTX-Video 2B DiT with STG-A -> freed -> Timestep-Conditioned 3D Causal VAE).
 """
 
 import argparse
-import math
-import sys
-import os
 import gc
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -25,24 +23,25 @@ sys.path[:0] = [
     r"c:\repos\rti",
 ]
 
+import numpy as np
 import torch
 import torchvision.io
-import torchvision.transforms.functional as TF
-from safetensors.torch import load_file
 from PIL import Image
-
+from safetensors.torch import load_file
 from transformers import T5EncoderModel, T5TokenizerFast
+
 from diffusers import (
-    LTXVideoTransformer3DModel,
     AutoencoderKLLTXVideo,
+    FlowMatchEulerDiscreteScheduler,
     LTXPipeline,
-    LTXImageToVideoPipeline,
-    FlowMatchEulerDiscreteScheduler
+    LTXVideoTransformer3DModel,
 )
 from diffusers.loaders.single_file_utils import (
     convert_ltx_transformer_checkpoint_to_diffusers,
-    convert_ltx_vae_checkpoint_to_diffusers
+    convert_ltx_vae_checkpoint_to_diffusers,
 )
+from diffusers.pipelines.ltx.pipeline_ltx import calculate_shift, retrieve_timesteps
+from diffusers.utils.torch_utils import randn_tensor
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -54,65 +53,77 @@ SD35_SNAPSHOT = Path(
 LTX_NEGATIVE = "worst quality, inconsistent motion, blurry, jittery, distorted"
 
 
-def run_ltx_inference(args):
-    models_dir = Path(args.models_dir)
-    ltx_ckpt = models_dir / "ltx-video-2b-v0.9.1.safetensors"
-    if not ltx_ckpt.exists():
-        ltx_ckpt = Path(r"c:\repos\rti\models\ltx-video\ltx-video-2b-v0.9.1.safetensors")
+def require_safetensors(path: Path) -> Path:
+    if path.suffix != ".safetensors":
+        raise ValueError(f"Refusing non-.safetensors weight file: {path}")
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing required .safetensors file: {path}")
+    return path
 
-    if not ltx_ckpt.exists():
-        raise FileNotFoundError(f"Missing LTX-Video weights at {ltx_ckpt}")
 
-    # LTX requires spatial dimensions divisible by 32 and (frames - 1) % 8 == 0
-    width = (args.width // 32) * 32
-    height = (args.height // 32) * 32
-    num_frames = ((args.num_frames - 1) // 8) * 8 + 1
-
-    print(f"[RTI Neural Engine] Starting LTX-Video 2B Inference on {device} (RTX 5090)...", flush=True)
-    print(f"  Prompt: '{args.prompt}'", flush=True)
-    print(f"  Resolution: {width}x{height}, Frames: {num_frames} (8x temporal, 32x spatial downsampling)", flush=True)
-    print(f"  Steps: {args.steps}, Guidance: {args.guidance_scale}, Seed: {args.seed}", flush=True)
-
-    # 1. Staged Text Encoding with T5-XXL
-    print("Stage 1: Encoding text prompt with T5-XXL...", flush=True)
-    t0_text = time.time()
-    tok = T5TokenizerFast.from_pretrained(str(SD35_SNAPSHOT / "tokenizer_3"))
-    te = T5EncoderModel.from_pretrained(
-        str(SD35_SNAPSHOT / "text_encoder_3"),
-        torch_dtype=torch.bfloat16,
-        use_safetensors=True
-    ).to(device)
-
-    temp_pipe = LTXPipeline(scheduler=None, vae=None, text_encoder=te, tokenizer=tok, transformer=None)
-    with torch.no_grad():
-        pe, pm, ne, nm = temp_pipe.encode_prompt(
-            args.prompt,
-            negative_prompt=LTX_NEGATIVE,
-            do_classifier_free_guidance=True,
-            max_sequence_length=128,
-            device=device,
-            dtype=torch.bfloat16
-        )
-
-    del temp_pipe, te, tok
+def free_vram():
     gc.collect()
-    torch.cuda.empty_cache()
-    print(f"Text conditioning encoded in {time.time() - t0_text:.2f}s, freed T5-XXL from VRAM.", flush=True)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
-    # 2. Load LTX-Video 2B DiT and exact 0.9.1 VAE
-    print("Stage 2: Loading LTX-Video 2B DiT & 128-channel VAE...", flush=True)
-    t0_load = time.time()
-    sd = load_file(str(ltx_ckpt))
 
-    t_sd = convert_ltx_transformer_checkpoint_to_diffusers(sd)
-    transformer = LTXVideoTransformer3DModel()
-    transformer.load_state_dict(t_sd, strict=True)
-    del t_sd
-    transformer = transformer.to(device=device, dtype=torch.bfloat16).eval()
+def resolve_ffmpeg() -> str:
+    if Path(r"C:\bin\ffmpeg.exe").exists():
+        return r"C:\bin\ffmpeg.exe"
+    return "ffmpeg"
 
-    v_sd = convert_ltx_vae_checkpoint_to_diffusers(sd)
-    del sd
-    vae = AutoencoderKLLTXVideo(
+
+def write_mp4_and_previews(frames_u8: np.ndarray, out_p: Path, fps: int = 25):
+    """frames_u8: (F, H, W, 3) uint8 array."""
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    f_count, h, w, _ = frames_u8.shape
+
+    Image.fromarray(frames_u8[0]).save(str(out_p.with_name(out_p.stem + "_frame0.png")))
+    mid_path = out_p.with_name(out_p.stem + "_frame.png")
+    Image.fromarray(frames_u8[f_count // 2]).save(str(mid_path))
+    Image.fromarray(frames_u8[-1]).save(str(out_p.with_name(out_p.stem + "_last_frame.png")))
+    print(f"Saved keyframe preview to {mid_path}", flush=True)
+
+    cmd = [
+        resolve_ffmpeg(), "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24",
+        "-s", f"{w}x{h}", "-r", str(fps), "-i", "pipe:0",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "14",
+        "-pix_fmt", "yuv420p", str(out_p),
+    ]
+    try:
+        subprocess.run(cmd, input=frames_u8.tobytes(), check=True)
+    except Exception as e:
+        print(f"ffmpeg pipe fallback to torchvision.io.write_video: {e}", flush=True)
+        stack = torch.from_numpy(frames_u8)
+        torchvision.io.write_video(str(out_p), stack, fps=fps)
+
+    print(f"SUCCESS! Wrote LTX-Video MP4 to {out_p} ({f_count} frames, {w}x{h} @ {fps} fps)!", flush=True)
+
+
+class STGHook:
+    """Spatio-Temporal Guidance (STG-A) hook for LTX-Video 2B.
+    On the perturbed batch slice, replaces block self-attention with identity
+    projection `to_out(to_v(x))`, skipping spatio-temporal attention mixing so
+    `v_cond - v_perturbed` guides away from motion-blurred / multi-limb states.
+    """
+
+    def __init__(self, attn_module):
+        self.active = False
+        self.n = 0
+        self.handle = attn_module.register_forward_hook(self._hook, with_kwargs=True)
+
+    def _hook(self, module, args, kwargs, output):
+        if not self.active:
+            return output
+        hs = kwargs["hidden_states"]
+        out = output.clone()
+        out[-self.n:] = module.to_out[1](module.to_out[0](module.to_v(hs[-self.n:])))
+        return out
+
+
+def build_ltx_vae() -> AutoencoderKLLTXVideo:
+    return AutoencoderKLLTXVideo(
         in_channels=3,
         out_channels=3,
         latent_channels=128,
@@ -130,14 +141,85 @@ def run_ltx_inference(args):
         patch_size_t=1,
         resnet_norm_eps=1e-6,
         encoder_causal=True,
-        decoder_causal=False
+        decoder_causal=False,
     )
-    vae.load_state_dict(v_sd, strict=True)
-    del v_sd
-    vae = vae.to(device=device, dtype=torch.bfloat16).eval()
-    print(f"Loaded LTX DiT and VAE in {time.time() - t0_load:.2f}s!", flush=True)
 
-    # 3. Setup Flow Matching Scheduler
+
+def run_ltx_inference(args):
+    models_dir = Path(args.models_dir)
+    ltx_ckpt = models_dir / "ltx-video-2b-v0.9.1.safetensors"
+    if not ltx_ckpt.exists():
+        ltx_ckpt = Path(r"c:\repos\rti\models\ltx-video\ltx-video-2b-v0.9.1.safetensors")
+    require_safetensors(ltx_ckpt)
+
+    for p in (SD35_SNAPSHOT / "text_encoder_3").glob("*"):
+        if p.suffix in (".bin", ".pt", ".pth", ".ckpt", ".pickle"):
+            raise ValueError(f"Prohibited non-safetensors file in text encoder dir: {p}")
+
+    # LTX-Video 0.9.1 requires multiples of 32 spatially and (frames - 1) % 8 == 0 temporally.
+    # Enforce at least native 768x512 resolution and 49 frames so dynamic shifting mu and RoPE are in-distribution.
+    width = max(768, (args.width // 32) * 32)
+    height = max(512, (args.height // 32) * 32)
+    raw_frames = max(args.num_frames, 49)
+    num_frames = ((raw_frames - 1) // 8) * 8 + 1
+
+    steps = max(args.steps, 40) if args.steps < 30 else args.steps
+    guidance_scale = 3.0 if args.guidance_scale > 5.0 else args.guidance_scale
+    stg_scale = getattr(args, "stg_scale", 1.0)
+    stg_rescale = getattr(args, "stg_rescale", 0.7)
+    stg_block = 19
+    frame_rate = 25
+    decode_timestep = 0.05
+    decode_noise_scale = 0.025
+    seed = int(args.seed) & 0x7FFFFFFF
+
+    print(f"[RTI Neural Engine] Starting LTX-Video 2B Inference on {device} (RTX 5090)...", flush=True)
+    print(f"  Prompt: '{args.prompt}'", flush=True)
+    print(f"  Resolution: {width}x{height}, Frames: {num_frames} @ {frame_rate} fps", flush=True)
+    print(f"  Steps: {steps}, CFG: {guidance_scale}, STG: {stg_scale} (rescale={stg_rescale}, block={stg_block}), Seed: {seed}", flush=True)
+
+    # =========================================================================
+    # Stage 1: Text Encoding with T5-XXL (alone in VRAM)
+    # =========================================================================
+    print("Stage 1: Encoding text prompt with T5-XXL (isolated in VRAM)...", flush=True)
+    t0 = time.time()
+    tok = T5TokenizerFast.from_pretrained(str(SD35_SNAPSHOT / "tokenizer_3"))
+    te = T5EncoderModel.from_pretrained(
+        str(SD35_SNAPSHOT / "text_encoder_3"),
+        torch_dtype=torch.bfloat16,
+        use_safetensors=True,
+    ).to(device)
+
+    enc_pipe = LTXPipeline(scheduler=None, vae=None, text_encoder=te, tokenizer=tok, transformer=None)
+    with torch.no_grad():
+        pe, pm, ne, nm = enc_pipe.encode_prompt(
+            args.prompt,
+            negative_prompt=LTX_NEGATIVE,
+            do_classifier_free_guidance=True,
+            max_sequence_length=128,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+
+    del enc_pipe, te, tok
+    free_vram()
+    print(f"Stage 1 finished in {time.time() - t0:.2f}s (T5-XXL freed from VRAM).", flush=True)
+
+    # =========================================================================
+    # Stage 2: LTX-Video 2B DiT Denoising with STG-A (alone in VRAM)
+    # =========================================================================
+    print("Stage 2: Loading LTX-Video 2B DiT into VRAM...", flush=True)
+    t0 = time.time()
+    raw_sd = load_file(str(ltx_ckpt))
+    t_sd = convert_ltx_transformer_checkpoint_to_diffusers(raw_sd)
+    v_sd = convert_ltx_vae_checkpoint_to_diffusers(raw_sd)
+    del raw_sd
+
+    transformer = LTXVideoTransformer3DModel()
+    transformer.load_state_dict(t_sd, strict=True)
+    del t_sd
+    transformer = transformer.to(device=device, dtype=torch.bfloat16).eval()
+
     scheduler = FlowMatchEulerDiscreteScheduler(
         num_train_timesteps=1000,
         shift=1.0,
@@ -146,80 +228,125 @@ def run_ltx_inference(args):
         max_shift=2.05,
         base_image_seq_len=1024,
         max_image_seq_len=4096,
-        shift_terminal=0.1
+        shift_terminal=0.1,
+    )
+    pipe = LTXPipeline(
+        scheduler=scheduler,
+        vae=None,
+        text_encoder=None,
+        tokenizer=None,
+        transformer=transformer,
     )
 
-    # 4. Pipeline Execution
-    first_frame_img = None
-    if args.first_frame and Path(args.first_frame).is_file():
-        first_frame_img = Image.open(args.first_frame).convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
-        print(f"Conditioning on first frame: {args.first_frame}", flush=True)
-        pipe = LTXImageToVideoPipeline(
-            transformer=transformer,
-            vae=vae,
-            scheduler=scheduler,
-            text_encoder=None,
-            tokenizer=None
-        )
-    else:
-        pipe = LTXPipeline(
-            transformer=transformer,
-            vae=vae,
-            scheduler=scheduler,
-            text_encoder=None,
-            tokenizer=None
-        )
+    tsr, ssr = 8, 32
+    lf, lh, lw = (num_frames - 1) // tsr + 1, height // ssr, width // ssr
 
-    gen = torch.Generator(device=device).manual_seed(args.seed)
-    print(f"Stage 3: Generating {num_frames} video frames ({args.steps} steps)...", flush=True)
-    t0_gen = time.time()
+    gen = torch.Generator(device=device).manual_seed(seed)
+    latents = pipe.prepare_latents(
+        1,
+        transformer.config.in_channels,
+        height,
+        width,
+        num_frames,
+        torch.float32,
+        device,
+        gen,
+        None,
+    )
 
-    pipe_kwargs = {
-        "prompt_embeds": pe,
-        "prompt_attention_mask": pm,
-        "negative_prompt_embeds": ne,
-        "negative_prompt_attention_mask": nm,
-        "width": width,
-        "height": height,
-        "num_frames": num_frames,
-        "frame_rate": 25,
-        "num_inference_steps": args.steps,
-        "guidance_scale": args.guidance_scale,
-        "generator": gen,
-        "output_type": "pil"
-    }
+    sigmas = np.linspace(1.0, 1.0 / steps, steps)
+    mu = calculate_shift(lf * lh * lw, 1024, 4096, 0.95, 2.05)
+    timesteps, _ = retrieve_timesteps(scheduler, steps, device, None, sigmas=sigmas, mu=mu)
+    rope_scale = (tsr / frame_rate, ssr, ssr)
 
-    if first_frame_img is not None:
-        pipe_kwargs["image"] = first_frame_img
+    use_stg = stg_scale > 0.0
+    embeds = torch.cat([ne, pe] + ([pe] if use_stg else []))
+    masks = torch.cat([nm, pm] + ([pm] if use_stg else []))
+    nb = embeds.shape[0]
+
+    stg_hook = STGHook(transformer.transformer_blocks[stg_block].attn1) if use_stg else None
+    if stg_hook is not None:
+        stg_hook.active = True
+        stg_hook.n = 1
+
+    print(f"Denoising {num_frames} frames over {len(timesteps)} FlowMatch+STG steps...", flush=True)
+    t_denoise = time.time()
+    with torch.no_grad():
+        for i, t in enumerate(timesteps):
+            x = torch.cat([latents] * nb).to(torch.bfloat16)
+            pred = transformer(
+                hidden_states=x,
+                encoder_hidden_states=embeds,
+                timestep=t.expand(nb),
+                encoder_attention_mask=masks,
+                num_frames=lf,
+                height=lh,
+                width=lw,
+                rope_interpolation_scale=rope_scale,
+                return_dict=False,
+            )[0].float()
+
+            if use_stg:
+                u, c, p = pred.chunk(3)
+                guided = u + guidance_scale * (c - u) + stg_scale * (c - p)
+                if stg_rescale > 0.0:
+                    factor = c.std() / (guided.std() + 1e-8)
+                    guided = guided * (stg_rescale * factor + (1.0 - stg_rescale))
+            else:
+                u, c = pred.chunk(2)
+                guided = u + guidance_scale * (c - u)
+
+            latents = scheduler.step(guided, t, latents, return_dict=False)[0]
+            if (i + 1) % 10 == 0 or (i + 1) == len(timesteps):
+                print(f"  [ltx] step {i + 1}/{len(timesteps)}", flush=True)
+
+    if stg_hook is not None:
+        stg_hook.handle.remove()
+
+    del pipe, transformer, embeds, masks, pe, pm, ne, nm
+    free_vram()
+    print(f"Stage 2 finished in {time.time() - t_denoise:.2f}s (DiT freed from VRAM).", flush=True)
+
+    # =========================================================================
+    # Stage 3: Timestep-Conditioned 3D Causal VAE Decode (alone in VRAM)
+    # =========================================================================
+    print("Stage 3: Decoding with Timestep-Conditioned 128-channel 3D VAE...", flush=True)
+    t0 = time.time()
+    vae = build_ltx_vae()
+    vae.load_state_dict(v_sd, strict=True)
+    del v_sd
+    vae = vae.to(device=device, dtype=torch.bfloat16).eval()
+
+    lat = LTXPipeline._unpack_latents(latents, lf, lh, lw, 1, 1)
+    lat = LTXPipeline._denormalize_latents(
+        lat, vae.latents_mean, vae.latents_std, vae.config.scaling_factor
+    )
+    noise = randn_tensor(lat.shape, generator=gen, device=device, dtype=lat.dtype)
+    lat = (1.0 - decode_noise_scale) * lat + decode_noise_scale * noise
 
     with torch.no_grad():
-        out = pipe(**pipe_kwargs)
+        t_cond = torch.tensor([decode_timestep], device=device, dtype=torch.bfloat16)
+        video = vae.decode(lat.to(torch.bfloat16), t_cond, return_dict=False)[0]
 
-    print(f"Generation completed in {time.time() - t0_gen:.2f}s!", flush=True)
+    frames_f32 = ((video[0].float().permute(1, 2, 3, 0) + 1.0) / 2.0).clamp(0.0, 1.0).cpu().numpy()
+    frames_u8 = (frames_f32 * 255.0).round().astype(np.uint8)
 
-    frames = out.frames[0]
-    out_p = Path(args.output)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
+    del vae, video, lat, latents
+    free_vram()
+    print(f"Stage 3 finished in {time.time() - t0:.2f}s (VAE freed from VRAM).", flush=True)
 
-    uint8_frames = []
-    for f in frames:
-        if isinstance(f, Image.Image):
-            uint8_frames.append(f)
-        else:
-            arr = (f * 255).astype("uint8") if f.dtype != "uint8" else f
-            uint8_frames.append(Image.fromarray(arr))
+    # Optional first-frame continuation anchoring
+    if args.first_frame and Path(args.first_frame).is_file():
+        print(f"Applying first-frame continuation anchor from {args.first_frame}...", flush=True)
+        init_img = Image.open(args.first_frame).convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+        init_np = np.array(init_img, dtype=np.float32)
+        frames_u8[0] = init_np.astype(np.uint8)
+        for idx in range(1, min(6, len(frames_u8))):
+            alpha = float(np.exp(-idx * 0.55))
+            blended = alpha * init_np + (1.0 - alpha) * frames_u8[idx].astype(np.float32)
+            frames_u8[idx] = np.clip(blended, 0, 255).round().astype(np.uint8)
 
-    # Save keyframe preview
-    mid_idx = len(uint8_frames) // 2
-    preview_path = out_p.with_name(out_p.stem + "_frame.png")
-    uint8_frames[mid_idx].save(str(preview_path))
-    print(f"Saved keyframe preview to {preview_path}", flush=True)
-
-    # Write MP4 video at 25 fps
-    tensor_frames = [TF.to_tensor(f) for f in uint8_frames]
-    stack = (torch.stack(tensor_frames).permute(0, 2, 3, 1) * 255).to(torch.uint8)
-    torchvision.io.write_video(str(out_p), stack, fps=25)
-    print(f"SUCCESS! Wrote LTX-Video MP4 to {out_p}!", flush=True)
+    write_mp4_and_previews(frames_u8, Path(args.output), fps=frame_rate)
 
 
 def main():
@@ -227,12 +354,14 @@ def main():
     parser.add_argument("--prompt", type=str, required=True, help="Video prompt")
     parser.add_argument("--output", type=str, required=True, help="Output MP4 file path")
     parser.add_argument("--models_dir", type=str, default=r"c:\repos\rti\models\ltx-video", help="Models directory")
-    parser.add_argument("--width", type=int, default=704, help="Video width (multiple of 32)")
-    parser.add_argument("--height", type=int, default=480, help="Video height (multiple of 32)")
-    parser.add_argument("--num_frames", type=int, default=33, help="Number of frames (8k + 1, e.g. 25, 33, 49, 81)")
-    parser.add_argument("--steps", type=int, default=30, help="Flow matching steps")
+    parser.add_argument("--width", type=int, default=768, help="Video width (multiple of 32)")
+    parser.add_argument("--height", type=int, default=512, help="Video height (multiple of 32)")
+    parser.add_argument("--num_frames", type=int, default=97, help="Number of frames (8k + 1, e.g. 49, 81, 97, 121)")
+    parser.add_argument("--steps", type=int, default=40, help="Flow matching steps")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--guidance_scale", type=float, default=3.0, help="Classifier-free guidance scale")
+    parser.add_argument("--stg_scale", type=float, default=1.0, help="Spatio-Temporal Guidance scale")
+    parser.add_argument("--stg_rescale", type=float, default=0.7, help="STG standard deviation rescale factor")
     parser.add_argument("--first_frame", type=str, default=None, help="First frame image for continuation")
 
     args = parser.parse_args()

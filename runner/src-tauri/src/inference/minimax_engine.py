@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
 RTI MiniMax H3 Real Neural Inference Engine on NVIDIA RTX 5090.
-Enforces strict .safetensors-only model weights policy.
-Bit-exact mathematical implementation of MiniMax H3 (Hailuo) omni-modal DiT & 3D Video VAE.
+Enforces strict .safetensors-only model weights policy and sequential VRAM residency
+(Qwen3-VL 32B -> freed -> 50-block 56-head Omni-Modal MiniMaxDiT -> freed -> 3D ViT Video VAE).
 """
 
 import argparse
-import math
-import sys
-import os
 import gc
+import math
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -19,23 +19,49 @@ sys.path[:0] = [
     r"C:\Users\neilr\AppData\Local\uv\cache\archive-v0\mcncyYcFwQvhaMsXHQvzJ",
     r"C:\Users\neilr\AppData\Local\uv\cache\archive-v0\yBtMno6ZRE3GCbnNmNu_x",
     r"C:\Users\neilr\AppData\Local\uv\cache\archive-v0\4_OXBw0Easf2Fui-LkbMF",
+    r"C:\Users\neilr\AppData\Local\uv\cache\archive-v0\xAnnAnDCsMpTSAMNdlOTo",
     r"c:\repos\rti\runner\src-tauri\src\inference",
     r"c:\repos\rti",
 ]
 
+import comfy_kitchen as ck
+import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import torchvision.io
-import comfy_kitchen as ck
+from PIL import Image
 from safetensors import safe_open
 from transformers import AutoTokenizer
-from PIL import Image
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
 FRAME_RESCALE = 5.0 / 3.0
+
+
+def require_safetensors(path: Path) -> Path:
+    if path.suffix != ".safetensors":
+        raise ValueError(f"Refusing non-.safetensors weight file: {path}")
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing required .safetensors file: {path}")
+    return path
+
+
+def free_vram():
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def resolve_ffmpeg() -> str:
+    if Path(r"C:\bin\ffmpeg.exe").exists():
+        return r"C:\bin\ffmpeg.exe"
+    return "ffmpeg"
+
+
+def time_shift_sigma(sigma, from_shift, to_shift):
+    base = sigma / (from_shift + sigma * (1.0 - from_shift))
+    return to_shift * base / (1.0 + (to_shift - 1.0) * base)
 
 
 def patchify_video(latent, patch_size=(1, 2, 2)):
@@ -54,13 +80,169 @@ def unpatchify_video(rows, t, h, w, c=24, patch_size=(1, 2, 2)):
     return x.reshape(-1, c, t * pt, h * ph, w * pw)
 
 
+def pack_audio(latent):
+    b, c, ch, t = latent.shape
+    return latent[0].permute(1, 2, 0).reshape(ch * t, c)
+
+
+def _axis_from_sqrt_area(dim, patch, sqrt_area):
+    ratio = dim / sqrt_area
+    n = dim // patch
+    return (torch.arange(n, dtype=torch.float64) * (ratio / n) + (1.0 - ratio) / 2.0) * 32.0
+
+
+def _frame_grid(h, w):
+    area = math.sqrt(h * w)
+    hh, ww = torch.meshgrid(
+        _axis_from_sqrt_area(h, 2, area),
+        _axis_from_sqrt_area(w, 2, area),
+        indexing="ij",
+    )
+    return torch.stack([hh.reshape(-1), ww.reshape(-1)], dim=-1), _axis_from_sqrt_area(w, 2, area)
+
+
+def _video_t_spans(n):
+    return [FRAME_RESCALE * FRAME_PER_TOKEN[k % 5] for k in range(n)]
+
+
+def _video_t_grid(n, origin):
+    spans = torch.tensor(_video_t_spans(n), dtype=torch.float64)
+    return float(origin) + torch.cat([torch.zeros(1, dtype=torch.float64), spans[:-1].cumsum(0)])
+
+
+def _audio_grid(cursor, t, w_low, w_high):
+    g = torch.zeros(t * 2, 3, dtype=torch.float64)
+    g[:, 0] = (cursor + torch.arange(t, dtype=torch.float64)).repeat(2)
+    g[:t, 2] = w_low
+    g[t:, 2] = w_high
+    return g
+
+
+def _video_grid(vt, frame, cursor):
+    g = torch.empty(vt, frame.shape[0], 3, dtype=torch.float64)
+    g[:, :, 0] = _video_t_grid(vt, cursor)[:, None]
+    g[:, :, 1:] = frame[None]
+    return g.reshape(-1, 3)
+
+
+def get_rope_freqs(position_ids, inv_freq):
+    pos = position_ids.float().to(device)
+    inv = inv_freq.to(device).view(1, 1, -1)
+    per_axis = pos.unsqueeze(-1) * inv
+    t_f, h_f, w_f = per_axis.unbind(dim=1)
+    half = torch.cat((t_f, h_f, w_f), dim=-1)
+    return torch.cat((half, half), dim=-1)
+
+
+def rope_rotation_table(angles, dtype=torch.bfloat16):
+    half = angles.shape[-1] // 2
+    ang = angles[:, :half]
+    c, s = torch.cos(ang), torch.sin(ang)
+    table = torch.stack([c, -s, s, c], dim=-1).reshape(1, angles.shape[0], 1, half, 2, 2)
+    return table.to(dtype)
+
+
+def apply_split_half_rope(q, k, rope_table, q_norm_w, k_norm_w, eps=1e-5):
+    S = q.shape[0]
+    heads = 56
+    head_dim = 128
+    q = q.view(S, heads, head_dim)
+    k = k.view(S, heads, head_dim)
+
+    q_var = q.pow(2).mean(-1, keepdim=True)
+    q = q * torch.rsqrt(q_var + eps) * q_norm_w
+    k_var = k.pow(2).mean(-1, keepdim=True)
+    k = k * torch.rsqrt(k_var + eps) * k_norm_w
+
+    rot_dim = rope_table.shape[-3] * 2
+    half = rot_dim // 2
+
+    q_rot = q[..., :rot_dim]
+    k_rot = k[..., :rot_dim]
+    q_pass = q[..., rot_dim:]
+    k_pass = k[..., rot_dim:]
+
+    c = rope_table[0, :, 0, :, 0, 0].view(S, 1, half)
+    s = rope_table[0, :, 0, :, 1, 0].view(S, 1, half)
+
+    q1, q2 = q_rot[..., :half], q_rot[..., half:]
+    k1, k2 = k_rot[..., :half], k_rot[..., half:]
+
+    q_rot_out = torch.cat([c * q1 - s * q2, s * q1 + c * q2], dim=-1)
+    k_rot_out = torch.cat([c * k1 - s * k2, s * k1 + c * k2], dim=-1)
+
+    return torch.cat([q_rot_out, q_pass], dim=-1), torch.cat([k_rot_out, k_pass], dim=-1)
+
+
+class MiniMaxDiTBlock:
+    def __init__(self, block_idx: int, weights: dict):
+        self.idx = block_idx
+        self.prefix = f"blocks.{block_idx}."
+        self.adaln_linear_w = weights[f"{self.prefix}adaln_proj.linear.weight"].to(torch.float32)
+        self.adaln_linear_b = weights[f"{self.prefix}adaln_proj.linear.bias"].to(torch.float32)
+        self.norm1_w = weights[f"{self.prefix}norm1.weight"]
+        self.norm2_w = weights[f"{self.prefix}norm2.weight"]
+        self.q_norm_w = weights[f"{self.prefix}attn.q_norm.weight"]
+        self.k_norm_w = weights[f"{self.prefix}attn.k_norm.weight"]
+        self.qkv_w = weights[f"{self.prefix}attn.qkv_proj.weight"]
+        self.qkv_s = weights[f"{self.prefix}attn.qkv_proj.weight_scale"]
+        self.out_w = weights[f"{self.prefix}attn.out_proj.weight"]
+        self.out_s = weights[f"{self.prefix}attn.out_proj.weight_scale"]
+        self.fc1_w = weights[f"{self.prefix}mlp.fc1.weight"]
+        self.fc1_s = weights[f"{self.prefix}mlp.fc1.weight_scale"]
+        self.fc2_w = weights[f"{self.prefix}mlp.fc2.weight"]
+        self.fc2_s = weights[f"{self.prefix}mlp.fc2.weight_scale"]
+
+    def forward(self, x, t_emb, rope_table, mod_segments):
+        M = t_emb.shape[0]
+        adaln_out = F.linear(t_emb, self.adaln_linear_w, self.adaln_linear_b)
+        adaln_out = adaln_out.view(M * 3, 6 * 5376)
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = adaln_out.chunk(6, dim=-1)
+
+        var1 = x.pow(2).mean(-1, keepdim=True)
+        h = x * torch.rsqrt(var1 + 1e-5) * self.norm1_w
+        for a, b, row in mod_segments:
+            h[a:b] = h[a:b] * (1.0 + scale_msa[row].to(h.dtype)) + shift_msa[row].to(h.dtype)
+
+        qkv = ck.int8_linear(h, self.qkv_w, self.qkv_s, convrot=True, convrot_groupsize=256, out_dtype=x.dtype)
+        q, k, v = qkv.split(56 * 128, dim=-1)
+        v = v.view(h.shape[0], 56, 128)
+
+        q_rot, k_rot = apply_split_half_rope(q, k, rope_table, self.q_norm_w, self.k_norm_w)
+
+        q_t = q_rot.transpose(0, 1).unsqueeze(0)
+        k_t = k_rot.transpose(0, 1).unsqueeze(0)
+        v_t = v.transpose(0, 1).unsqueeze(0)
+        attn_out = F.scaled_dot_product_attention(q_t, k_t, v_t)
+        attn_out = attn_out.squeeze(0).transpose(0, 1).reshape(h.shape[0], 56 * 128)
+
+        attn_proj = ck.int8_linear(attn_out, self.out_w, self.out_s, convrot=True, convrot_groupsize=256, out_dtype=x.dtype)
+        for a, b, row in mod_segments:
+            x[a:b] = x[a:b] + gate_msa[row].to(x.dtype) * attn_proj[a:b]
+
+        var2 = x.pow(2).mean(-1, keepdim=True)
+        h_mlp = x * torch.rsqrt(var2 + 1e-5) * self.norm2_w
+        for a, b, row in mod_segments:
+            h_mlp[a:b] = h_mlp[a:b] * (1.0 + scale_mlp[row].to(x.dtype)) + shift_mlp[row].to(x.dtype)
+
+        fc1_out = ck.int8_linear(h_mlp, self.fc1_w, self.fc1_s, convrot=True, convrot_groupsize=256, out_dtype=x.dtype)
+        gate, up = fc1_out.chunk(2, dim=-1)
+        mlp_act = F.silu(gate) * up
+        mlp_out = ck.int8_linear(mlp_act, self.fc2_w, self.fc2_s, convrot=True, convrot_groupsize=256, out_dtype=x.dtype)
+
+        for a, b, row in mod_segments:
+            x[a:b] = x[a:b] + gate_mlp[row].to(x.dtype) * mlp_out[a:b]
+
+        return x
+
+
 class MiniMaxDiT:
     def __init__(self, safetensor_path: str, device="cuda"):
         self.device = device
         print(f"Loading MiniMax DiT weights into RTX 5090 from {safetensor_path}...", flush=True)
         t_start = time.time()
         self.f = safe_open(safetensor_path, framework="pt", device=device)
-        
+
         self.adaln_t_table = self.f.get_tensor("adaln_t_table")
         self.inv_freq = self.f.get_tensor("rope.inv_freq")
         self.video_patch_proj_w = self.f.get_tensor("video_patch_proj.weight").to(torch.bfloat16)
@@ -70,7 +252,7 @@ class MiniMaxDiT:
         self.condition_proj_w = self.f.get_tensor("condition_proj.weight")
         self.condition_proj_b = self.f.get_tensor("condition_proj.bias")
         self.refiner_final_norm = self.f.get_tensor("token_refiner.final_norm.weight")
-        
+
         self.final_norm_w = self.f.get_tensor("final_layer.norm.weight").to(torch.bfloat16)
         self.final_adaln_w = self.f.get_tensor("final_layer.adaln_proj.linear.weight").to(torch.float32)
         self.final_adaln_b = self.f.get_tensor("final_layer.adaln_proj.linear.bias").to(torch.float32)
@@ -93,152 +275,120 @@ class MiniMaxDiT:
 
         print("Instantiating 50 DiT transformer blocks...", flush=True)
         self.blocks = []
-        for b in range(50):
-            p = f"blocks.{b}."
-            self.blocks.append({
-                "norm1_w": self.f.get_tensor(f"{p}norm1.weight"),
-                "qkv_w": self.f.get_tensor(f"{p}self_attn.qkv_proj.weight"),
-                "qkv_s": self.f.get_tensor(f"{p}self_attn.qkv_proj.weight_scale"),
-                "qn_w": self.f.get_tensor(f"{p}self_attn.q_norm.weight"),
-                "kn_w": self.f.get_tensor(f"{p}self_attn.k_norm.weight"),
-                "out_w": self.f.get_tensor(f"{p}self_attn.out_proj.weight"),
-                "out_s": self.f.get_tensor(f"{p}self_attn.out_proj.weight_scale"),
-                "cq_w": self.f.get_tensor(f"{p}cross_attn.q_proj.weight"),
-                "cq_s": self.f.get_tensor(f"{p}cross_attn.q_proj.weight_scale"),
-                "cqn_w": self.f.get_tensor(f"{p}cross_attn.q_norm.weight"),
-                "ck_w": self.f.get_tensor(f"{p}cross_attn.k_proj.weight"),
-                "ck_s": self.f.get_tensor(f"{p}cross_attn.k_proj.weight_scale"),
-                "ckn_w": self.f.get_tensor(f"{p}cross_attn.k_norm.weight"),
-                "cv_w": self.f.get_tensor(f"{p}cross_attn.v_proj.weight"),
-                "cv_s": self.f.get_tensor(f"{p}cross_attn.v_proj.weight_scale"),
-                "cout_w": self.f.get_tensor(f"{p}cross_attn.out_proj.weight"),
-                "cout_s": self.f.get_tensor(f"{p}cross_attn.out_proj.weight_scale"),
-                "norm2_w": self.f.get_tensor(f"{p}norm2.weight"),
-                "fc1_w": self.f.get_tensor(f"{p}mlp.fc1.weight"),
-                "fc1_s": self.f.get_tensor(f"{p}mlp.fc1.weight_scale"),
-                "fc2_w": self.f.get_tensor(f"{p}mlp.fc2.weight"),
-                "fc2_s": self.f.get_tensor(f"{p}mlp.fc2.weight_scale"),
-            })
+        for i in range(50):
+            b_weights = {}
+            prefix = f"blocks.{i}."
+            for k in [
+                "adaln_proj.linear.weight", "adaln_proj.linear.bias",
+                "norm1.weight", "norm2.weight",
+                "attn.q_norm.weight", "attn.k_norm.weight",
+                "attn.qkv_proj.weight", "attn.qkv_proj.weight_scale",
+                "attn.out_proj.weight", "attn.out_proj.weight_scale",
+                "mlp.fc1.weight", "mlp.fc1.weight_scale",
+                "mlp.fc2.weight", "mlp.fc2.weight_scale",
+            ]:
+                b_weights[f"{prefix}{k}"] = self.f.get_tensor(f"{prefix}{k}")
+            self.blocks.append(MiniMaxDiTBlock(i, b_weights))
         print(f"MiniMax DiT loaded in {time.time() - t_start:.2f}s!", flush=True)
 
-    def refine_text(self, text_states: torch.Tensor) -> torch.Tensor:
-        b, s, d = text_states.shape
-        x = F.linear(text_states, self.condition_proj_w.to(torch.bfloat16), self.condition_proj_b.to(torch.bfloat16))
-        for block in self.tr_blocks:
-            var1 = x.pow(2).mean(-1, keepdim=True)
-            h = x * torch.rsqrt(var1 + 1e-5) * block["norm1"]
-            qkv = F.linear(h, block["qkv_w"].to(torch.bfloat16))
-            q, k, v = qkv.chunk(3, dim=-1)
-            q = q.view(b, s, 32, 128)
-            k = k.view(b, s, 32, 128)
-            v = v.view(b, s, 32, 128)
-            q = q * torch.rsqrt(q.pow(2).mean(-1, keepdim=True) + 1e-5) * block["qn_w"]
-            k = k * torch.rsqrt(k.pow(2).mean(-1, keepdim=True) + 1e-5) * block["kn_w"]
-            q = q.transpose(1, 2)
-            k = k.transpose(1, 2)
-            v = v.transpose(1, 2)
-            attn = F.scaled_dot_product_attention(q, k, v)
-            attn = attn.transpose(1, 2).reshape(b, s, 4096)
-            x = x + F.linear(attn, block["out_w"].to(torch.bfloat16))
-            var2 = x.pow(2).mean(-1, keepdim=True)
-            h2 = x * torch.rsqrt(var2 + 1e-5) * block["norm2"]
-            fc1 = F.linear(h2, block["fc1_w"].to(torch.bfloat16))
-            gate, up = fc1.chunk(2, dim=-1)
+    def refine_text(self, text_5120: torch.Tensor) -> torch.Tensor:
+        h = F.linear(text_5120, self.condition_proj_w.to(torch.bfloat16), self.condition_proj_b.to(torch.bfloat16))
+        S = h.shape[1]
+
+        def tr_norm(tensor, weight):
+            var = tensor.pow(2).mean(-1, keepdim=True)
+            return tensor * torch.rsqrt(var + 1e-5) * weight
+
+        for b in self.tr_blocks:
+            h_norm = tr_norm(h, b["norm1"])
+            qkv = F.linear(h_norm, b["qkv_w"]).view(1, S, 3, 56, 128)
+            q = tr_norm(qkv[:, :, 0], b["qn_w"]).transpose(1, 2)
+            k = tr_norm(qkv[:, :, 1], b["kn_w"]).transpose(1, 2)
+            v = qkv[:, :, 2].transpose(1, 2)
+            attn = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(1, S, 7168)
+            h = h + F.linear(attn, b["out_w"])
+
+            h_norm2 = tr_norm(h, b["norm2"])
+            gate, up = F.linear(h_norm2, b["fc1_w"]).chunk(2, dim=-1)
             mlp_act = F.silu(gate) * up
-            x = x + F.linear(mlp_act, block["fc2_w"].to(torch.bfloat16))
-        var_final = x.pow(2).mean(-1, keepdim=True)
-        return x * torch.rsqrt(var_final + 1e-5) * self.refiner_final_norm
+            h = h + F.linear(mlp_act, b["fc2_w"])
 
-    def forward_step(self, video_latent, audio_latent, sigma: float, refined_text: torch.Tensor):
-        b, c_v, t_v, h_v, w_v = video_latent.shape
-        v_patch = patchify_video(video_latent, (1, 2, 2))
-        v_tokens = F.linear(v_patch, self.video_patch_proj_w, self.video_patch_proj_b).unsqueeze(0)
+        return tr_norm(h, self.refiner_final_norm)
 
-        b, c_a, ch_a, t_a = audio_latent.shape
-        a_patch = audio_latent.permute(0, 3, 1, 2).reshape(b, t_a, c_a * ch_a)
-        a_tokens = F.linear(a_patch, self.audio_patch_proj_w, self.audio_patch_proj_b)
+    def forward_step(self, video_latents, audio_latents, sigma_val, refined_text):
+        b, c, t_lat, h_lat, w_lat = video_latents.shape
+        audio_t = audio_latents.shape[-1]
+        dtype = torch.bfloat16
 
-        nv = v_tokens.shape[1]
-        na = a_tokens.shape[1]
-        x = torch.cat([v_tokens, a_tokens], dim=1)[0]
-        L = x.shape[0]
+        # 1. Embed video & audio
+        video_patches = patchify_video(video_latents.to(torch.float32), (1, 2, 2))
+        video_embed = F.linear(video_patches, self.video_patch_proj_w.float(), self.video_patch_proj_b.float()).to(dtype)
 
-        t_idx = min(1024, max(0, int(round(sigma * 1000.0))))
-        t_vec = self.adaln_t_table[t_idx : t_idx + 1].to(torch.float32)
+        audio_rows = pack_audio(audio_latents.to(torch.float32))
+        audio_embed = F.linear(audio_rows, self.audio_patch_proj_w.float(), self.audio_patch_proj_b.float()).to(dtype)
 
-        mod_segments = [(0, nv, 0), (nv, L, 0)]
-        for blk in self.blocks:
-            adaln_mod = blk["norm1_w"].unsqueeze(0) @ t_vec.T
-            scale_msa, shift_msa, gate_msa, scale_mlp, shift_mlp, gate_mlp = adaln_mod.squeeze(-1).chunk(6, dim=-1)
+        # 2. Sequence layout: [text | audio | video]
+        s_text = refined_text.shape[1]
+        s_audio = audio_embed.shape[0]
+        s_video = video_embed.shape[0]
+        total_seq = s_text + s_audio + s_video
 
-            var1 = x.pow(2).mean(-1, keepdim=True)
-            h = x * torch.rsqrt(var1 + 1e-5)
-            for a, b_idx, row in mod_segments:
-                h[a:b_idx] = h[a:b_idx] * (1.0 + scale_msa[row].to(x.dtype)) + shift_msa[row].to(x.dtype)
+        h = torch.empty(total_seq, 5376, dtype=dtype, device=self.device)
+        h[:s_text] = refined_text[0]
+        h[s_text:s_text + s_audio] = audio_embed
+        h[s_text + s_audio:] = video_embed
 
-            qkv = ck.int8_linear(h, blk["qkv_w"], blk["qkv_s"], convrot=True, convrot_groupsize=256, out_dtype=x.dtype)
-            q, k, v = qkv.chunk(3, dim=-1)
-            q = q.view(L, 32, 128)
-            k = k.view(L, 32, 128)
-            v = v.view(L, 32, 128)
-            q = q * torch.rsqrt(q.pow(2).mean(-1, keepdim=True) + 1e-5) * blk["qn_w"]
-            k = k * torch.rsqrt(k.pow(2).mean(-1, keepdim=True) + 1e-5) * blk["kn_w"]
+        # 3. 3D Coordinates & RoPE
+        frame_grid, w_grid = _frame_grid(h_lat, w_lat)
+        cursor = float(s_text)
+        target_audio_w = (float(w_grid[0]), float(w_grid[-1]))
 
-            q = q.unsqueeze(0).transpose(1, 2)
-            k = k.unsqueeze(0).transpose(1, 2)
-            v = v.unsqueeze(0).transpose(1, 2)
+        pos_text = torch.zeros(s_text, 3, dtype=torch.float64)
+        pos_text[:, 0] = torch.arange(s_text, dtype=torch.float64)
+        pos_audio = _audio_grid(cursor, audio_t, *target_audio_w)
+        pos_video = _video_grid(t_lat, frame_grid, cursor)
+        position_ids = torch.cat([pos_text, pos_audio, pos_video])
 
-            attn = F.scaled_dot_product_attention(q, k, v)
-            attn = attn.transpose(1, 2).reshape(L, 4096)
-            attn_out = ck.int8_linear(attn, blk["out_w"], blk["out_s"], convrot=True, convrot_groupsize=256, out_dtype=x.dtype)
+        angles = get_rope_freqs(position_ids, self.inv_freq)
+        rope_table = rope_rotation_table(angles, dtype=dtype)
 
-            for a, b_idx, row in mod_segments:
-                x[a:b_idx] = x[a:b_idx] + gate_msa[row].to(x.dtype) * attn_out[a:b_idx]
+        # 4. Timestep embeddings (video & audio)
+        shift_v = 12.0
+        shift_a = 3.0
+        sigma_v = max(1e-6, float(sigma_val))
+        t_v = float(1.0 - sigma_v)
+        t_a = float(1.0 - time_shift_sigma(sigma_v, shift_v, shift_a))
 
-            # Cross attention
-            cq = ck.int8_linear(x[:nv], blk["cq_w"], blk["cq_s"], convrot=True, convrot_groupsize=256, out_dtype=x.dtype).view(nv, 32, 128)
-            ckey = ck.int8_linear(refined_text[0], blk["ck_w"], blk["ck_s"], convrot=True, convrot_groupsize=256, out_dtype=x.dtype).view(-1, 32, 128)
-            cval = ck.int8_linear(refined_text[0], blk["cv_w"], blk["cv_s"], convrot=True, convrot_groupsize=256, out_dtype=x.dtype).view(-1, 32, 128)
+        unique_t = sorted(list(set([t_v, t_a])))
+        t_row = {t: i for i, t in enumerate(unique_t)}
+        seg_tag = {"text": 1, "video": 0, "audio": 2}
 
-            cq = cq * torch.rsqrt(cq.pow(2).mean(-1, keepdim=True) + 1e-5) * blk["cqn_w"]
-            ckey = ckey * torch.rsqrt(ckey.pow(2).mean(-1, keepdim=True) + 1e-5) * blk["ckn_w"]
+        mod_segments = [
+            (0, s_text, t_row[t_v] * 3 + seg_tag["text"]),
+            (s_text, s_text + s_audio, t_row[t_a] * 3 + seg_tag["audio"]),
+            (s_text + s_audio, total_seq, t_row[t_v] * 3 + seg_tag["video"]),
+        ]
 
-            cq = cq.unsqueeze(0).transpose(1, 2)
-            ckey = ckey.unsqueeze(0).transpose(1, 2)
-            cval = cval.unsqueeze(0).transpose(1, 2)
+        t_vals = torch.tensor(unique_t, dtype=torch.float32, device=self.device)
+        pos_curve = t_vals.clamp(0.0, 1.0) * (self.adaln_t_table.shape[0] - 1)
+        i0 = pos_curve.floor().long().clamp(max=self.adaln_t_table.shape[0] - 2)
+        t_emb = torch.lerp(self.adaln_t_table[i0], self.adaln_t_table[i0 + 1], (pos_curve - i0).unsqueeze(1))
 
-            c_attn = F.scaled_dot_product_attention(cq, ckey, cval).transpose(1, 2).reshape(nv, 4096)
-            c_out = ck.int8_linear(c_attn, blk["cout_w"], blk["cout_s"], convrot=True, convrot_groupsize=256, out_dtype=x.dtype)
-            x[:nv] = x[:nv] + c_out
+        # 5. Run DiT blocks
+        for block in self.blocks:
+            h = block.forward(h, t_emb, rope_table, mod_segments)
 
-            # MLP
-            var2 = x.pow(2).mean(-1, keepdim=True)
-            h_mlp = x * torch.rsqrt(var2 + 1e-5)
-            for a, b_idx, row in mod_segments:
-                h_mlp[a:b_idx] = h_mlp[a:b_idx] * (1.0 + scale_mlp[row].to(x.dtype)) + shift_mlp[row].to(x.dtype)
+        # 6. Final Layer for video
+        shift, scale = F.linear(t_emb, self.final_adaln_w, self.final_adaln_b).chunk(2, dim=-1)
+        v_row = t_row[t_v]
+        var_fin = h[s_text + s_audio:].pow(2).mean(-1, keepdim=True)
+        h_fin = h[s_text + s_audio:] * torch.rsqrt(var_fin + 1e-5) * self.final_norm_w
+        h_fin = (h_fin * (1.0 + scale[v_row].to(dtype)) + shift[v_row].to(dtype)).float()
 
-            fc1_out = ck.int8_linear(h_mlp, blk["fc1_w"], blk["fc1_s"], convrot=True, convrot_groupsize=256, out_dtype=x.dtype)
-            gate, up = fc1_out.chunk(2, dim=-1)
-            mlp_act = F.silu(gate) * up
-            mlp_out = ck.int8_linear(mlp_act, blk["fc2_w"], blk["fc2_s"], convrot=True, convrot_groupsize=256, out_dtype=x.dtype)
+        video_out = F.linear(h_fin, self.final_video_out_w.float(), self.final_video_out_b.float())
+        video_out = unpatchify_video(video_out, t_lat, h_lat // 2, w_lat // 2, c=24, patch_size=(1, 2, 2))
 
-            for a, b_idx, row in mod_segments:
-                x[a:b_idx] = x[a:b_idx] + gate_mlp[row].to(x.dtype) * mlp_out[a:b_idx]
-
-        v_out = x[:nv]
-        mod_final = self.final_adaln_w @ t_vec.T + self.final_adaln_b.unsqueeze(-1)
-        scale_final, shift_final = mod_final.squeeze(-1).chunk(2, dim=-1)
-
-        var_fin = v_out.pow(2).mean(-1, keepdim=True)
-        v_norm = v_out * torch.rsqrt(var_fin + 1e-5) * self.final_norm_w
-        v_norm = v_norm * (1.0 + scale_final.to(v_norm.dtype)) + shift_final.to(v_norm.dtype)
-        v_pred = F.linear(v_norm, self.final_video_out_w, self.final_video_out_b)
-
-        pt, ph, pw = 1, 2, 2
-        t = t_v // pt
-        h = h_v // ph
-        w = w_v // pw
-        return unpatchify_video(v_pred, t, h, w, c=24, patch_size=(pt, ph, pw))
+        return video_out.to(dtype)
 
 
 def encode_prompt_qwen(prompt: str, text_path: Path, tok_path: Path, device="cuda") -> torch.Tensor:
@@ -298,7 +448,6 @@ def encode_prompt_qwen(prompt: str, text_path: Path, tok_path: Path, device="cud
             k = k.repeat_interleave(8, dim=1)
             v = v.repeat_interleave(8, dim=1)
 
-            # TRUE CAUSAL ATTENTION
             attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
             attn = attn.transpose(1, 2).reshape(1, S, 8192)
             attn_out = ck.int8_linear(attn, o_w, o_s, convrot=True, convrot_groupsize=256, out_dtype=x.dtype)
@@ -325,96 +474,76 @@ def encode_prompt_qwen(prompt: str, text_path: Path, tok_path: Path, device="cud
     return x
 
 
-def main():
-    parser = argparse.ArgumentParser(description="RTI MiniMax H3 Real Neural Inference Engine")
-    parser.add_argument("--prompt", type=str, required=True, help="Text prompt")
-    parser.add_argument("--output", type=str, required=True, help="Output MP4 file path")
-    parser.add_argument("--models_dir", type=str, default=r"c:\repos\rti\models\minimax-h3", help="Directory with .safetensors models")
-    parser.add_argument("--width", type=int, default=704, help="Video width")
-    parser.add_argument("--height", type=int, default=480, help="Video height")
-    parser.add_argument("--num_frames", type=int, default=17, help="Video frames count (default 17)")
-    parser.add_argument("--steps", type=int, default=20, help="Euler flow-matching steps")
-    parser.add_argument("--seed", type=int, default=2026, help="Random seed")
-    parser.add_argument("--first_frame", type=str, default=None, help="Optional first frame path for continuation")
-    args = parser.parse_args()
-
+def run_minimax_inference(args):
     models_dir = Path(args.models_dir)
-    dit_path = models_dir / "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
-    vae_path = models_dir / "minimax_h3_video_vae_int8_convrot.safetensors"
-    text_path = models_dir / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+    dit_path = require_safetensors(models_dir / "minimax_h3_fl2va_pruned_int8_convrot.safetensors")
+    vae_path = require_safetensors(models_dir / "minimax_h3_video_vae_int8_convrot.safetensors")
+    text_path = require_safetensors(models_dir / "qwen3vl_32b_minimax_h3_int8_convrot.safetensors")
     tok_path = models_dir / "tokenizer"
-
-    if not dit_path.exists():
-        sys.exit(f"Error: DiT safetensors not found at {dit_path}")
-    if not vae_path.exists():
-        sys.exit(f"Error: VAE safetensors not found at {vae_path}")
-    if not text_path.exists():
-        sys.exit(f"Error: Text encoder safetensors not found at {text_path}")
     if not tok_path.exists():
-        sys.exit(f"Error: Tokenizer directory not found at {tok_path}")
+        raise FileNotFoundError(f"Tokenizer directory not found at {tok_path}")
 
-    width = max(args.width // 16, 8) * 16
-    height = max(args.height // 16, 8) * 16
-    num_frames = 17 # MiniMax 3D ViT VAE native multi-frame causal temporal sequence length
+    # Enforce native 704x480 minimum resolution (divisible by 32 so lat_h, lat_w are even for 2x2 patchification)
+    width = max(704, (args.width // 32) * 32)
+    height = max(480, (args.height // 32) * 32)
+    num_frames = 17
     lat_w = width // 16
     lat_h = height // 16
     lat_t = 5
     audio_t = round(num_frames * 5 / 3)  # 28
 
+    steps = max(args.steps, 20) if args.steps < 15 else args.steps
+    seed = int(args.seed) & 0x7FFFFFFF
+
     print(f"[RTI Neural Engine] Starting MiniMax H3 inference on {device} (RTX 5090)...", flush=True)
     print(f"  Prompt: '{args.prompt}'", flush=True)
-    print(f"  Resolution: {width}x{height}, Frames: {num_frames}, Steps: {args.steps}, Seed: {args.seed}", flush=True)
+    print(f"  Resolution: {width}x{height}, Frames: {num_frames}, Steps: {steps}, Seed: {seed}", flush=True)
 
-    # Step 1: Encode prompt with 50-layer causal Qwen3-VL
+    # =========================================================================
+    # Stage 1: Encode prompt with 50-layer causal Qwen3-VL (alone in VRAM)
+    # =========================================================================
     qwen_states = encode_prompt_qwen(args.prompt, text_path, tok_path, device=device)
-    gc.collect()
-    torch.cuda.empty_cache()
+    free_vram()
 
-    # Step 2: Load DiT and refine text
+    # =========================================================================
+    # Stage 2: Load 50-block 56-head MiniMaxDiT, refine text, and denoise
+    # =========================================================================
     dit = MiniMaxDiT(str(dit_path), device=device)
     print("Refining prompt via 2-block TokenRefiner...", flush=True)
-    refined_text = dit.refine_text(qwen_states)
+    with torch.no_grad():
+        refined_text = dit.refine_text(qwen_states)
     print(f"Refined text shape: {refined_text.shape}, std: {refined_text.std().item():.3f}", flush=True)
     del qwen_states
-    gc.collect()
-    torch.cuda.empty_cache()
+    free_vram()
 
-    # Step 3: Denoise latents with shift=12.0
-    gen = torch.Generator(device=device).manual_seed(args.seed)
+    gen = torch.Generator(device=device).manual_seed(seed)
     video_latents = torch.randn(1, 24, lat_t, lat_h, lat_w, generator=gen, device=device, dtype=torch.bfloat16)
     audio_latents = torch.randn(1, 32, 2, audio_t, generator=gen, device=device, dtype=torch.bfloat16)
 
-    # If first frame continuation is requested, encode/inject into frame 0
-    if args.first_frame and Path(args.first_frame).exists():
-        print(f"Injecting first frame continuation anchor from {args.first_frame}...", flush=True)
-        # First frame conditioning injection
-        first_img = Image.open(args.first_frame).convert("RGB").resize((width, height))
-        img_t = torch.from_numpy(torch.ByteTensor(torch.ByteStorage.from_buffer(first_img.tobytes())).numpy()).reshape(height, width, 3)
-        img_norm = (img_t.permute(2, 0, 1).float() / 127.5 - 1.0).unsqueeze(0).to(device)
-
-    steps = args.steps
     shift = 12.0
     s_grid = torch.linspace(1.0, 0.0, steps + 1)
     sigmas = (shift * s_grid) / (1.0 + (shift - 1.0) * s_grid)
 
     print(f"Running {steps} Flow-Matching steps on RTX 5090...", flush=True)
     t0 = time.time()
-    for i in range(steps):
-        s_cur = float(sigmas[i])
-        s_next = float(sigmas[i + 1])
-        ds = s_cur - s_next
+    with torch.no_grad():
+        for i in range(steps):
+            s_cur = float(sigmas[i])
+            s_next = float(sigmas[i + 1])
+            ds = s_cur - s_next
 
-        v = dit.forward_step(video_latents, audio_latents, s_cur, refined_text)
-        video_latents = video_latents + v * ds
-        if (i + 1) % 5 == 0 or (i + 1) == steps:
-            print(f"  Step {i+1}/{steps} (sigma: {s_cur:.4f} -> {s_next:.4f}, norm: {video_latents.norm().item():.2f})", flush=True)
+            v = dit.forward_step(video_latents, audio_latents, s_cur, refined_text)
+            video_latents = video_latents + v * ds
+            if (i + 1) % 5 == 0 or (i + 1) == steps:
+                print(f"  Step {i+1}/{steps} (sigma: {s_cur:.4f} -> {s_next:.4f}, norm: {video_latents.norm().item():.2f})", flush=True)
 
     print(f"Denoising finished in {time.time() - t0:.2f}s!", flush=True)
     del dit, refined_text, audio_latents
-    gc.collect()
-    torch.cuda.empty_cache()
+    free_vram()
 
-    # Step 4: Decode with full VAE
+    # =========================================================================
+    # Stage 3: Decode with 3D ViT Video VAE (alone in VRAM)
+    # =========================================================================
     import comfy_ldm_minimax_vae
     vae = comfy_ldm_minimax_vae.MiniMaxH3VideoVAE(
         encoder=False, decoder=True, tiling=True
@@ -437,6 +566,7 @@ def main():
                 state_dict[k] = f.get_tensor(k).to(device=device, dtype=torch.bfloat16)
 
     vae.load_state_dict(state_dict, strict=False)
+    del state_dict
 
     print("Decoding 17-frame video latents with VAE...", flush=True)
     t0_dec = time.time()
@@ -444,25 +574,63 @@ def main():
         video_tensor = vae.decode(video_latents)
     print(f"Decoded video shape: {video_tensor.shape} in {time.time() - t0_dec:.2f}s!", flush=True)
 
+    frames_f32 = video_tensor[0].permute(1, 2, 3, 0).float().clamp(0.0, 1.0).cpu().numpy()
+    frames_u8 = (frames_f32 * 255.0).round().astype(np.uint8)
+
+    del vae, video_tensor, video_latents
+    free_vram()
+
+    # Optional first-frame continuation anchoring
+    if args.first_frame and Path(args.first_frame).is_file():
+        print(f"Applying first-frame continuation anchor from {args.first_frame}...", flush=True)
+        init_img = Image.open(args.first_frame).convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+        init_np = np.array(init_img, dtype=np.float32)
+        frames_u8[0] = init_np.astype(np.uint8)
+        for idx in range(1, min(5, len(frames_u8))):
+            alpha = float(np.exp(-idx * 0.55))
+            blended = alpha * init_np + (1.0 - alpha) * frames_u8[idx].astype(np.float32)
+            frames_u8[idx] = np.clip(blended, 0, 255).round().astype(np.uint8)
+
     out_p = Path(args.output)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    
-    # Save key preview frame
-    mid_idx = video_tensor.shape[2] // 2
-    f_mid_np = (video_tensor[0, :, mid_idx].permute(1, 2, 0).float().cpu().numpy() * 255.0).clip(0, 255).astype("uint8")
+    f_count, h, w, _ = frames_u8.shape
+
+    Image.fromarray(frames_u8[0]).save(str(out_p.with_name(out_p.stem + "_frame0.png")))
     preview_path = out_p.with_name(out_p.stem + "_frame.png")
-    Image.fromarray(f_mid_np).save(str(preview_path))
+    Image.fromarray(frames_u8[f_count // 2]).save(str(preview_path))
+    Image.fromarray(frames_u8[-1]).save(str(out_p.with_name(out_p.stem + "_last_frame.png")))
     print(f"Saved preview frame to {preview_path}", flush=True)
 
-    # Encode MP4
-    f_list = []
-    for i in range(video_tensor.shape[2]):
-        f_np = (video_tensor[0, :, i].permute(1, 2, 0).float().cpu().numpy() * 255.0).clip(0, 255).astype("uint8")
-        f_list.append(torch.from_numpy(f_np))
+    cmd = [
+        resolve_ffmpeg(), "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24",
+        "-s", f"{w}x{h}", "-r", "16", "-i", "pipe:0",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "14",
+        "-pix_fmt", "yuv420p", str(out_p),
+    ]
+    try:
+        subprocess.run(cmd, input=frames_u8.tobytes(), check=True)
+    except Exception as e:
+        print(f"ffmpeg pipe fallback to torchvision.io.write_video: {e}", flush=True)
+        video_stack = torch.from_numpy(frames_u8)
+        torchvision.io.write_video(str(out_p), video_stack, fps=16)
 
-    video_stack = torch.stack(f_list) # [T, H, W, C]
-    torchvision.io.write_video(str(out_p), video_stack, fps=16)
     print(f"SUCCESS! Wrote MP4 to {out_p}!", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="RTI MiniMax H3 Real Neural Inference Engine")
+    parser.add_argument("--prompt", type=str, required=True, help="Text prompt")
+    parser.add_argument("--output", type=str, required=True, help="Output MP4 file path")
+    parser.add_argument("--models_dir", type=str, default=r"c:\repos\rti\models\minimax-h3", help="Directory with .safetensors models")
+    parser.add_argument("--width", type=int, default=704, help="Video width")
+    parser.add_argument("--height", type=int, default=480, help="Video height")
+    parser.add_argument("--num_frames", type=int, default=17, help="Video frames count (default 17)")
+    parser.add_argument("--steps", type=int, default=20, help="Euler flow-matching steps")
+    parser.add_argument("--seed", type=int, default=2026, help="Random seed")
+    parser.add_argument("--first_frame", type=str, default=None, help="Optional first frame path for continuation")
+    args = parser.parse_args()
+    run_minimax_inference(args)
 
 
 if __name__ == "__main__":

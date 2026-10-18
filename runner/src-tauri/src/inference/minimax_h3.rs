@@ -529,17 +529,22 @@ impl MiniMaxH3Pipeline {
         ];
 
         if let (Some(m_dir), Some(script)) = (found_models_dir, script_candidates.iter().find(|s| s.exists())) {
+            let engine_w = width.max(704);
+            let engine_h = height.max(480);
+            let engine_steps = req.steps.unwrap_or(20).max(20);
+            let engine_seed = req.seed.unwrap_or((prompt_seed & 0x7fff_ffff) as u64);
+
             for py in &python_candidates {
                 let mut cmd = Command::new(py);
                 cmd.arg(script)
                     .arg("--prompt").arg(&req.prompt)
                     .arg("--output").arg(&output_path)
                     .arg("--models_dir").arg(m_dir)
-                    .arg("--width").arg(width.to_string())
-                    .arg("--height").arg(height.to_string())
+                    .arg("--width").arg(engine_w.to_string())
+                    .arg("--height").arg(engine_h.to_string())
                     .arg("--num_frames").arg("17")
-                    .arg("--steps").arg(req.steps.unwrap_or(20).to_string())
-                    .arg("--seed").arg(prompt_seed.to_string());
+                    .arg("--steps").arg(engine_steps.to_string())
+                    .arg("--seed").arg(engine_seed.to_string());
 
                 if let Some(ref ff) = req.first_frame {
                     cmd.arg("--first_frame").arg(ff);
