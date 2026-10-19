@@ -325,6 +325,12 @@ fn check_model_downloaded(model_id: &str, filename: &str, models_dir: &Path) -> 
     if std::path::PathBuf::from(r"c:\repos\rti\models\minimax-h3").join(filename).exists() {
         return true;
     }
+    if std::path::PathBuf::from(r"c:\repos\rti\models\wan-2.1").join(filename).exists() {
+        return true;
+    }
+    if std::path::PathBuf::from(r"c:\repos\rti\models\ltx-video").join(filename).exists() {
+        return true;
+    }
     if std::path::PathBuf::from(r"c:\repos\rti\test_models").join(model_id).join(filename).exists() {
         return true;
     }
@@ -429,6 +435,130 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         author: "Comfy-Org / MiniMax".to_string(),
         description: "State-of-the-art cinematic video generation model. Supports first-frame to video and reference generation.".to_string(),
         quants: minimax_quants,
+    };
+
+    // Wan 2.1 Quants (Comfy-Org/Wan_2.1_ComfyUI_repackaged & Wan-AI)
+    let wan_quants = vec![
+        ModelQuant {
+            quant_id: "wan2.1_t2v_1.3B_fp16".to_string(),
+            filename: "wan2.1_t2v_1.3B_fp16.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
+            huggingface_path: "split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors".to_string(),
+            precision: "FP16 Fast Prototyping (1.3B)".to_string(),
+            size_gb: 2.83,
+            min_vram_gb: 8.0,
+            is_compatible: specs.gpu_vram_gb >= 8.0,
+            is_downloaded: check_model_downloaded("wan-2.1", "wan2.1_t2v_1.3B_fp16.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("wan-2.1", "wan2.1_t2v_1.3B_fp16.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("prototyping".to_string()),
+        },
+        ModelQuant {
+            quant_id: "wan2.1_t2v_14B_fp8_e4m3fn".to_string(),
+            filename: "wan2.1_t2v_14B_fp8_e4m3fn.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
+            huggingface_path: "split_files/diffusion_models/wan2.1_t2v_14B_fp8_e4m3fn.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/diffusion_models/wan2.1_t2v_14B_fp8_e4m3fn.safetensors".to_string(),
+            precision: "FP8 Scaled Studio Quality (14B)".to_string(),
+            size_gb: 14.50,
+            min_vram_gb: 24.0,
+            is_compatible: specs.gpu_vram_gb >= 24.0,
+            is_downloaded: check_model_downloaded("wan-2.1", "wan2.1_t2v_14B_fp8_e4m3fn.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("wan-2.1", "wan2.1_t2v_14B_fp8_e4m3fn.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("quality".to_string()),
+        },
+        ModelQuant {
+            quant_id: "wan2.1_t2v_14B_fp16".to_string(),
+            filename: "wan2.1_t2v_14B_fp16.safetensors".to_string(),
+            huggingface_repo: "Wan-AI/Wan2.1-T2V-14B".to_string(),
+            huggingface_path: "diffusion_pytorch_model.safetensors".to_string(),
+            download_url: "https://huggingface.co/Wan-AI/Wan2.1-T2V-14B/resolve/main/diffusion_pytorch_model.safetensors".to_string(),
+            precision: "FP16 Full Studio (14B)".to_string(),
+            size_gb: 28.00,
+            min_vram_gb: 32.0,
+            is_compatible: specs.gpu_vram_gb >= 32.0,
+            is_downloaded: check_model_downloaded("wan-2.1", "wan2.1_t2v_14B_fp16.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("wan-2.1", "wan2.1_t2v_14B_fp16.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("extreme_quality".to_string()),
+        },
+        ModelQuant {
+            quant_id: "wan_2.1_vae".to_string(),
+            filename: "wan_2.1_vae.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
+            huggingface_path: "split_files/vae/wan_2.1_vae.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors".to_string(),
+            precision: "FP32 Causal 3D VAE".to_string(),
+            size_gb: 0.25,
+            min_vram_gb: 4.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("wan-2.1", "wan_2.1_vae.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("wan-2.1", "wan_2.1_vae.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+        ModelQuant {
+            quant_id: "umt5_xxl_fp8".to_string(),
+            filename: "umt5_xxl_fp8_e4m3fn_scaled.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
+            huggingface_path: "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors".to_string(),
+            precision: "FP8 Scaled Text Encoder".to_string(),
+            size_gb: 6.73,
+            min_vram_gb: 8.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("wan-2.1", "umt5_xxl_fp8_e4m3fn_scaled.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("wan-2.1", "umt5_xxl_fp8_e4m3fn_scaled.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+    ];
+
+    let wan_model = ModelDescriptor {
+        id: "wan-2.1".to_string(),
+        name: "Wan 2.1 Video Diffusion".to_string(),
+        modality: "Video".to_string(),
+        author: "Alibaba Wan-AI / Comfy-Org".to_string(),
+        description: "Bilingual open-weight video diffusion model with 3D causal VAE and flow matching.".to_string(),
+        quants: wan_quants,
+    };
+
+    // LTX-Video Quants (Lightricks)
+    let ltx_quants = vec![
+        ModelQuant {
+            quant_id: "ltx_video_2b_fast".to_string(),
+            filename: "ltx-video-2b-v0.9.1.safetensors".to_string(),
+            huggingface_repo: "Lightricks/LTX-Video".to_string(),
+            huggingface_path: "ltx-video-2b-v0.9.1.safetensors".to_string(),
+            download_url: "https://huggingface.co/Lightricks/LTX-Video/resolve/main/ltx-video-2b-v0.9.1.safetensors".to_string(),
+            precision: "BF16 Rapid Motion Draft (2B)".to_string(),
+            size_gb: 5.71,
+            min_vram_gb: 10.0,
+            is_compatible: specs.gpu_vram_gb >= 10.0,
+            is_downloaded: check_model_downloaded("ltx-video", "ltx-video-2b-v0.9.1.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("ltx-video", "ltx-video-2b-v0.9.1.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("prototyping".to_string()),
+        },
+        ModelQuant {
+            quant_id: "ltx_video_2b_cinema".to_string(),
+            filename: "ltx-video-2b-v0.9.1.safetensors".to_string(),
+            huggingface_repo: "Lightricks/LTX-Video".to_string(),
+            huggingface_path: "ltx-video-2b-v0.9.1.safetensors".to_string(),
+            download_url: "https://huggingface.co/Lightricks/LTX-Video/resolve/main/ltx-video-2b-v0.9.1.safetensors".to_string(),
+            precision: "BF16 Cinema STG-A + FP32 VAE (2B)".to_string(),
+            size_gb: 5.71,
+            min_vram_gb: 16.0,
+            is_compatible: specs.gpu_vram_gb >= 16.0,
+            is_downloaded: check_model_downloaded("ltx-video", "ltx-video-2b-v0.9.1.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("ltx-video", "ltx-video-2b-v0.9.1.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("quality".to_string()),
+        },
+    ];
+
+    let ltx_model = ModelDescriptor {
+        id: "ltx-video".to_string(),
+        name: "LTX-Video 2B Diffusion".to_string(),
+        modality: "Video".to_string(),
+        author: "Lightricks".to_string(),
+        description: "Real-time capable 2B spatio-temporal video model with STG-A guidance.".to_string(),
+        quants: ltx_quants,
     };
 
     // Flux.1 Schnell Companion (Image)
@@ -544,7 +674,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
 
     ModelCatalogResponse {
         specs: specs.clone(),
-        models: vec![minimax_model, flux_model, whisper_model, llama_model],
+        models: vec![minimax_model, wan_model, ltx_model, flux_model, whisper_model, llama_model],
         peer_runners,
         pool_summary,
     }
@@ -639,3 +769,106 @@ pub fn get_auto_mode_recommendation(specs: &SystemSpecs, strategy: &str) -> Auto
         }
     }
 }
+
+/// Auto-detection download plan: determines the small/fast prototyping weights
+/// AND the maximum size fittable large/quality weights that comfortably fit detected GPU VRAM.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AutoDownloadPlan {
+    pub family: String,
+    pub fast_prototyping_quant: ModelQuant,
+    pub studio_quality_quant: ModelQuant,
+    pub companion_files: Vec<ModelQuant>,
+    pub explanation: String,
+}
+
+pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &Path) -> Result<AutoDownloadPlan, String> {
+    let catalog = get_model_catalog(specs, enclave_dir);
+    let lower_family = family.to_ascii_lowercase();
+
+    if lower_family.contains("wan") {
+        let wan = catalog.models.iter().find(|m| m.id == "wan-2.1")
+            .ok_or_else(|| "Wan 2.1 model definition not found".to_string())?;
+
+        let proto = wan.quants.iter().find(|q| q.quant_id == "wan2.1_t2v_1.3B_fp16")
+            .cloned().ok_or_else(|| "Wan 1.3B quant not found".to_string())?;
+
+        // On RTX 5090 (32GB VRAM), select the 14B model!
+        let quality = if specs.gpu_vram_gb >= 30.0 {
+            wan.quants.iter().find(|q| q.quant_id == "wan2.1_t2v_14B_fp16" || q.quant_id == "wan2.1_t2v_14B_fp8_e4m3fn")
+                .cloned().unwrap_or_else(|| proto.clone())
+        } else if specs.gpu_vram_gb >= 20.0 {
+            wan.quants.iter().find(|q| q.quant_id == "wan2.1_t2v_14B_fp8_e4m3fn")
+                .cloned().unwrap_or_else(|| proto.clone())
+        } else {
+            proto.clone()
+        };
+
+        let companions: Vec<ModelQuant> = wan.quants.iter()
+            .filter(|q| q.recommended_for.as_deref() == Some("companion"))
+            .cloned().collect();
+
+        let explanation = format!(
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Paired Wan 2.1 1.3B ({:.1} GB) for rapid drafting and Wan 2.1 14B ({:.1} GB) for studio production quality.",
+            specs.gpu_name, specs.gpu_vram_gb, proto.size_gb, quality.size_gb
+        );
+
+        Ok(AutoDownloadPlan {
+            family: "wan-2.1".to_string(),
+            fast_prototyping_quant: proto,
+            studio_quality_quant: quality,
+            companion_files: companions,
+            explanation,
+        })
+    } else if lower_family.contains("minimax") {
+        let mm = catalog.models.iter().find(|m| m.id == "minimax-h3")
+            .ok_or_else(|| "MiniMax H3 model definition not found".to_string())?;
+
+        let proto = mm.quants.iter().find(|q| q.quant_id == "fl2va_pruned_w6a8" || q.quant_id == "fl2va_pruned_int8_convrot")
+            .cloned().ok_or_else(|| "MiniMax fast draft quant not found".to_string())?;
+
+        let quality = if specs.gpu_vram_gb >= 30.0 {
+            mm.quants.iter().find(|q| q.quant_id == "fl2va_int8_convrot")
+                .cloned().unwrap_or_else(|| proto.clone())
+        } else {
+            proto.clone()
+        };
+
+        let explanation = format!(
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Paired MiniMax H3 Pruned INT8 ({:.1} GB) for fast scene blocking and Unpruned INT8 ConvRot ({:.1} GB) for studio cinema takes.",
+            specs.gpu_name, specs.gpu_vram_gb, proto.size_gb, quality.size_gb
+        );
+
+        Ok(AutoDownloadPlan {
+            family: "minimax-h3".to_string(),
+            fast_prototyping_quant: proto,
+            studio_quality_quant: quality,
+            companion_files: vec![],
+            explanation,
+        })
+    } else if lower_family.contains("ltx") {
+        let ltx = catalog.models.iter().find(|m| m.id == "ltx-video")
+            .ok_or_else(|| "LTX-Video model definition not found".to_string())?;
+
+        let proto = ltx.quants.iter().find(|q| q.quant_id == "ltx_video_2b_fast")
+            .cloned().unwrap_or_else(|| ltx.quants[0].clone());
+
+        let quality = ltx.quants.iter().find(|q| q.quant_id == "ltx_video_2b_cinema")
+            .cloned().unwrap_or_else(|| proto.clone());
+
+        let explanation = format!(
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Paired LTX-Video 2B for rapid Euler drafts and 30-step spatial-temporal guidance (STG-A) for crisp cinema rendering.",
+            specs.gpu_name, specs.gpu_vram_gb
+        );
+
+        Ok(AutoDownloadPlan {
+            family: "ltx-video".to_string(),
+            fast_prototyping_quant: proto,
+            studio_quality_quant: quality,
+            companion_files: vec![],
+            explanation,
+        })
+    } else {
+        Err(format!("Unknown model family: {}. Supported: wan-2.1, minimax-h3, ltx-video", family))
+    }
+}
+

@@ -55,8 +55,8 @@ def run_ltx_inference(prompt: str, output_path: str, width: int, height: int, nu
         num_frames=num_frames,
         steps=steps,
         seed=seed,
-        guidance_scale=3.0,
-        stg_scale=1.0,
+        guidance_scale=3.2,
+        stg_scale=1.5,
         stg_rescale=0.7,
         first_frame=first_frame_path,
     )

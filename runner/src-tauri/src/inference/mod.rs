@@ -59,6 +59,12 @@ pub struct GenerationRequest {
     /// Whether this generation is continuing from a previous scene
     #[serde(default)]
     pub continuation: bool,
+    /// Target model id (e.g. wan-2.1-fast, wan-2.1-quality, ltx-video-fast, minimax-h3)
+    #[serde(default)]
+    pub model_id: Option<String>,
+    /// Specific model variant (e.g. 1.3B, 14B, fast, quality)
+    #[serde(default)]
+    pub model_variant: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -225,6 +225,12 @@ pub async fn process_job(
             .and_then(|v| v.as_bool())
             .unwrap_or(first_frame.is_some());
 
+        let model_variant = job
+            .payload
+            .get("model_variant")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
         let req = crate::inference::GenerationRequest {
             prompt: prompt.to_string(),
             negative_prompt: None,
@@ -237,10 +243,12 @@ pub async fn process_job(
             first_frame,
             reference_frames,
             continuation,
+            model_id: Some(model_id.to_string()),
+            model_variant,
         };
 
         let gen_result = match model_id {
-            "wan-2.1" => {
+            m if m.starts_with("wan-2.1") => {
                 if let Ok(pipeline) = crate::inference::wan2_1::Wan2_1Pipeline::new_with_lock(
                     crate::inference::wan2_1::Wan2_1Config::default(),
                     manifest,
@@ -254,7 +262,7 @@ pub async fn process_job(
                     ))
                 }
             }
-            "ltx-video" => {
+            m if m.starts_with("ltx-video") => {
                 if let Ok(pipeline) = crate::inference::ltx_video::LtxVideoPipeline::new_with_lock(
                     crate::inference::ltx_video::LtxVideoConfig::default(),
                     manifest,

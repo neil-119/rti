@@ -276,7 +276,13 @@ impl LtxVideoPipeline {
             let engine_w = width.max(768);
             let engine_h = height.max(512);
             let engine_frames = req.num_frames.unwrap_or(49).max(49);
-            let engine_steps = req.steps.unwrap_or(40).max(40);
+            let is_fast = req.model_id.as_deref().map(|id| id.contains("fast") || id.contains("draft")).unwrap_or(false);
+            let engine_steps = if is_fast {
+                req.steps.unwrap_or(15).clamp(10, 20)
+            } else {
+                req.steps.unwrap_or(30).max(25)
+            };
+            let engine_stg: f64 = if is_fast { 0.0 } else { 1.0 };
             let engine_cfg = match req.guidance_scale {
                 Some(g) if g <= 5.0 => g,
                 _ => 3.0,
@@ -294,6 +300,7 @@ impl LtxVideoPipeline {
                     .arg("--num_frames").arg(engine_frames.to_string())
                     .arg("--steps").arg(engine_steps.to_string())
                     .arg("--guidance_scale").arg(engine_cfg.to_string())
+                    .arg("--stg_scale").arg(engine_stg.to_string())
                     .arg("--seed").arg(engine_seed.to_string());
 
                 if let Some(ref ff) = req.first_frame {

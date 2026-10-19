@@ -329,6 +329,19 @@ impl Wan2_1Pipeline {
                     cmd.arg("--first_frame").arg(ff);
                 }
 
+                let is_14b = req.model_variant.as_deref().map(|v| v.eq_ignore_ascii_case("14B")).unwrap_or(false)
+                    || req.model_id.as_deref().map(|id| id.contains("14b") || id.contains("quality")).unwrap_or(false);
+                let is_13b = req.model_variant.as_deref().map(|v| v.eq_ignore_ascii_case("1.3B")).unwrap_or(false)
+                    || req.model_id.as_deref().map(|id| id.contains("1.3b") || id.contains("fast")).unwrap_or(false);
+
+                if is_14b {
+                    cmd.arg("--model_variant").arg("14B");
+                } else if is_13b {
+                    cmd.arg("--model_variant").arg("1.3B");
+                } else {
+                    cmd.arg("--model_variant").arg("auto");
+                }
+
                 if let Ok(output) = cmd.output() {
                     if output.status.success() && output_path.exists() {
                         return Ok(GenerationResult {

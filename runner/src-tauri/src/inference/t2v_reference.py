@@ -56,8 +56,26 @@ WAN_NEGATIVE = (
     "JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，"
     "手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
 )
-# Official LTX-Video negative prompt.
-LTX_NEGATIVE = "worst quality, inconsistent motion, blurry, jittery, distorted"
+# Official LTX-Video negative prompt + anatomical constraints.
+LTX_NEGATIVE = (
+    "worst quality, inconsistent motion, blurry, jittery, distorted, deformed body, "
+    "extra limbs, extra legs, extra arms, fused legs, mutated hands, bad anatomy, "
+    "warped face, melted face, duplicate people, multiple soccer balls, clone, "
+    "amateur, low resolution, compression artifacts, watermark, text"
+)
+
+
+def enrich_ltx_prompt(prompt: str) -> str:
+    words = prompt.strip().split()
+    if len(words) >= 45:
+        return prompt.strip()
+    base = prompt.strip().rstrip(".")
+    return (
+        f"{base}. Medium full-body tracking shot of a single subject in clear focus at the center of the frame, "
+        f"natural human proportions, well-defined face and articulated limbs, fluid coherent biomechanics, "
+        f"captured on a 50mm cinema lens at 25fps, sharp foreground detail, natural depth of field, "
+        f"warm golden hour sunlight casting soft realistic shadows."
+    )
 
 
 def require_safetensors(path: Path) -> Path:
@@ -174,28 +192,36 @@ def run_wan(prompt, out, width, height, num_frames, steps, guidance, seed):
 
 
 # --------------------------------------------------------------------------- #
-# LTX-Video 2B v0.9.1 (+ STG)
+# LTX-Video 2B v0.9.1 (+ Multi-Block Skip-Layer STG)
 # --------------------------------------------------------------------------- #
 class STGHook:
-    """STG-A: on the perturbed batch slice, replace block self-attention with
-    identity attention (output = to_out(to_v(x))), i.e. skip spatio-temporal mixing."""
+    """Skip-Layer / Spatio-Temporal Guidance (STG): on the perturbed batch slice,
+    zero out self-attention output so `hidden_states + gate_msa * attn1_out`
+    cleanly skips spatio-temporal self-attention."""
 
-    def __init__(self, attn_module):
+    def __init__(self, attn_modules):
         self.active = False
-        self.n = 0
-        self.handle = attn_module.register_forward_hook(self._hook, with_kwargs=True)
+        self.n = 1
+        self.handles = [m.register_forward_hook(self._hook) for m in attn_modules]
 
-    def _hook(self, module, args, kwargs, output):
+    def _hook(self, module, args, output):
         if not self.active:
             return output
-        hs = kwargs["hidden_states"]
+        if isinstance(output, tuple):
+            out0 = output[0].clone()
+            out0[-self.n:] = 0
+            return (out0,) + output[1:]
         out = output.clone()
-        out[-self.n:] = module.to_out[1](module.to_out[0](module.to_v(hs[-self.n:])))
+        out[-self.n:] = 0
         return out
+
+    def remove(self):
+        for h in self.handles:
+            h.remove()
 
 
 def run_ltx(prompt, out, width, height, num_frames, steps, guidance, seed,
-            stg_scale=1.0, stg_rescale=0.7, stg_block=19, frame_rate=25,
+            stg_scale=1.5, stg_rescale=0.7, stg_blocks=(14, 19), frame_rate=25,
             decode_timestep=0.05, decode_noise_scale=0.025):
     from diffusers import AutoencoderKLLTXVideo, FlowMatchEulerDiscreteScheduler, LTXPipeline, LTXVideoTransformer3DModel
     from diffusers.loaders.single_file_utils import (convert_ltx_transformer_checkpoint_to_diffusers,
@@ -205,6 +231,7 @@ def run_ltx(prompt, out, width, height, num_frames, steps, guidance, seed,
     from transformers import T5EncoderModel, T5TokenizerFast
 
     assert width % 32 == 0 and height % 32 == 0 and (num_frames - 1) % 8 == 0
+    enriched_prompt = enrich_ltx_prompt(prompt)
 
     # 1) Text encoding (T5-XXL alone in VRAM; SD3.5 text_encoder_3 == T5 v1.1 XXL)
     t0 = time.time()
@@ -216,8 +243,8 @@ def run_ltx(prompt, out, width, height, num_frames, steps, guidance, seed,
                                         use_safetensors=True).to(DEVICE)
     enc = LTXPipeline(scheduler=None, vae=None, text_encoder=te, tokenizer=tok, transformer=None)
     with torch.no_grad():
-        pe, pm, ne, nm = enc.encode_prompt(prompt, LTX_NEGATIVE, do_classifier_free_guidance=True,
-                                           max_sequence_length=128, device=DEVICE, dtype=torch.bfloat16)
+        pe, pm, ne, nm = enc.encode_prompt(enriched_prompt, LTX_NEGATIVE, do_classifier_free_guidance=True,
+                                           max_sequence_length=256, device=DEVICE, dtype=torch.bfloat16)
     del enc, te
     free()
     print(f"[ltx] text encoded in {time.time() - t0:.1f}s")
@@ -250,22 +277,24 @@ def run_ltx(prompt, out, width, height, num_frames, steps, guidance, seed,
     embeds = torch.cat([ne, pe] + ([pe] if use_stg else []))
     masks = torch.cat([nm, pm] + ([pm] if use_stg else []))
     nb = embeds.shape[0]
-    stg = STGHook(transformer.transformer_blocks[stg_block].attn1) if use_stg else None
-    if stg:
-        stg.active, stg.n = True, 1
+    stg = STGHook([transformer.transformer_blocks[b].attn1 for b in stg_blocks]) if use_stg else None
 
     t0 = time.time()
     with torch.no_grad():
         for i, t in enumerate(timesteps):
+            step_stg = use_stg and (i < int(len(timesteps) * 0.85))
+            if stg:
+                stg.active = step_stg
             x = torch.cat([latents] * nb).to(torch.bfloat16)
             pred = transformer(hidden_states=x, encoder_hidden_states=embeds, timestep=t.expand(nb),
                                encoder_attention_mask=masks, num_frames=lf, height=lh, width=lw,
                                rope_interpolation_scale=rope_scale, return_dict=False)[0].float()
             if use_stg:
                 u, c, p = pred.chunk(3)
-                guided = u + guidance * (c - u) + stg_scale * (c - p)
-                if stg_rescale > 0:
-                    factor = c.std() / guided.std()
+                cur_stg = stg_scale if step_stg else 0.0
+                guided = u + guidance * (c - u) + cur_stg * (c - p)
+                if stg_rescale > 0 and cur_stg > 0:
+                    factor = c.std() / (guided.std() + 1e-8)
                     guided = guided * (stg_rescale * factor + (1 - stg_rescale))
             else:
                 u, c = pred.chunk(2)
@@ -275,11 +304,11 @@ def run_ltx(prompt, out, width, height, num_frames, steps, guidance, seed,
                 print(f"[ltx] step {i + 1}/{len(timesteps)}")
     print(f"[ltx] denoised in {time.time() - t0:.1f}s")
     if stg:
-        stg.handle.remove()
+        stg.remove()
     del pipe, transformer
     free()
 
-    # 3) VAE decode (timestep-conditioned, as LTX 0.9.1 was trained)
+    # 3) VAE decode in FP32 (timestep-conditioned, as LTX 0.9.1 was trained)
     vae = AutoencoderKLLTXVideo(
         in_channels=3, out_channels=3, latent_channels=128, block_out_channels=(128, 256, 512, 512),
         decoder_block_out_channels=(256, 512, 1024), layers_per_block=(4, 3, 3, 3, 4),
@@ -289,15 +318,15 @@ def run_ltx(prompt, out, width, height, num_frames, steps, guidance, seed,
         patch_size=4, patch_size_t=1, resnet_norm_eps=1e-6, encoder_causal=True, decoder_causal=False)
     vae.load_state_dict(vae_sd, strict=True)
     del vae_sd
-    vae = vae.to(DEVICE, dtype=torch.bfloat16).eval()
+    vae = vae.to(DEVICE, dtype=torch.float32).eval()
 
-    lat = LTXPipeline._unpack_latents(latents, lf, lh, lw, 1, 1)
+    lat = LTXPipeline._unpack_latents(latents.float(), lf, lh, lw, 1, 1)
     lat = LTXPipeline._denormalize_latents(lat, vae.latents_mean, vae.latents_std, vae.config.scaling_factor)
-    noise = randn_tensor(lat.shape, generator=gen, device=DEVICE, dtype=lat.dtype)
+    noise = randn_tensor(lat.shape, generator=gen, device=DEVICE, dtype=torch.float32)
     lat = (1 - decode_noise_scale) * lat + decode_noise_scale * noise
     with torch.no_grad():
-        video = vae.decode(lat.to(torch.bfloat16), torch.tensor([decode_timestep], device=DEVICE,
-                                                                 dtype=torch.bfloat16), return_dict=False)[0]
+        video = vae.decode(lat, torch.tensor([decode_timestep], device=DEVICE,
+                                             dtype=torch.float32), return_dict=False)[0]
     frames = ((video[0].float().permute(1, 2, 3, 0) + 1) / 2).cpu().numpy()  # (F,H,W,C)
     del vae, video, lat
     free()

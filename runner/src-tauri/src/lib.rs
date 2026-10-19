@@ -1189,6 +1189,42 @@ async fn download_model(model_id: String, quant_id: String) -> Result<String, St
 }
 
 #[cfg(feature = "desktop")]
+#[tauri::command]
+async fn get_auto_download_plan(family: String) -> Result<hardware::AutoDownloadPlan, String> {
+    let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
+    let specs = hardware::detect_hardware(&enclave_dir);
+    hardware::get_auto_download_plan(&family, &specs, &enclave_dir)
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn install_model_family(family: String) -> Result<String, String> {
+    let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
+    let specs = hardware::detect_hardware(&enclave_dir);
+    let plan = hardware::get_auto_download_plan(&family, &specs, &enclave_dir)?;
+
+    // 1. Download fast prototyping quant
+    download_model(plan.family.clone(), plan.fast_prototyping_quant.quant_id.clone()).await?;
+
+    // 2. Download maximum size fittable studio quality quant (if distinct)
+    if plan.studio_quality_quant.quant_id != plan.fast_prototyping_quant.quant_id {
+        download_model(plan.family.clone(), plan.studio_quality_quant.quant_id.clone()).await?;
+    }
+
+    // 3. Download companion files (e.g. VAE, text encoder)
+    for comp in &plan.companion_files {
+        download_model(plan.family.clone(), comp.quant_id.clone()).await?;
+    }
+
+    Ok(format!(
+        "Successfully installed {} model family ({} + {}).",
+        plan.family,
+        plan.fast_prototyping_quant.precision,
+        plan.studio_quality_quant.precision
+    ))
+}
+
+#[cfg(feature = "desktop")]
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::from_environment())
@@ -1270,7 +1306,9 @@ pub fn run() {
             get_system_info,
             get_model_catalog,
             get_auto_recommendations,
-            download_model
+            download_model,
+            get_auto_download_plan,
+            install_model_family
         ])
         .run(tauri::generate_context!())
         .expect("RTI runner failed to start");

@@ -40,6 +40,7 @@ export interface ModelDescriptor {
   provider: string;
   modelId: string;
   displayName: string;
+  subtitle?: string;
   version?: string;
   capabilityTags?: string[];
   runtimeRequirements?: string;
@@ -49,4 +50,6 @@ export interface ModelDescriptor {
   supportsFirstFrame?: boolean;
   supportsReferences?: boolean;
   recommendedFor?: ('t2v' | 'continuation' | 'reference')[];
+  tier?: 'prototyping' | 'production' | 'auto';
+  limitations?: string;
 }
