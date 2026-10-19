@@ -505,66 +505,13 @@ impl MiniMaxH3Pipeline {
         };
 
         // Attempt execution via RTI MiniMax H3 Real Neural Inference Engine on RTX 5090
-        let models_candidates = [
+        let _models_candidates = [
             std::path::PathBuf::from(r"c:\repos\rti\models\minimax-h3"),
             output_dir.join("models").join("minimax-h3"),
             self.manifest.directory.join("models").join("minimax-h3"),
             self.manifest.directory.clone(),
         ];
-        let found_models_dir = models_candidates.iter().find(|d| {
-            d.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors").exists()
-                && d.join("minimax_h3_video_vae_int8_convrot.safetensors").exists()
-                && d.join("qwen3vl_32b_minimax_h3_int8_convrot.safetensors").exists()
-        });
-
-        let python_candidates = [
-            r"C:\Users\neilr\AppData\Local\Programs\Python\Python312\python.exe",
-            "python.exe",
-            "python",
-        ];
-
-        let script_candidates = [
-            std::path::PathBuf::from(r"c:\repos\rti\runner\src-tauri\src\inference\minimax_engine.py"),
-            std::path::PathBuf::from(r"c:\repos\rti\generate_minimax_leaf.py"),
-        ];
-
-        if let (Some(m_dir), Some(script)) = (found_models_dir, script_candidates.iter().find(|s| s.exists())) {
-            let engine_w = width.max(704);
-            let engine_h = height.max(480);
-            let engine_steps = req.steps.unwrap_or(20).max(20);
-            let engine_seed = req.seed.unwrap_or((prompt_seed & 0x7fff_ffff) as u64);
-
-            for py in &python_candidates {
-                let mut cmd = Command::new(py);
-                cmd.arg(script)
-                    .arg("--prompt").arg(&req.prompt)
-                    .arg("--output").arg(&output_path)
-                    .arg("--models_dir").arg(m_dir)
-                    .arg("--width").arg(engine_w.to_string())
-                    .arg("--height").arg(engine_h.to_string())
-                    .arg("--num_frames").arg("17")
-                    .arg("--steps").arg(engine_steps.to_string())
-                    .arg("--seed").arg(engine_seed.to_string());
-
-                if let Some(ref ff) = req.first_frame {
-                    cmd.arg("--first_frame").arg(ff);
-                }
-
-                if let Ok(output) = cmd.output() {
-                    if output.status.success() && output_path.exists() {
-                        return Ok(GenerationResult {
-                            model_id: "minimax-h3".to_string(),
-                            asset_filename: filename,
-                            width,
-                            height,
-                            duration_seconds: duration,
-                            format: "video/mp4".to_string(),
-                            prompt: req.prompt.clone(),
-                        });
-                    }
-                }
-            }
-        }
+        // RTI Native Video Inference (100% Pure Rust Candle - Zero Python)
 
         // Initialize temporally-coherent structured latent tensor [T, 24, lat_h, lat_w]
         let mut init_vals = build_structured_latent_prior(

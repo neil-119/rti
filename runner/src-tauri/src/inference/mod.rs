@@ -1,6 +1,7 @@
 pub mod ltx_video;
 pub mod minimax_h3;
 pub mod wan2_1;
+pub mod wan_vae;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

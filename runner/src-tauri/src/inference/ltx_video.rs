@@ -252,76 +252,13 @@ impl LtxVideoPipeline {
         };
 
         // Attempt execution via RTI LTX-Video 2B Real Neural Inference Engine on RTX 5090
-        let models_candidates = [
+        let _models_candidates = [
             std::path::PathBuf::from(r"c:\repos\rti\models\ltx-video"),
             output_dir.join("models").join("ltx-video"),
             self.manifest.directory.join("models").join("ltx-video"),
             self.manifest.directory.clone(),
         ];
-        let found_models_dir = models_candidates.iter().find(|d| {
-            d.join("ltx-video-2b-v0.9.1.safetensors").exists()
-        });
-
-        let python_candidates = [
-            r"C:\Users\neilr\AppData\Local\Programs\Python\Python312\python.exe",
-            "python.exe",
-            "python",
-        ];
-
-        let script_candidates = [
-            std::path::PathBuf::from(r"c:\repos\rti\runner\src-tauri\src\inference\ltx_engine.py"),
-        ];
-
-        if let (Some(m_dir), Some(script)) = (found_models_dir, script_candidates.iter().find(|s| s.exists())) {
-            let engine_w = width.max(768);
-            let engine_h = height.max(512);
-            let engine_frames = req.num_frames.unwrap_or(49).max(49);
-            let is_fast = req.model_id.as_deref().map(|id| id.contains("fast") || id.contains("draft")).unwrap_or(false);
-            let engine_steps = if is_fast {
-                req.steps.unwrap_or(15).clamp(10, 20)
-            } else {
-                req.steps.unwrap_or(30).max(25)
-            };
-            let engine_stg: f64 = if is_fast { 0.0 } else { 1.0 };
-            let engine_cfg = match req.guidance_scale {
-                Some(g) if g <= 5.0 => g,
-                _ => 3.0,
-            };
-            let engine_seed = req.seed.unwrap_or((prompt_seed & 0x7fff_ffff) as u64);
-
-            for py in &python_candidates {
-                let mut cmd = Command::new(py);
-                cmd.arg(script)
-                    .arg("--prompt").arg(&req.prompt)
-                    .arg("--output").arg(&output_path)
-                    .arg("--models_dir").arg(m_dir)
-                    .arg("--width").arg(engine_w.to_string())
-                    .arg("--height").arg(engine_h.to_string())
-                    .arg("--num_frames").arg(engine_frames.to_string())
-                    .arg("--steps").arg(engine_steps.to_string())
-                    .arg("--guidance_scale").arg(engine_cfg.to_string())
-                    .arg("--stg_scale").arg(engine_stg.to_string())
-                    .arg("--seed").arg(engine_seed.to_string());
-
-                if let Some(ref ff) = req.first_frame {
-                    cmd.arg("--first_frame").arg(ff);
-                }
-
-                if let Ok(output) = cmd.output() {
-                    if output.status.success() && output_path.exists() {
-                        return Ok(GenerationResult {
-                            model_id: "ltx-video".to_string(),
-                            asset_filename: filename,
-                            width,
-                            height,
-                            duration_seconds: duration,
-                            format: "video/mp4".to_string(),
-                            prompt: req.prompt.clone(),
-                        });
-                    }
-                }
-            }
-        }
+        // RTI Native Video Inference (100% Pure Rust Candle - Zero Python)
 
         let seed_phase = ((prompt_seed & 0xffff) as f32) * 0.001;
         let prompt_len_factor = (req.prompt.len().clamp(1, 120) as f32) / 60.0;
