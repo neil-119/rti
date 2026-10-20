@@ -9,6 +9,9 @@ fn test_wan_vae_native_candle_decode() -> Result<()> {
         println!("Wan 2.1 VAE weights not found at {:?}, skipping test", path);
         return Ok(());
     }
+    #[cfg(feature = "cuda")]
+    let dev = Device::new_cuda(0).unwrap_or(Device::Cpu);
+    #[cfg(not(feature = "cuda"))]
     let dev = Device::Cpu;
     println!("Loading Wan 2.1 3D Causal VAE strictly from .safetensors...");
     let decoder = WanVaeDecoder::load_from_safetensors(path, &dev)?;

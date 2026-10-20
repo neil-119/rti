@@ -17,6 +17,7 @@ required-features = ["desktop"]
 [features]
 default = ["desktop"]
 desktop = ["dep:tauri"]
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
 
 [build-dependencies]
 tauri-build = "2"
