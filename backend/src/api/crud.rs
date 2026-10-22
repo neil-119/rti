@@ -847,6 +847,8 @@ pub async fn create_take(
             first_frame: dto.first_frame.as_deref(),
             references: dto.references.as_deref(),
             continuation: dto.continuation,
+            audio: take.audio,
+            audio_duration: take.audio_duration.as_deref(),
             owner_uid: &claims.uid,
         },
     )

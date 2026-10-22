@@ -101,6 +101,8 @@ pub struct TakeJobParams<'a> {
     pub first_frame: Option<&'a str>,
     pub references: Option<&'a [String]>,
     pub continuation: Option<bool>,
+    pub audio: Option<bool>,
+    pub audio_duration: Option<&'a str>,
     pub owner_uid: &'a str,
 }
 
@@ -224,12 +226,20 @@ pub async fn queue_take_job(
         if let Some(c) = p.continuation {
             payload["continuation"] = serde_json::json!(c);
         }
+        if let Some(audio) = p.audio {
+            payload["audio"] = serde_json::json!(audio);
+        }
+        if let Some(audio_dur) = p.audio_duration {
+            payload["audio_duration"] = serde_json::json!(audio_dur);
+        }
 
         let user_metadata = serde_json::json!({
             "prompt": p.prompt.unwrap_or(""),
             "quant": p.quant,
             "first_frame": p.first_frame,
             "references": p.references,
+            "audio": p.audio,
+            "audio_duration": p.audio_duration,
         });
         crate::signal::validate_control_payload(&user_metadata, crate::signal::MAX_METADATA_BYTES)?;
 

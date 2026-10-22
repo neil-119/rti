@@ -325,6 +325,10 @@ pub struct Take {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_duration: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -354,6 +358,10 @@ pub struct TakeCreate {
     pub references: Option<Vec<String>>,
     #[serde(default)]
     pub continuation: Option<bool>,
+    #[serde(default)]
+    pub audio: Option<bool>,
+    #[serde(default)]
+    pub audio_duration: Option<String>,
 }
 
 impl Take {
@@ -376,6 +384,8 @@ impl Take {
             priority: dto.priority.unwrap_or(0),
             model_id: dto.model_id.clone(),
             prompt: dto.prompt.clone(),
+            audio: dto.audio,
+            audio_duration: dto.audio_duration.clone(),
             created_at: ts,
             updated_at: ts,
         }
@@ -891,6 +901,8 @@ pub struct TakeUpdate {
     pub res: Option<String>,
     pub quality: Option<String>,
     pub priority: Option<u32>,
+    pub audio: Option<bool>,
+    pub audio_duration: Option<String>,
 }
 
 /// Starvation threshold in seconds: jobs waiting longer than 30 minutes are considered starving.
@@ -921,6 +933,12 @@ pub fn apply_take(mut t: Take, u: TakeUpdate) -> Take {
     }
     if let Some(v) = u.priority {
         t.priority = v;
+    }
+    if let Some(v) = u.audio {
+        t.audio = Some(v);
+    }
+    if let Some(v) = u.audio_duration {
+        t.audio_duration = Some(v);
     }
     t.updated_at = now();
     t

@@ -102,6 +102,8 @@ async fn queue_take_job(
             first_frame: None,
             references: None,
             continuation: None,
+            audio: None,
+            audio_duration: None,
         },
     )
     .await
@@ -339,6 +341,8 @@ async fn ack_marks_job_received_not_completed() {
             first_frame: None,
             references: None,
             continuation: None,
+            audio: None,
+            audio_duration: None,
         },
     );
     take.id = "take-1".into();

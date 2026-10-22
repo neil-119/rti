@@ -70,6 +70,7 @@ pub fn generate_minimax_h3_video(
         544,
         steps,
         0.708,
+        true,
         cuda_device_id,
     )
 }
@@ -91,6 +92,7 @@ pub fn generate_minimax_h3_video_duration(
         544,
         steps,
         duration_secs,
+        true,
         cuda_device_id,
     )
 }
@@ -113,6 +115,7 @@ pub fn generate_minimax_h3_video_with_resolution(
         height,
         steps,
         0.708,
+        true,
         cuda_device_id,
     )
 }
@@ -127,6 +130,7 @@ pub fn generate_minimax_h3_video_chained(
     height: usize,
     steps: usize,
     duration_secs: f64,
+    enable_audio: bool,
     cuda_device_id: usize,
 ) -> CandleResult<PathBuf> {
     let t_total = Instant::now();
@@ -327,14 +331,14 @@ pub fn generate_minimax_h3_video_chained(
     // Stage 3B: Continuous Audio VAE Decoding (alone in VRAM)
     // -----------------------------------------------------------------------
     let audio_vae_path = models_dir.join("minimax_h3_audio_vae_fp32.safetensors");
-    let audio_pcm: Option<Vec<f32>> = if audio_vae_path.exists() {
+    let audio_pcm: Option<Vec<f32>> = if enable_audio && audio_vae_path.exists() {
         let dev_audio = Device::new_cuda(cuda_device_id)?;
         let audio_refs: Vec<&Tensor> = all_audio_latents_cpu.iter().collect();
         let all_audio_cat = Tensor::cat(&audio_refs, 3)?; // [1, 32, 2, 28 * num_chunks]
         let audio_latents_cuda = all_audio_cat.to_device(&dev_audio)?;
 
         let audio_decoder = BigVGANAudioDecoder::load(&audio_vae_path, &dev_audio)?;
-        let pcm = audio_decoder.decode(&audio_latents_cuda)?;
+        let mut pcm = audio_decoder.decode(&audio_latents_cuda)?;
         println!(
             "[RTI Pure Rust Pipeline] Stage 3 Audio VAE complete! Decoded continuous {} stereo samples ({:.2}s)",
             pcm.len() / 2,
@@ -342,12 +346,23 @@ pub fn generate_minimax_h3_video_chained(
         );
         drop(audio_decoder);
         drop(audio_latents_cuda);
+
+        // Clamp audio samples to not exceed the total video duration
+        let max_samples = (effective_duration * 32000.0).round() as usize * 2;
+        if pcm.len() > max_samples {
+            pcm.truncate(max_samples);
+        }
+
         Some(pcm)
     } else {
-        println!(
-            "[RTI Pure Rust Pipeline] Audio VAE weights not found at {:?}, generating video without audio.",
-            audio_vae_path
-        );
+        if !enable_audio {
+            println!("[RTI Pure Rust Pipeline] Audio generation disabled by user configuration.");
+        } else {
+            println!(
+                "[RTI Pure Rust Pipeline] Audio VAE weights not found at {:?}, generating video without audio.",
+                audio_vae_path
+            );
+        }
         None
     };
 
@@ -406,7 +421,6 @@ pub fn generate_minimax_h3_video_chained(
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
             "-b:a", "192k",
-            "-shortest",
             output_mp4.to_str().unwrap(),
         ]);
     } else {

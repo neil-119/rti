@@ -77,6 +77,15 @@ pub struct GenerationRequest {
     /// Specific model variant (e.g. 1.3B, 14B, fast, quality)
     #[serde(default)]
     pub model_variant: Option<String>,
+    /// Whether to generate synchronized audio alongside video
+    #[serde(default)]
+    pub audio: Option<bool>,
+    /// Audio duration mode or target duration in seconds (e.g. "match", "0.7", "1.4", "2.0", "4.0", "6.0", "8.0")
+    #[serde(default)]
+    pub audio_duration: Option<String>,
+    /// Target duration in seconds (parsed or explicitly provided)
+    #[serde(default)]
+    pub duration: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

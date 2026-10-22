@@ -19,6 +19,8 @@
     setTakeQuant,
     setTakeIntent,
     setTakeReference,
+    setTakeAudio,
+    setTakeAudioDuration,
     getPreviousScene,
   } from './state.svelte.ts';
   import { localAssets } from './data.ts';
@@ -29,6 +31,15 @@
     { label: '3s (Quick Shot)', value: '0:03' },
     { label: '5s (Standard Take)', value: '0:05' },
     { label: '10s (Extended Sequence)', value: '0:10' },
+  ];
+  const audioDurations = [
+    { label: 'Match Video Length', value: 'match' },
+    { label: '0.7s (1 chunk / rapid)', value: '0.7s' },
+    { label: '1.4s (2 chunks)', value: '1.4s' },
+    { label: '2.0s (3 chunks)', value: '2.0s' },
+    { label: '4.0s (6 chunks)', value: '4.0s' },
+    { label: '6.0s (9 chunks)', value: '6.0s' },
+    { label: '8.0s (12 chunks / full speech)', value: '8.0s' },
   ];
   const resolutions = [
     { label: '360p (Fast / Draft)', value: '360p' },
@@ -263,6 +274,38 @@
           </div>
         </div>
 
+        <div class="audio-control-bar">
+          <label class="audio-checkbox-wrap">
+            <input
+              type="checkbox"
+              id="gen-audio-toggle"
+              checked={projectState.takeGenSettings.audio}
+              onchange={(e) => setTakeAudio((e.currentTarget as HTMLInputElement).checked)}
+            />
+            <span class="audio-toggle-content">
+              <Icon name="audio" size={15} />
+              <span class="audio-toggle-title">Include Synchronized Audio</span>
+              <span class="audio-pill">32 kHz Stereo · BigVGAN v2</span>
+            </span>
+          </label>
+
+          {#if projectState.takeGenSettings.audio}
+            <div class="gen-field audio-dur-field">
+              <label for="gen-audio-duration">Audio Length</label>
+              <select
+                id="gen-audio-duration"
+                class="gen-input"
+                value={projectState.takeGenSettings.audioDuration}
+                onchange={(e) => setTakeAudioDuration((e.currentTarget as HTMLSelectElement).value)}
+              >
+                {#each audioDurations as ad (ad.value)}
+                  <option value={ad.value}>{ad.label}</option>
+                {/each}
+              </select>
+            </div>
+          {/if}
+        </div>
+
         <div class="gen-field full-width">
           <label for="gen-prompt">Generation Prompt (optional override)</label>
           <textarea
@@ -280,6 +323,11 @@
               <span class="info-tag preview">⚡ 4 Sampling Steps · 360p Draft · Low compute overhead</span>
             {:else}
               <span class="info-tag prod">🎬 16 Sampling Steps · {projectState.takeGenSettings.res} · {projectState.takeGenSettings.quant.toUpperCase()} · Full precision neural video</span>
+            {/if}
+            {#if projectState.takeGenSettings.audio}
+              <span class="info-tag audio-tag">🎵 Synchronized Audio Active ({projectState.takeGenSettings.audioDuration === 'match' ? 'Match Video' : projectState.takeGenSettings.audioDuration})</span>
+            {:else}
+              <span class="info-tag muted">🔇 Video Only (No Audio)</span>
             {/if}
           </div>
           <div class="gen-btns">
@@ -400,6 +448,64 @@
   .gen-input:focus {
     outline: none;
     border-color: #38bdf8;
+  }
+  .audio-control-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 12px;
+    background: rgba(30, 41, 59, 0.4);
+    border: 1px solid rgba(56, 189, 248, 0.2);
+    border-radius: 8px;
+    flex-wrap: wrap;
+  }
+  .audio-checkbox-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .audio-checkbox-wrap input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    accent-color: #38bdf8;
+    cursor: pointer;
+  }
+  .audio-toggle-content {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #f1f5f9;
+    font-size: 12px;
+  }
+  .audio-toggle-title {
+    font-weight: 600;
+  }
+  .audio-pill {
+    font-size: 10px;
+    background: rgba(56, 189, 248, 0.15);
+    color: #38bdf8;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid rgba(56, 189, 248, 0.3);
+  }
+  .audio-dur-field {
+    min-width: 180px;
+  }
+  .info-tag.audio-tag {
+    color: #34d399;
+    background: rgba(52, 211, 153, 0.1);
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid rgba(52, 211, 153, 0.2);
+  }
+  .info-tag.muted {
+    color: #94a3b8;
+    background: rgba(148, 163, 184, 0.1);
+    padding: 2px 6px;
+    border-radius: 4px;
   }
   .gen-footer {
     display: flex;

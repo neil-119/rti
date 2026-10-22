@@ -519,20 +519,28 @@ impl MiniMaxH3Pipeline {
 
         if let Some(m_dir) = found_models_dir {
             let engine_steps = req.steps.unwrap_or(20).max(20);
-            match crate::inference::minimax_pipeline::generate_minimax_h3_video(
+            let target_duration = req.duration.unwrap_or(1.4);
+            let enable_audio = req.audio.unwrap_or(true);
+            let target_w = req.width.unwrap_or(960).clamp(640, 1920);
+            let target_h = req.height.unwrap_or(544).clamp(360, 1080);
+            match crate::inference::minimax_pipeline::generate_minimax_h3_video_chained(
                 &req.prompt,
                 m_dir,
                 &output_path,
+                target_w,
+                target_h,
                 engine_steps,
+                target_duration,
+                enable_audio,
                 0,
             ) {
                 Ok(_) if output_path.exists() => {
                     return Ok(GenerationResult {
                         model_id: "minimax-h3".to_string(),
                         asset_filename: filename,
-                        width: 704,
-                        height: 480,
-                        duration_seconds: 1.06,
+                        width: target_w,
+                        height: target_h,
+                        duration_seconds: target_duration,
                         format: "video/mp4".to_string(),
                         prompt: req.prompt.clone(),
                     });

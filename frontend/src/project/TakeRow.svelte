@@ -136,6 +136,9 @@
       <span class="model-tag">{take.model_id || 'minimax-h3'}</span>
       <span>{take.duration || '0:05'}</span>
       <span>{take.res || '720p'}</span>
+      {#if take.audio !== false}
+        <span class="audio-badge" title="Includes synchronized audio">🎵 Audio</span>
+      {/if}
       <span>{take.created_at ? new Date(take.created_at).toLocaleTimeString() : ''}</span>
     </div>
   </div>
@@ -249,6 +252,14 @@
   }
   .menu-item.delete-action:hover {
     background: rgba(239, 68, 68, 0.15);
+  }
+  .audio-badge {
+    color: #34d399;
+    background: rgba(52, 211, 153, 0.12);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 9.5px;
+    border: 1px solid rgba(52, 211, 153, 0.25);
   }
   .prioritized-badge {
     color: #f59e0b;

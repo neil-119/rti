@@ -36,6 +36,8 @@ export const state = $state({
     intentMode: 't2v' as 't2v' | 'continuation' | 'reference',
     selectedReferenceAssetId: null as string | null,
     firstFrame: null as string | null,
+    audio: true,
+    audioDuration: 'match',
   },
   seasons: [] as Season[],
   episodes: [] as Episode[],
@@ -53,6 +55,8 @@ export interface CreateTakeOptions {
   intentMode?: 't2v' | 'continuation' | 'reference';
   firstFrame?: string | null;
   references?: string[];
+  audio?: boolean;
+  audioDuration?: string;
 }
 
 export function getPreviousScene(): Scene | null {
@@ -129,6 +133,14 @@ export function setTakePrompt(p: string): void {
   state.takeGenSettings.prompt = p;
 }
 
+export function setTakeAudio(a: boolean): void {
+  state.takeGenSettings.audio = a;
+}
+
+export function setTakeAudioDuration(ad: string): void {
+  state.takeGenSettings.audioDuration = ad;
+}
+
 export async function createTake(opts?: CreateTakeOptions | string): Promise<void> {
   const options: CreateTakeOptions = typeof opts === 'string' ? { customPrompt: opts } : (opts ?? {});
   try {
@@ -158,6 +170,9 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
       }
     }
 
+    const audio = options.audio !== undefined ? options.audio : state.takeGenSettings.audio;
+    const audioDuration = options.audioDuration || state.takeGenSettings.audioDuration || 'match';
+
     const newTake = await api.createTake({
       scene_id: sceneId,
       take_number: state.takes.length + 1,
@@ -167,6 +182,8 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
       res,
       quality,
       quant,
+      audio,
+      audio_duration: audioDuration !== 'match' ? audioDuration : undefined,
       first_frame: firstFrame || undefined,
       references: references.length > 0 ? references : undefined,
       continuation: intentMode === 'continuation',
@@ -174,10 +191,11 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
     });
     state.takes = [...state.takes, newTake];
     const qualityBadge = quality === 'preview' ? '⚡ PREVIEW' : '🎬 PRODUCTION';
+    const audioBadge = audio ? (audioDuration !== 'match' ? ` · 🎵 Audio (${audioDuration})` : ' · 🎵 Audio') : ' · 🔇 Video Only';
     const modeBadge = intentMode === 'continuation' ? ' · 🔄 Continuation' : intentMode === 'reference' ? ' · 🎨 Reference' : '';
     showProjectToast(
       `${qualityBadge} Generation Started`,
-      `Queued Take ${newTake.take_number} (${duration}, ${res}, ${quant.toUpperCase()}${modeBadge}) with ${modelId.toUpperCase()}.`,
+      `Queued Take ${newTake.take_number} (${duration}, ${res}, ${quant.toUpperCase()}${audioBadge}${modeBadge}) with ${modelId.toUpperCase()}.`,
     );
 
     // Poll for completion

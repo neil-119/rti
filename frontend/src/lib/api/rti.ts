@@ -94,6 +94,8 @@ export interface Take {
   quality?: string;
   model_id?: string;
   prompt?: string;
+  audio?: boolean;
+  audio_duration?: string;
   created_at: string;
   updated_at: string;
 }

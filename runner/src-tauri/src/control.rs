@@ -231,6 +231,22 @@ pub async fn process_job(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
+        let audio = job
+            .payload
+            .get("audio")
+            .and_then(|v| v.as_bool());
+
+        let audio_duration = job
+            .payload
+            .get("audio_duration")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let duration = job
+            .payload
+            .get("duration")
+            .and_then(|v| v.as_f64());
+
         let req = crate::inference::GenerationRequest {
             prompt: prompt.to_string(),
             negative_prompt: None,
@@ -245,6 +261,9 @@ pub async fn process_job(
             continuation,
             model_id: Some(model_id.to_string()),
             model_variant,
+            audio,
+            audio_duration,
+            duration,
         };
 
         let gen_result = match model_id {
