@@ -62,13 +62,35 @@ pub fn generate_minimax_h3_video(
     steps: usize,
     cuda_device_id: usize,
 ) -> CandleResult<PathBuf> {
-    generate_minimax_h3_video_with_resolution(
+    generate_minimax_h3_video_chained(
         prompt,
         models_dir,
         output_mp4,
         960,
         544,
         steps,
+        0.708,
+        cuda_device_id,
+    )
+}
+
+/// Generates a photorealistic video clip with custom duration in seconds using autoregressive temporal chunk chaining.
+pub fn generate_minimax_h3_video_duration(
+    prompt: &str,
+    models_dir: &Path,
+    output_mp4: &Path,
+    duration_secs: f64,
+    steps: usize,
+    cuda_device_id: usize,
+) -> CandleResult<PathBuf> {
+    generate_minimax_h3_video_chained(
+        prompt,
+        models_dir,
+        output_mp4,
+        960,
+        544,
+        steps,
+        duration_secs,
         cuda_device_id,
     )
 }
@@ -83,15 +105,50 @@ pub fn generate_minimax_h3_video_with_resolution(
     steps: usize,
     cuda_device_id: usize,
 ) -> CandleResult<PathBuf> {
+    generate_minimax_h3_video_chained(
+        prompt,
+        models_dir,
+        output_mp4,
+        width,
+        height,
+        steps,
+        0.708,
+        cuda_device_id,
+    )
+}
+
+/// Generates an arbitrary-length photorealistic video clip with synchronized 32 kHz stereo audio
+/// using pure Rust MiniMax H3 autoregressive temporal chunk chaining on CUDA.
+pub fn generate_minimax_h3_video_chained(
+    prompt: &str,
+    models_dir: &Path,
+    output_mp4: &Path,
+    width: usize,
+    height: usize,
+    steps: usize,
+    duration_secs: f64,
+    cuda_device_id: usize,
+) -> CandleResult<PathBuf> {
     let t_total = Instant::now();
     // Align width and height to multiples of 32 (so lat_w = width/16 and lat_h = height/16 are even for 2x2 patchification)
     let width = ((width.max(704) + 31) / 32) * 32;
     let height = ((height.max(480) + 31) / 32) * 32;
 
+    let num_chunks = if duration_secs <= 0.75 {
+        1usize
+    } else {
+        ((duration_secs * 24.0 - 1.0) / 16.0).round().max(1.0) as usize
+    };
+    let total_frames = 1 + 16 * num_chunks;
+    let effective_duration = total_frames as f64 / 24.0;
+
     println!("==================================================================");
-    println!("[RTI Pure Rust Pipeline] Starting MiniMax H3 generation on RTX 5090");
+    println!("[RTI Pure Rust Pipeline] Starting Chained MiniMax H3 Generation on RTX 5090");
     println!("  Prompt: \"{}\"", prompt);
-    println!("  Steps: {}, Target Resolution: {}x{}, Frames: 17", steps, width, height);
+    println!(
+        "  Target Duration: {:.2}s ({} chunks, {} frames @ 24 fps), Resolution: {}x{}, Steps/Chunk: {}",
+        effective_duration, num_chunks, total_frames, width, height, steps
+    );
     println!("==================================================================");
 
     let dtype = DType::BF16;
@@ -110,10 +167,10 @@ pub fn generate_minimax_h3_video_with_resolution(
     };
 
     // -----------------------------------------------------------------------
-    // Stage 2: MiniMax DiT 50-Block Denoising (alone in VRAM)
+    // Stage 2: MiniMax DiT 50-Block Chained Denoising (alone in VRAM)
     // -----------------------------------------------------------------------
     let dit_path = models_dir.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors");
-    let (video_latents_cpu, audio_latents_cpu) = {
+    let (all_video_latents_cpu, all_audio_latents_cpu) = {
         let dev2 = Device::new_cuda(cuda_device_id)?;
         let qwen_embed_cuda = qwen_embed_cpu.to_device(&dev2)?;
         drop(qwen_embed_cpu);
@@ -128,107 +185,169 @@ pub fn generate_minimax_h3_video_with_resolution(
         let lat_w = width / 16;
         let audio_t = 28; // round(17 * 5 / 3) matching 17 frames at 24 fps
 
-        // Keep master ODE states in FP32 to prevent BF16 mantissa truncation on small Euler steps
-        let mut video_latents_f32 = Tensor::randn(0.0f32, 1.0f32, (1, 24, lat_t, lat_h, lat_w), &dev2)?;
-        let mut audio_latents_f32 = Tensor::randn(0.0f32, 1.0f32, (1, 32, 2, audio_t), &dev2)?;
-
         let shift_v = 12.0f64;
         let shift_a = 3.0f64;
         let sigmas = build_flow_matching_sigmas(steps, shift_v);
         let total_steps = sigmas.len() - 1;
 
-        println!("[RTI Pure Rust Pipeline] Running {} Flow-Matching steps (denoising video + synchronized audio)...", total_steps);
-        let t_fm = Instant::now();
-        for i in 0..total_steps {
-            let s_cur = sigmas[i];
-            let s_next = sigmas[i + 1];
-            let ds_video = s_cur - s_next;
+        let mut video_chunks: Vec<Tensor> = Vec::with_capacity(num_chunks);
+        let mut audio_chunks: Vec<Tensor> = Vec::with_capacity(num_chunks);
+        let mut prev_anchor_token: Option<Tensor> = None;
 
-            // Audio uses its own time-shifted schedule (shift_a = 3.0 vs shift_v = 12.0).
-            // Since dit.forward_step evaluates audio at sigma_a = time_shift_sigma(s_cur, 12.0, 3.0),
-            // v_audio = -dz_a / d(sigma_a) MUST be integrated against ds_audio = sa_cur - sa_next.
-            let sa_cur = time_shift_sigma(s_cur, shift_v, shift_a);
-            let sa_next = time_shift_sigma(s_next, shift_v, shift_a);
-            let ds_audio = sa_cur - sa_next;
+        for chunk_idx in 0..num_chunks {
+            let t_chunk = Instant::now();
+            let time_offset = chunk_idx as f64 * 28.0;
 
-            let video_latents_bf16 = video_latents_f32.to_dtype(dtype)?;
-            let audio_latents_bf16 = audio_latents_f32.to_dtype(dtype)?;
-            let (v_video, v_audio) = dit.forward_step(&video_latents_bf16, &audio_latents_bf16, s_cur, &refined_text, &dev2)?;
-            let v_v_f32 = v_video.to_dtype(DType::F32)?;
-            let v_a_f32 = v_audio.to_dtype(DType::F32)?;
-            video_latents_f32 = (&video_latents_f32 + &(v_v_f32 * ds_video)?)?;
-            audio_latents_f32 = (&audio_latents_f32 + &(v_a_f32 * ds_audio)?)?;
+            println!(
+                "[RTI Pure Rust Pipeline] Denoising Chunk {}/{} (t_offset: {:.1}, target: {:.2}s..{:.2}s)...",
+                chunk_idx + 1,
+                num_chunks,
+                time_offset,
+                chunk_idx as f64 * 0.708,
+                (chunk_idx + 1) as f64 * 0.708
+            );
 
-            let lat_norm = video_latents_f32
-                .sqr()?
-                .mean_all()?
-                .sqrt()?
-                .to_scalar::<f32>()?;
-            let aud_norm = audio_latents_f32
-                .sqr()?
-                .mean_all()?
-                .sqrt()?
-                .to_scalar::<f32>()?;
+            // Keep master ODE states in FP32
+            let init_noise_video = Tensor::randn(0.0f32, 1.0f32, (1, 24, lat_t, lat_h, lat_w), &dev2)?;
+            let mut video_latents_f32 = init_noise_video.clone();
+            let mut audio_latents_f32 = Tensor::randn(0.0f32, 1.0f32, (1, 32, 2, audio_t), &dev2)?;
 
-            if (i + 1) % 5 == 0 || (i + 1) == total_steps {
-                println!(
-                    "  Step {}/{} (sigma_v: {:.4} -> {:.4}, sigma_a: {:.4} -> {:.4}, vid_rms: {:.4}, aud_rms: {:.4}, elapsed: {:.2?})",
-                    i + 1,
-                    total_steps,
+            for i in 0..total_steps {
+                let s_cur = sigmas[i];
+                let s_next = sigmas[i + 1];
+                let ds_video = s_cur - s_next;
+
+                let sa_cur = time_shift_sigma(s_cur, shift_v, shift_a);
+                let sa_next = time_shift_sigma(s_next, shift_v, shift_a);
+                let ds_audio = sa_cur - sa_next;
+
+                // For chunk_idx > 0, anchor token 0 to smooth continuous trajectory from previous chunk's final token
+                if let Some(ref prev_token) = prev_anchor_token {
+                    let anchor_t0 = ((prev_token * (1.0 - s_cur))? + &(init_noise_video.narrow(2, 0, 1)? * s_cur)?)?;
+                    let rest_tokens = video_latents_f32.narrow(2, 1, lat_t - 1)?;
+                    video_latents_f32 = Tensor::cat(&[&anchor_t0, &rest_tokens], 2)?;
+                }
+
+                let video_latents_bf16 = video_latents_f32.to_dtype(dtype)?;
+                let audio_latents_bf16 = audio_latents_f32.to_dtype(dtype)?;
+                let (v_video, v_audio) = dit.forward_step_with_offset(
+                    &video_latents_bf16,
+                    &audio_latents_bf16,
                     s_cur,
-                    s_next,
-                    sa_cur,
-                    sa_next,
-                    lat_norm,
-                    aud_norm,
-                    t_fm.elapsed()
-                );
+                    &refined_text,
+                    time_offset,
+                    &dev2,
+                )?;
+                let v_v_f32 = v_video.to_dtype(DType::F32)?;
+                let v_a_f32 = v_audio.to_dtype(DType::F32)?;
+                video_latents_f32 = (&video_latents_f32 + &(v_v_f32 * ds_video)?)?;
+                audio_latents_f32 = (&audio_latents_f32 + &(v_a_f32 * ds_audio)?)?;
+
+                if (i + 1) % 5 == 0 || (i + 1) == total_steps {
+                    let vid_norm = video_latents_f32.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?;
+                    let aud_norm = audio_latents_f32.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?;
+                    println!(
+                        "  [Chunk {}/{}] Step {}/{} (sigma_v: {:.4} -> {:.4}, vid_rms: {:.4}, aud_rms: {:.4})",
+                        chunk_idx + 1,
+                        num_chunks,
+                        i + 1,
+                        total_steps,
+                        s_cur,
+                        s_next,
+                        vid_norm,
+                        aud_norm
+                    );
+                }
             }
+
+            // Save final token of this chunk as anchor for the next chunk
+            prev_anchor_token = Some(video_latents_f32.narrow(2, lat_t - 1, 1)?);
+
+            let cpu_vid = video_latents_f32.to_dtype(dtype)?.to_device(&Device::Cpu)?;
+            let cpu_aud = audio_latents_f32.to_device(&Device::Cpu)?;
+            video_chunks.push(cpu_vid);
+            audio_chunks.push(cpu_aud);
+
+            println!(
+                "[RTI Pure Rust Pipeline] Chunk {}/{} finished in {:.2?}!",
+                chunk_idx + 1,
+                num_chunks,
+                t_chunk.elapsed()
+            );
         }
-        println!("[RTI Pure Rust Pipeline] Stage 2 complete in {:.2?}!", t_fm.elapsed());
+
         drop(dit);
         drop(refined_text);
-        let cpu_vid_lat = video_latents_f32.to_dtype(dtype)?.to_device(&Device::Cpu)?;
-        let cpu_aud_lat = audio_latents_f32.to_device(&Device::Cpu)?;
-        let lat_save_path = output_mp4.with_file_name("minimax_pure_rust_latents.safetensors");
-        let mut tensors = std::collections::HashMap::new();
-        tensors.insert("latents".to_string(), cpu_vid_lat.clone());
-        tensors.insert("audio_latents".to_string(), cpu_aud_lat.clone());
-        let _ = candle_core::safetensors::save(&tensors, &lat_save_path);
-        (cpu_vid_lat, cpu_aud_lat)
+        println!("[RTI Pure Rust Pipeline] Stage 2 all {} chunks complete!", num_chunks);
+        (video_chunks, audio_chunks)
     };
 
     // -----------------------------------------------------------------------
-    // Stage 3: Video VAE Decoder & Audio VAE Decoder (alone in VRAM sequentially)
+    // Stage 3A: Video VAE Decoding & Stitching (alone in VRAM)
     // -----------------------------------------------------------------------
     let vae_path = models_dir.join("minimax_h3_video_vae_int8_convrot.safetensors");
     let video_cpu = {
         let dev3 = Device::new_cuda(cuda_device_id)?;
-        let video_latents_cuda = video_latents_cpu.to_device(&dev3)?;
-        drop(video_latents_cpu);
-
         let vae = MiniMaxH3VideoVAE::load(&vae_path, &dev3, dtype)?;
-        let video = vae.decode(&video_latents_cuda, &dev3)?;
-        println!("[RTI Pure Rust Pipeline] Stage 3 Video VAE complete! Decoded tensor: {:?}", video.dims());
+
+        let mut all_frames: Vec<Tensor> = Vec::with_capacity(total_frames);
+        for (k, vid_lat_cpu) in all_video_latents_cpu.iter().enumerate() {
+            let vid_lat_cuda = vid_lat_cpu.to_device(&dev3)?;
+            let chunk_video = vae.decode(&vid_lat_cuda, &dev3)?; // [1, 3, 17, H, W]
+            drop(vid_lat_cuda);
+            let chunk_cpu = chunk_video.to_device(&Device::Cpu)?;
+
+            if k == 0 {
+                for f in 0..17 {
+                    all_frames.push(chunk_cpu.narrow(2, f, 1)?);
+                }
+            } else {
+                // Smooth overlap blending between previous chunk's last frame and current chunk's first frame
+                let prev_last = all_frames.pop().unwrap();
+                let cur_first = chunk_cpu.narrow(2, 0, 1)?;
+                let blended = ((prev_last.to_dtype(DType::F32)? * 0.5)? + (cur_first.to_dtype(DType::F32)? * 0.5)?)?
+                    .to_dtype(chunk_cpu.dtype())?;
+                all_frames.push(blended);
+                for f in 1..17 {
+                    all_frames.push(chunk_cpu.narrow(2, f, 1)?);
+                }
+            }
+        }
         drop(vae);
-        drop(video_latents_cuda);
-        video.to_device(&Device::Cpu)?
+        let refs: Vec<&Tensor> = all_frames.iter().collect();
+        let full_video = Tensor::cat(&refs, 2)?;
+        println!(
+            "[RTI Pure Rust Pipeline] Stage 3 Video VAE complete! Stitched video tensor: {:?}",
+            full_video.dims()
+        );
+        full_video
     };
 
+    // -----------------------------------------------------------------------
+    // Stage 3B: Continuous Audio VAE Decoding (alone in VRAM)
+    // -----------------------------------------------------------------------
     let audio_vae_path = models_dir.join("minimax_h3_audio_vae_fp32.safetensors");
     let audio_pcm: Option<Vec<f32>> = if audio_vae_path.exists() {
         let dev_audio = Device::new_cuda(cuda_device_id)?;
-        let audio_latents_cuda = audio_latents_cpu.to_device(&dev_audio)?;
-        drop(audio_latents_cpu);
+        let audio_refs: Vec<&Tensor> = all_audio_latents_cpu.iter().collect();
+        let all_audio_cat = Tensor::cat(&audio_refs, 3)?; // [1, 32, 2, 28 * num_chunks]
+        let audio_latents_cuda = all_audio_cat.to_device(&dev_audio)?;
 
         let audio_decoder = BigVGANAudioDecoder::load(&audio_vae_path, &dev_audio)?;
         let pcm = audio_decoder.decode(&audio_latents_cuda)?;
-        println!("[RTI Pure Rust Pipeline] Stage 3 Audio VAE complete! Decoded {} stereo samples", pcm.len() / 2);
+        println!(
+            "[RTI Pure Rust Pipeline] Stage 3 Audio VAE complete! Decoded continuous {} stereo samples ({:.2}s)",
+            pcm.len() / 2,
+            (pcm.len() / 2) as f64 / 32000.0
+        );
         drop(audio_decoder);
         drop(audio_latents_cuda);
         Some(pcm)
     } else {
-        println!("[RTI Pure Rust Pipeline] Audio VAE weights not found at {:?}, generating video without audio.", audio_vae_path);
+        println!(
+            "[RTI Pure Rust Pipeline] Audio VAE weights not found at {:?}, generating video without audio.",
+            audio_vae_path
+        );
         None
     };
 

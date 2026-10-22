@@ -104,18 +104,19 @@ fn video_t_grid(vt: usize, origin: f64) -> Vec<f64> {
     grid
 }
 
-/// Generates 3D position coordinates [S, 3] in FP32 for text, audio, and video
-pub fn build_position_ids(
+/// Generates 3D position coordinates [S, 3] in FP32 for text, audio, and video with explicit temporal offset
+pub fn build_position_ids_with_offset(
     s_text: usize,
     audio_t: usize,
     target_audio_w: (f64, f64),
     vt: usize,
     h_lat: usize,
     w_lat: usize,
+    time_offset: f64,
     device: &Device,
 ) -> CandleResult<Tensor> {
     let (f_grid, _) = frame_grid(h_lat, w_lat);
-    let cursor = s_text as f64;
+    let cursor = s_text as f64 + time_offset;
 
     let s_audio = audio_t * 2;
     let s_video = vt * f_grid.len();
@@ -155,6 +156,19 @@ pub fn build_position_ids(
     }
 
     Tensor::from_vec(coords, (total_seq, 3), device)
+}
+
+/// Generates 3D position coordinates [S, 3] in FP32 for text, audio, and video
+pub fn build_position_ids(
+    s_text: usize,
+    audio_t: usize,
+    target_audio_w: (f64, f64),
+    vt: usize,
+    h_lat: usize,
+    w_lat: usize,
+    device: &Device,
+) -> CandleResult<Tensor> {
+    build_position_ids_with_offset(s_text, audio_t, target_audio_w, vt, h_lat, w_lat, 0.0, device)
 }
 
 /// Generates RoPE cosine and sine tables in FP32 before casting to `dtype`
@@ -459,6 +473,19 @@ impl MiniMaxDiT {
         refined_text: &Tensor,
         device: &Device,
     ) -> CandleResult<(Tensor, Tensor)> {
+        self.forward_step_with_offset(video_latents, audio_latents, sigma_val, refined_text, 0.0, device)
+    }
+
+    /// Executes one flow-matching forward denoising step with temporal offset returning (video_velocity, audio_velocity)
+    pub fn forward_step_with_offset(
+        &self,
+        video_latents: &Tensor,
+        audio_latents: &Tensor,
+        sigma_val: f64,
+        refined_text: &Tensor,
+        time_offset: f64,
+        device: &Device,
+    ) -> CandleResult<(Tensor, Tensor)> {
         let dtype = video_latents.dtype();
         let dims = video_latents.dims();
         let (_b, _c, t_lat, h_lat, w_lat) = (dims[0], dims[1], dims[2], dims[3], dims[4]);
@@ -491,7 +518,7 @@ impl MiniMaxDiT {
 
         // 4. 3D Coordinates and RoPE
         let (_, w_bounds) = frame_grid(h_lat, w_lat);
-        let pos_ids = build_position_ids(s_text, audio_t, w_bounds, t_lat, h_lat, w_lat, device)?;
+        let pos_ids = build_position_ids_with_offset(s_text, audio_t, w_bounds, t_lat, h_lat, w_lat, time_offset, device)?;
         let (cos, sin) = build_3d_rope_table(&pos_ids, &self.inv_freq, dtype)?;
 
         // 5. Timestep embeddings
