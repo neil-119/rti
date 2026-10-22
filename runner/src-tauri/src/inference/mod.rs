@@ -1,6 +1,17 @@
+pub mod hadamard;
 pub mod ltx_video;
+pub mod minimax_audio_vae;
+pub mod minimax_dit;
 pub mod minimax_h3;
+pub mod minimax_pipeline;
+pub mod minimax_qwen;
+pub mod minimax_vae;
+pub mod safetensors_loader;
 pub mod wan2_1;
+pub mod wan_dit;
+pub mod wan_pipeline;
+pub mod wan_t5;
+pub mod wan_tokenizer;
 pub mod wan_vae;
 
 use serde::{Deserialize, Serialize};

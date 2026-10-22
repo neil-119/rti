@@ -20,22 +20,16 @@ pub fn silu(x: &Tensor) -> CandleResult<Tensor> {
 }
 
 pub fn rms_norm_5d(x: &Tensor, gamma: &Tensor) -> CandleResult<Tensor> {
-    let (_b, c, _t, _h, _w) = x.dims5()?;
     let var = x.sqr()?.mean_keepdim(1)?;
     let eps = 1e-6f64;
     let norm = x.broadcast_div(&(var + eps)?.sqrt()?)?;
-    let scale = (c as f64).sqrt();
-    let norm = (norm * scale)?;
     norm.broadcast_mul(gamma)
 }
 
 pub fn rms_norm_4d(x: &Tensor, gamma: &Tensor) -> CandleResult<Tensor> {
-    let (_n, c, _h, _w) = x.dims4()?;
     let var = x.sqr()?.mean_keepdim(1)?;
     let eps = 1e-6f64;
     let norm = x.broadcast_div(&(var + eps)?.sqrt()?)?;
-    let scale = (c as f64).sqrt();
-    let norm = (norm * scale)?;
     norm.broadcast_mul(gamma)
 }
 
@@ -218,15 +212,15 @@ impl WanVaeDecoder {
         let (b, _c, _t, _h, _w) = latents.dims5()?;
         let dev = latents.device();
 
-        // 1. Post-quant conv2 (1x1x1 projection)
-        let conv2_w = &self.weights["conv2.weight"];
-        let conv2_b = self.weights.get("conv2.bias");
-        let mut x = conv_1x1x1(latents, conv2_w, conv2_b)?;
-
-        // 2. Latent denormalization: x = x * LATENTS_STD + LATENTS_MEAN
+        // 1. Latent denormalization: z = latents * LATENTS_STD + LATENTS_MEAN
         let mean_t = Tensor::from_vec(LATENTS_MEAN.to_vec(), (1, 16, 1, 1, 1), dev)?;
         let std_t = Tensor::from_vec(LATENTS_STD.to_vec(), (1, 16, 1, 1, 1), dev)?;
-        x = x.broadcast_mul(&std_t)?.broadcast_add(&mean_t)?;
+        let z = latents.broadcast_mul(&std_t)?.broadcast_add(&mean_t)?;
+
+        // 2. Post-quant conv2 (1x1x1 projection)
+        let conv2_w = &self.weights["conv2.weight"];
+        let conv2_b = self.weights.get("conv2.bias");
+        let mut x = conv_1x1x1(&z, conv2_w, conv2_b)?;
 
         // 3. Initial Causal Conv3D (16 -> 384)
         let conv1_w = &self.weights["decoder.conv1.weight"];

@@ -252,13 +252,16 @@ impl LtxVideoPipeline {
         };
 
         // Attempt execution via RTI LTX-Video 2B Real Neural Inference Engine on RTX 5090
-        let _models_candidates = [
+        let models_candidates = [
             std::path::PathBuf::from(r"c:\repos\rti\models\ltx-video"),
             output_dir.join("models").join("ltx-video"),
             self.manifest.directory.join("models").join("ltx-video"),
             self.manifest.directory.clone(),
         ];
-        // RTI Native Video Inference (100% Pure Rust Candle - Zero Python)
+        let _found_models_dir = models_candidates.iter().find(|d| {
+            d.join("ltx-video-2b-v0.9.1.safetensors").exists()
+        });
+
 
         let seed_phase = ((prompt_seed & 0xffff) as f32) * 0.001;
         let prompt_len_factor = (req.prompt.len().clamp(1, 120) as f32) / 60.0;

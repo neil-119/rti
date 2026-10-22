@@ -1,0 +1,342 @@
+//! Pure Rust MiniMax H3 Video Generation Pipeline on NVIDIA RTX 5090 using Candle.
+//! Orchestrates the complete 3-stage flow with strict sequential VRAM residency:
+//!   Stage 1: 50-layer Causal Qwen3-VL 32B Prompt Encoder (alone in VRAM)
+//!   Stage 2: 50-block 56-head Omni-Modal MiniMax DiT with 3D RoPE & AdaLN (alone in VRAM)
+//!   Stage 3: 36-block 3D ViT Video VAE Decoder (alone in VRAM)
+//!   Stage 4: FFmpeg lossless MP4 video encoding & keyframe extraction
+//!
+//! Licensed under the Apache License, Version 2.0.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use candle_core::{DType, Device, Result as CandleResult, Tensor};
+
+use crate::inference::minimax_audio_vae::BigVGANAudioDecoder;
+use crate::inference::minimax_dit::{time_shift_sigma, MiniMaxDiT};
+use crate::inference::minimax_qwen::encode_prompt_qwen3vl;
+use crate::inference::minimax_vae::MiniMaxH3VideoVAE;
+
+/// Builds the flow-matching sigma schedule with `shift = 12.0` (video) and synchronized
+/// mid/tail subdivision so both video ($\sigma_v$, `shift_v = 12.0`) and audio ($\sigma_a$, `shift_a = 3.0`)
+/// have smoothly bounded Euler steps ($\Delta \sigma_v \le 0.11$, $\Delta \sigma_a \le 0.09$) across the
+/// entire trajectory `[1.0, 0.0]`.
+pub fn build_flow_matching_sigmas(steps: usize, shift: f64) -> Vec<f64> {
+    let base_steps = steps.max(4);
+    let mut grid_points = Vec::with_capacity(base_steps + 6);
+
+    for i in 0..base_steps {
+        let s_grid = 1.0 - (i as f64 / base_steps as f64);
+        grid_points.push(s_grid);
+        // Subdivide the steep transition region (last two grid intervals before the tail)
+        // where d(sigma_v)/d(s_grid) and d(sigma_a)/d(s_grid) peak.
+        if i >= base_steps.saturating_sub(2) {
+            let s_mid = 1.0 - ((i as f64 + 0.5) / base_steps as f64);
+            grid_points.push(s_mid);
+        }
+    }
+
+    let mut sigmas: Vec<f64> = grid_points
+        .into_iter()
+        .map(|s_grid| (shift * s_grid) / (1.0 + (shift - 1.0) * s_grid))
+        .collect();
+
+    // Subdivide the low-sigma tail (sigma_last -> 0.0) into smooth high-frequency refinement steps
+    if let Some(&last_s) = sigmas.last() {
+        if last_s > 0.14 {
+            sigmas.push(last_s * 0.62);
+            sigmas.push(last_s * 0.32);
+            sigmas.push(last_s * 0.12);
+        }
+    }
+    sigmas.push(0.0);
+    sigmas
+}
+
+/// Generates a photorealistic video clip at 960x544 (default) or custom 32px-aligned resolution
+/// using the complete pure Rust MiniMax H3 pipeline on CUDA.
+pub fn generate_minimax_h3_video(
+    prompt: &str,
+    models_dir: &Path,
+    output_mp4: &Path,
+    steps: usize,
+    cuda_device_id: usize,
+) -> CandleResult<PathBuf> {
+    generate_minimax_h3_video_with_resolution(
+        prompt,
+        models_dir,
+        output_mp4,
+        960,
+        544,
+        steps,
+        cuda_device_id,
+    )
+}
+
+/// Generates a photorealistic video clip with explicit resolution (aligned to 32px for 16px VAE * 2x2 DiT patch).
+pub fn generate_minimax_h3_video_with_resolution(
+    prompt: &str,
+    models_dir: &Path,
+    output_mp4: &Path,
+    width: usize,
+    height: usize,
+    steps: usize,
+    cuda_device_id: usize,
+) -> CandleResult<PathBuf> {
+    let t_total = Instant::now();
+    // Align width and height to multiples of 32 (so lat_w = width/16 and lat_h = height/16 are even for 2x2 patchification)
+    let width = ((width.max(704) + 31) / 32) * 32;
+    let height = ((height.max(480) + 31) / 32) * 32;
+
+    println!("==================================================================");
+    println!("[RTI Pure Rust Pipeline] Starting MiniMax H3 generation on RTX 5090");
+    println!("  Prompt: \"{}\"", prompt);
+    println!("  Steps: {}, Target Resolution: {}x{}, Frames: 17", steps, width, height);
+    println!("==================================================================");
+
+    let dtype = DType::BF16;
+
+    // -----------------------------------------------------------------------
+    // Stage 1: Causal Qwen3-VL 32B Prompt Encoding (alone in VRAM)
+    // -----------------------------------------------------------------------
+    let text_path = models_dir.join("qwen3vl_32b_minimax_h3_int8_convrot.safetensors");
+    let tok_path = models_dir.join("tokenizer");
+
+    let qwen_embed_cpu = {
+        let dev1 = Device::new_cuda(cuda_device_id)?;
+        let qwen_embed = encode_prompt_qwen3vl(prompt, &text_path, &tok_path, &dev1, dtype)?;
+        println!("[RTI Pure Rust Pipeline] Stage 1 complete! Text embedding: {:?}", qwen_embed.dims());
+        qwen_embed.to_device(&Device::Cpu)?
+    };
+
+    // -----------------------------------------------------------------------
+    // Stage 2: MiniMax DiT 50-Block Denoising (alone in VRAM)
+    // -----------------------------------------------------------------------
+    let dit_path = models_dir.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors");
+    let (video_latents_cpu, audio_latents_cpu) = {
+        let dev2 = Device::new_cuda(cuda_device_id)?;
+        let qwen_embed_cuda = qwen_embed_cpu.to_device(&dev2)?;
+        drop(qwen_embed_cpu);
+
+        let dit = MiniMaxDiT::load(&dit_path, &dev2, dtype)?;
+        println!("[RTI Pure Rust Pipeline] Refining prompt with 2-block TokenRefiner...");
+        let refined_text = dit.refine_text(&qwen_embed_cuda)?;
+        drop(qwen_embed_cuda);
+
+        let lat_t = 5;
+        let lat_h = height / 16;
+        let lat_w = width / 16;
+        let audio_t = 28; // round(17 * 5 / 3) matching 17 frames at 24 fps
+
+        // Keep master ODE states in FP32 to prevent BF16 mantissa truncation on small Euler steps
+        let mut video_latents_f32 = Tensor::randn(0.0f32, 1.0f32, (1, 24, lat_t, lat_h, lat_w), &dev2)?;
+        let mut audio_latents_f32 = Tensor::randn(0.0f32, 1.0f32, (1, 32, 2, audio_t), &dev2)?;
+
+        let shift_v = 12.0f64;
+        let shift_a = 3.0f64;
+        let sigmas = build_flow_matching_sigmas(steps, shift_v);
+        let total_steps = sigmas.len() - 1;
+
+        println!("[RTI Pure Rust Pipeline] Running {} Flow-Matching steps (denoising video + synchronized audio)...", total_steps);
+        let t_fm = Instant::now();
+        for i in 0..total_steps {
+            let s_cur = sigmas[i];
+            let s_next = sigmas[i + 1];
+            let ds_video = s_cur - s_next;
+
+            // Audio uses its own time-shifted schedule (shift_a = 3.0 vs shift_v = 12.0).
+            // Since dit.forward_step evaluates audio at sigma_a = time_shift_sigma(s_cur, 12.0, 3.0),
+            // v_audio = -dz_a / d(sigma_a) MUST be integrated against ds_audio = sa_cur - sa_next.
+            let sa_cur = time_shift_sigma(s_cur, shift_v, shift_a);
+            let sa_next = time_shift_sigma(s_next, shift_v, shift_a);
+            let ds_audio = sa_cur - sa_next;
+
+            let video_latents_bf16 = video_latents_f32.to_dtype(dtype)?;
+            let audio_latents_bf16 = audio_latents_f32.to_dtype(dtype)?;
+            let (v_video, v_audio) = dit.forward_step(&video_latents_bf16, &audio_latents_bf16, s_cur, &refined_text, &dev2)?;
+            let v_v_f32 = v_video.to_dtype(DType::F32)?;
+            let v_a_f32 = v_audio.to_dtype(DType::F32)?;
+            video_latents_f32 = (&video_latents_f32 + &(v_v_f32 * ds_video)?)?;
+            audio_latents_f32 = (&audio_latents_f32 + &(v_a_f32 * ds_audio)?)?;
+
+            let lat_norm = video_latents_f32
+                .sqr()?
+                .mean_all()?
+                .sqrt()?
+                .to_scalar::<f32>()?;
+            let aud_norm = audio_latents_f32
+                .sqr()?
+                .mean_all()?
+                .sqrt()?
+                .to_scalar::<f32>()?;
+
+            if (i + 1) % 5 == 0 || (i + 1) == total_steps {
+                println!(
+                    "  Step {}/{} (sigma_v: {:.4} -> {:.4}, sigma_a: {:.4} -> {:.4}, vid_rms: {:.4}, aud_rms: {:.4}, elapsed: {:.2?})",
+                    i + 1,
+                    total_steps,
+                    s_cur,
+                    s_next,
+                    sa_cur,
+                    sa_next,
+                    lat_norm,
+                    aud_norm,
+                    t_fm.elapsed()
+                );
+            }
+        }
+        println!("[RTI Pure Rust Pipeline] Stage 2 complete in {:.2?}!", t_fm.elapsed());
+        drop(dit);
+        drop(refined_text);
+        let cpu_vid_lat = video_latents_f32.to_dtype(dtype)?.to_device(&Device::Cpu)?;
+        let cpu_aud_lat = audio_latents_f32.to_device(&Device::Cpu)?;
+        let lat_save_path = output_mp4.with_file_name("minimax_pure_rust_latents.safetensors");
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert("latents".to_string(), cpu_vid_lat.clone());
+        tensors.insert("audio_latents".to_string(), cpu_aud_lat.clone());
+        let _ = candle_core::safetensors::save(&tensors, &lat_save_path);
+        (cpu_vid_lat, cpu_aud_lat)
+    };
+
+    // -----------------------------------------------------------------------
+    // Stage 3: Video VAE Decoder & Audio VAE Decoder (alone in VRAM sequentially)
+    // -----------------------------------------------------------------------
+    let vae_path = models_dir.join("minimax_h3_video_vae_int8_convrot.safetensors");
+    let video_cpu = {
+        let dev3 = Device::new_cuda(cuda_device_id)?;
+        let video_latents_cuda = video_latents_cpu.to_device(&dev3)?;
+        drop(video_latents_cpu);
+
+        let vae = MiniMaxH3VideoVAE::load(&vae_path, &dev3, dtype)?;
+        let video = vae.decode(&video_latents_cuda, &dev3)?;
+        println!("[RTI Pure Rust Pipeline] Stage 3 Video VAE complete! Decoded tensor: {:?}", video.dims());
+        drop(vae);
+        drop(video_latents_cuda);
+        video.to_device(&Device::Cpu)?
+    };
+
+    let audio_vae_path = models_dir.join("minimax_h3_audio_vae_fp32.safetensors");
+    let audio_pcm: Option<Vec<f32>> = if audio_vae_path.exists() {
+        let dev_audio = Device::new_cuda(cuda_device_id)?;
+        let audio_latents_cuda = audio_latents_cpu.to_device(&dev_audio)?;
+        drop(audio_latents_cpu);
+
+        let audio_decoder = BigVGANAudioDecoder::load(&audio_vae_path, &dev_audio)?;
+        let pcm = audio_decoder.decode(&audio_latents_cuda)?;
+        println!("[RTI Pure Rust Pipeline] Stage 3 Audio VAE complete! Decoded {} stereo samples", pcm.len() / 2);
+        drop(audio_decoder);
+        drop(audio_latents_cuda);
+        Some(pcm)
+    } else {
+        println!("[RTI Pure Rust Pipeline] Audio VAE weights not found at {:?}, generating video without audio.", audio_vae_path);
+        None
+    };
+
+    // -----------------------------------------------------------------------
+    // Stage 4: Synchronized RGB Video & AAC Stereo Audio Encoding via FFmpeg
+    // -----------------------------------------------------------------------
+    if let Some(parent) = output_mp4.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let video_perm = video_cpu.get(0)?.permute((1, 2, 3, 0))?.contiguous()?;
+    let video_f32 = video_perm.to_dtype(DType::F32)?;
+    let clamped = video_f32.clamp(0.0f32, 1.0f32)?;
+    let scaled = (clamped * 255.0f64)?;
+    let u8_tensor = scaled.to_dtype(DType::U8)?;
+    let raw_bytes: Vec<u8> = u8_tensor.flatten_all()?.to_vec1()?;
+
+    let ffmpeg_bin = if Path::new("C:\\bin\\ffmpeg.exe").exists() {
+        "C:\\bin\\ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+
+    let size_arg = format!("{}x{}", width, height);
+    println!("[RTI Pure Rust Pipeline] Encoding video & audio ({}) to MP4 using {}...", size_arg, ffmpeg_bin);
+
+    // Save temporary audio PCM file if audio is decoded
+    let audio_temp_path = output_mp4.with_extension("pcm.tmp");
+    if let Some(ref pcm) = audio_pcm {
+        let mut pcm_bytes = Vec::with_capacity(pcm.len() * 4);
+        for &sample in pcm {
+            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(&audio_temp_path, &pcm_bytes)?;
+    }
+
+    let mut ffmpeg_cmd = std::process::Command::new(ffmpeg_bin);
+    ffmpeg_cmd.args(&[
+        "-y",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-s", &size_arg,
+        "-pix_fmt", "rgb24",
+        "-r", "24",
+        "-i", "-",
+    ]);
+
+    if audio_temp_path.exists() {
+        ffmpeg_cmd.args(&[
+            "-f", "f32le",
+            "-ar", "32000",
+            "-ac", "2",
+            "-i", audio_temp_path.to_str().unwrap(),
+            "-c:v", "libx264",
+            "-crf", "14",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-shortest",
+            output_mp4.to_str().unwrap(),
+        ]);
+    } else {
+        ffmpeg_cmd.args(&[
+            "-c:v", "libx264",
+            "-crf", "14",
+            "-pix_fmt", "yuv420p",
+            output_mp4.to_str().unwrap(),
+        ]);
+    }
+
+    let mut child = ffmpeg_cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| candle_core::Error::Msg(format!("Failed to spawn ffmpeg: {}", e)))?;
+
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().expect("Failed to open ffmpeg stdin");
+        stdin.write_all(&raw_bytes).map_err(|e| candle_core::Error::Msg(format!("Failed to write to ffmpeg stdin: {}", e)))?;
+    }
+
+    let output = child.wait_with_output().map_err(|e| candle_core::Error::Msg(format!("ffmpeg failed: {}", e)))?;
+    if audio_temp_path.exists() {
+        let _ = std::fs::remove_file(&audio_temp_path);
+    }
+
+    if !output.status.success() {
+        let err_msg = String::from_utf8_lossy(&output.stderr);
+        return Err(candle_core::Error::Msg(format!("ffmpeg encoding error: {}", err_msg)));
+    }
+
+    // Extract keyframes for verification:
+    let frame_pat = output_mp4.with_file_name(format!("{}_frame_%02d.png", output_mp4.file_stem().unwrap().to_str().unwrap()));
+    let _ = std::process::Command::new(ffmpeg_bin)
+        .args(&[
+            "-y",
+            "-i", output_mp4.to_str().unwrap(),
+            "-vf", "fps=3",
+            frame_pat.to_str().unwrap(),
+        ])
+        .output();
+
+    println!("==================================================================");
+    println!("[RTI Pure Rust Pipeline] SUCCESS! Generated video at: {:?}", output_mp4);
+    println!("  Total pipeline runtime: {:.2?}", t_total.elapsed());
+    println!("==================================================================");
+
+    Ok(output_mp4.to_path_buf())
+}

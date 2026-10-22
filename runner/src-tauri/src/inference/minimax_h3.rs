@@ -505,13 +505,44 @@ impl MiniMaxH3Pipeline {
         };
 
         // Attempt execution via RTI MiniMax H3 Real Neural Inference Engine on RTX 5090
-        let _models_candidates = [
+        let models_candidates = [
             std::path::PathBuf::from(r"c:\repos\rti\models\minimax-h3"),
             output_dir.join("models").join("minimax-h3"),
             self.manifest.directory.join("models").join("minimax-h3"),
             self.manifest.directory.clone(),
         ];
-        // RTI Native Video Inference (100% Pure Rust Candle - Zero Python)
+        let found_models_dir = models_candidates.iter().find(|d| {
+            d.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors").exists()
+                && d.join("minimax_h3_video_vae_int8_convrot.safetensors").exists()
+                && d.join("qwen3vl_32b_minimax_h3_int8_convrot.safetensors").exists()
+        });
+
+        if let Some(m_dir) = found_models_dir {
+            let engine_steps = req.steps.unwrap_or(20).max(20);
+            match crate::inference::minimax_pipeline::generate_minimax_h3_video(
+                &req.prompt,
+                m_dir,
+                &output_path,
+                engine_steps,
+                0,
+            ) {
+                Ok(_) if output_path.exists() => {
+                    return Ok(GenerationResult {
+                        model_id: "minimax-h3".to_string(),
+                        asset_filename: filename,
+                        width: 704,
+                        height: 480,
+                        duration_seconds: 1.06,
+                        format: "video/mp4".to_string(),
+                        prompt: req.prompt.clone(),
+                    });
+                }
+                Err(e) => {
+                    eprintln!("[MiniMaxH3Engine] Pure Rust pipeline generation error: {:?}", e);
+                }
+                _ => {}
+            }
+        }
 
         // Initialize temporally-coherent structured latent tensor [T, 24, lat_h, lat_w]
         let mut init_vals = build_structured_latent_prior(

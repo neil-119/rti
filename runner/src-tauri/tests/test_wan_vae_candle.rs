@@ -27,6 +27,13 @@ fn test_wan_vae_native_candle_decode() -> Result<()> {
     assert_eq!(video.dims5()?, (1, 3, 4, 64, 64));
 
     let rgb_bytes = WanVaeDecoder::tensor_to_rgb24_bytes(&video)?;
+    for c in 0..3 {
+        let ch = video.get(0)?.get(c)?;
+        let min = ch.flatten_all()?.min(0)?.to_vec0::<f32>()?;
+        let max = ch.flatten_all()?.max(0)?.to_vec0::<f32>()?;
+        let mean = ch.flatten_all()?.mean(0)?.to_vec0::<f32>()?;
+        println!("  Channel {}: min={:.3}, max={:.3}, mean={:.3}", c, min, max, mean);
+    }
     assert_eq!(rgb_bytes.len(), 4 * 64 * 64 * 3);
     println!("Successfully converted to {} raw RGB24 bytes!", rgb_bytes.len());
     Ok(())
