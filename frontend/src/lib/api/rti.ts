@@ -96,6 +96,7 @@ export interface Take {
   prompt?: string;
   audio?: boolean;
   audio_duration?: string;
+  progress?: number;
   created_at: string;
   updated_at: string;
 }
@@ -115,6 +116,7 @@ export interface RunnerJobQueueItem {
   queue_rank?: number;
   lease_expires_at?: string;
   payload?: Record<string, unknown>;
+  progress?: number;
 }
 
 export interface RunnerQueueResponse {

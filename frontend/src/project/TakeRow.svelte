@@ -145,7 +145,13 @@
   <div class="take-actions">
     <span class="status {statusClass}">
       {#if isGenerating}
-        <span class="pulse-dot"></span> Generating...
+        <span class="pulse-dot"></span>
+        <span>Generating{take.progress !== undefined && take.progress !== null ? ` ${take.progress}%` : '...'}</span>
+        {#if take.progress !== undefined && take.progress !== null}
+          <span class="take-progress-bar">
+            <span class="take-progress-fill" style="width: {take.progress}%;"></span>
+          </span>
+        {/if}
       {:else}
         {take.status}
       {/if}
@@ -309,6 +315,23 @@
     background-color: #38bdf8;
     margin-right: 4px;
     animation: pulse 1.5s infinite;
+  }
+  .take-progress-bar {
+    display: inline-block;
+    width: 44px;
+    height: 4px;
+    background: rgba(255, 255, 255, 0.12);
+    border-radius: 9999px;
+    overflow: hidden;
+    margin-left: 6px;
+    vertical-align: middle;
+  }
+  .take-progress-fill {
+    display: block;
+    height: 100%;
+    background: linear-gradient(90deg, #38bdf8, #34d399);
+    border-radius: 9999px;
+    transition: width 0.3s ease;
   }
   @keyframes pulse {
     0%, 100% { opacity: 1; transform: scale(1); }

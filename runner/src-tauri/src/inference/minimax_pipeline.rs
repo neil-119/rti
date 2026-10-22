@@ -133,6 +133,37 @@ pub fn generate_minimax_h3_video_chained(
     enable_audio: bool,
     cuda_device_id: usize,
 ) -> CandleResult<PathBuf> {
+    generate_minimax_h3_video_chained_with_progress(
+        prompt,
+        models_dir,
+        output_mp4,
+        width,
+        height,
+        steps,
+        duration_secs,
+        enable_audio,
+        cuda_device_id,
+        None,
+    )
+}
+
+/// Generates an arbitrary-length photorealistic video clip with synchronized 32 kHz stereo audio
+/// and reports intermediate progress percentages (0..=100) via callback.
+pub fn generate_minimax_h3_video_chained_with_progress(
+    prompt: &str,
+    models_dir: &Path,
+    output_mp4: &Path,
+    width: usize,
+    height: usize,
+    steps: usize,
+    duration_secs: f64,
+    enable_audio: bool,
+    cuda_device_id: usize,
+    on_progress: Option<&dyn Fn(u8)>,
+) -> CandleResult<PathBuf> {
+    if let Some(cb) = on_progress {
+        cb(2);
+    }
     let t_total = Instant::now();
     // Align width and height to multiples of 32 (so lat_w = width/16 and lat_h = height/16 are even for 2x2 patchification)
     let width = ((width.max(704) + 31) / 32) * 32;
@@ -167,6 +198,9 @@ pub fn generate_minimax_h3_video_chained(
         let dev1 = Device::new_cuda(cuda_device_id)?;
         let qwen_embed = encode_prompt_qwen3vl(prompt, &text_path, &tok_path, &dev1, dtype)?;
         println!("[RTI Pure Rust Pipeline] Stage 1 complete! Text embedding: {:?}", qwen_embed.dims());
+        if let Some(cb) = on_progress {
+            cb(8);
+        }
         qwen_embed.to_device(&Device::Cpu)?
     };
 
@@ -247,6 +281,13 @@ pub fn generate_minimax_h3_video_chained(
                 video_latents_f32 = (&video_latents_f32 + &(v_v_f32 * ds_video)?)?;
                 audio_latents_f32 = (&audio_latents_f32 + &(v_a_f32 * ds_audio)?)?;
 
+                if let Some(cb) = on_progress {
+                    let global_step = chunk_idx * total_steps + i + 1;
+                    let total_global = num_chunks * total_steps;
+                    let pct = 8 + ((global_step as f32 / total_global as f32) * 77.0) as u8;
+                    cb(pct.min(85));
+                }
+
                 if (i + 1) % 5 == 0 || (i + 1) == total_steps {
                     let vid_norm = video_latents_f32.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?;
                     let aud_norm = audio_latents_f32.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?;
@@ -283,6 +324,9 @@ pub fn generate_minimax_h3_video_chained(
         drop(dit);
         drop(refined_text);
         println!("[RTI Pure Rust Pipeline] Stage 2 all {} chunks complete!", num_chunks);
+        if let Some(cb) = on_progress {
+            cb(86);
+        }
         (video_chunks, audio_chunks)
     };
 
@@ -324,6 +368,9 @@ pub fn generate_minimax_h3_video_chained(
             "[RTI Pure Rust Pipeline] Stage 3 Video VAE complete! Stitched video tensor: {:?}",
             full_video.dims()
         );
+        if let Some(cb) = on_progress {
+            cb(91);
+        }
         full_video
     };
 
@@ -353,6 +400,9 @@ pub fn generate_minimax_h3_video_chained(
             pcm.truncate(max_samples);
         }
 
+        if let Some(cb) = on_progress {
+            cb(95);
+        }
         Some(pcm)
     } else {
         if !enable_audio {
@@ -362,6 +412,9 @@ pub fn generate_minimax_h3_video_chained(
                 "[RTI Pure Rust Pipeline] Audio VAE weights not found at {:?}, generating video without audio.",
                 audio_vae_path
             );
+        }
+        if let Some(cb) = on_progress {
+            cb(95);
         }
         None
     };
@@ -445,6 +498,9 @@ pub fn generate_minimax_h3_video_chained(
         stdin.write_all(&raw_bytes).map_err(|e| candle_core::Error::Msg(format!("Failed to write to ffmpeg stdin: {}", e)))?;
     }
 
+    if let Some(cb) = on_progress {
+        cb(98);
+    }
     let output = child.wait_with_output().map_err(|e| candle_core::Error::Msg(format!("ffmpeg failed: {}", e)))?;
     if audio_temp_path.exists() {
         let _ = std::fs::remove_file(&audio_temp_path);
@@ -465,6 +521,10 @@ pub fn generate_minimax_h3_video_chained(
             frame_pat.to_str().unwrap(),
         ])
         .output();
+
+    if let Some(cb) = on_progress {
+        cb(100);
+    }
 
     println!("==================================================================");
     println!("[RTI Pure Rust Pipeline] SUCCESS! Generated video at: {:?}", output_mp4);

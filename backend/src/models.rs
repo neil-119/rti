@@ -329,6 +329,8 @@ pub struct Take {
     pub audio: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_duration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -362,6 +364,8 @@ pub struct TakeCreate {
     pub audio: Option<bool>,
     #[serde(default)]
     pub audio_duration: Option<String>,
+    #[serde(default)]
+    pub progress: Option<u8>,
 }
 
 impl Take {
@@ -386,6 +390,7 @@ impl Take {
             prompt: dto.prompt.clone(),
             audio: dto.audio,
             audio_duration: dto.audio_duration.clone(),
+            progress: dto.progress,
             created_at: ts,
             updated_at: ts,
         }
@@ -569,6 +574,9 @@ pub struct Job {
     /// Execution priority (higher runs first, guaranteed next if > 0).
     #[serde(default)]
     pub priority: u32,
+    /// Execution progress percentage (0..=100) reported by the runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
 }
 
 impl Job {
@@ -601,6 +609,7 @@ impl Job {
             fence_token: 0,
             owner_uid: None,
             priority: 0,
+            progress: None,
         }
     }
 
@@ -641,6 +650,7 @@ impl Job {
             fence_token: 0,
             owner_uid: Some(owner_uid.to_string()),
             priority: 0,
+            progress: None,
         }
     }
 }
@@ -903,6 +913,7 @@ pub struct TakeUpdate {
     pub priority: Option<u32>,
     pub audio: Option<bool>,
     pub audio_duration: Option<String>,
+    pub progress: Option<u8>,
 }
 
 /// Starvation threshold in seconds: jobs waiting longer than 30 minutes are considered starving.
@@ -940,6 +951,9 @@ pub fn apply_take(mut t: Take, u: TakeUpdate) -> Take {
     if let Some(v) = u.audio_duration {
         t.audio_duration = Some(v);
     }
+    if let Some(v) = u.progress {
+        t.progress = Some(v);
+    }
     t.updated_at = now();
     t
 }
@@ -963,6 +977,8 @@ pub struct RunnerJobQueueItem {
     pub lease_expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub payload: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -355,6 +355,37 @@ async fn handle_runner_message(
     runner_id: &str,
     message: &RunnerMessage,
 ) {
+    if message.kind == "job_progress" {
+        let Some(job_id) = message.payload.get("job_id").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let Some(progress) = message
+            .payload
+            .get("progress")
+            .and_then(|v| v.as_u64())
+            .map(|v| v.min(100) as u8)
+        else {
+            return;
+        };
+        if let Ok(Some(mut job)) = state.repo.get_job(tenant_id, job_id).await {
+            if job.runner_id == runner_id {
+                job.progress = Some(progress);
+                job.updated_at = chrono::Utc::now();
+                let _ = state.repo.update_job(&job).await;
+            }
+        }
+        if let Some(take_id) = message.payload.get("take_id").and_then(|v| v.as_str()) {
+            if let Ok(Some(mut take)) = state.repo.get_take(tenant_id, take_id).await {
+                if take.job_id.as_deref() == Some(job_id) {
+                    take.progress = Some(progress);
+                    take.updated_at = chrono::Utc::now();
+                    let _ = state.repo.update_take(&take).await;
+                }
+            }
+        }
+        return;
+    }
+
     if message.kind == "job_complete" || message.kind == "job_failed" {
         let is_complete = message.kind == "job_complete";
         let Some(job_id) = message.payload.get("job_id").and_then(|v| v.as_str()) else {
@@ -371,6 +402,7 @@ async fn handle_runner_message(
         } else {
             crate::models::JobStatus::Failed
         };
+        job.progress = if is_complete { Some(100) } else { None };
         job.updated_at = chrono::Utc::now();
         let _ = state.repo.update_job(&job).await;
 
@@ -380,6 +412,7 @@ async fn handle_runner_message(
                     if is_complete {
                         take.status = crate::models::TakeStatus::Completed;
                         take.job_status = Some(crate::models::JobStatus::Completed);
+                        take.progress = Some(100);
                         if let Some(asset_id) =
                             message.payload.get("asset_id").and_then(|v| v.as_str())
                         {

@@ -642,6 +642,7 @@ impl Repository for MongoRepository {
                     queue_rank: None,
                     lease_expires_at: job.lease_expires_at,
                     payload: job.payload,
+                    progress: job.progress,
                 });
                 continue;
             }
@@ -708,6 +709,7 @@ impl Repository for MongoRepository {
                 queue_rank: None,
                 lease_expires_at: None,
                 payload: job.payload,
+                progress: job.progress,
             };
 
             scored_candidates.push(ScoredCandidate { item, tier });

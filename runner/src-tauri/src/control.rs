@@ -108,12 +108,14 @@ pub async fn process_job(
             .payload
             .get("take_id")
             .and_then(|v| v.as_str())
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_string();
         let prompt = job
             .payload
             .get("prompt")
             .and_then(|v| v.as_str())
-            .unwrap_or("Cinematic scene");
+            .unwrap_or("Cinematic scene")
+            .to_string();
         let width = job
             .payload
             .get("width")
@@ -247,6 +249,20 @@ pub async fn process_job(
             .get("duration")
             .and_then(|v| v.as_f64());
 
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<u8>(32);
+        let last_reported_pct = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+
+        let progress_callback = crate::inference::ProgressCallback(std::sync::Arc::new({
+            let last_pct = last_reported_pct.clone();
+            move |pct: u8| {
+                let prev = last_pct.load(std::sync::atomic::Ordering::Relaxed);
+                if pct > prev || (pct == 100 && prev != 100) {
+                    last_pct.store(pct, std::sync::atomic::Ordering::Relaxed);
+                    let _ = progress_tx.try_send(pct);
+                }
+            }
+        }));
+
         let req = crate::inference::GenerationRequest {
             prompt: prompt.to_string(),
             negative_prompt: None,
@@ -264,49 +280,79 @@ pub async fn process_job(
             audio,
             audio_duration,
             duration,
+            progress_callback: Some(progress_callback),
         };
 
-        let gen_result = match model_id {
-            m if m.starts_with("wan-2.1") => {
-                if let Ok(pipeline) = crate::inference::wan2_1::Wan2_1Pipeline::new_with_lock(
-                    crate::inference::wan2_1::Wan2_1Config::default(),
-                    manifest,
-                    candle_core::Device::Cpu,
-                    false,
-                ) {
-                    pipeline.generate_to_file(&req, &enclave_dir)
-                } else {
-                    Err(crate::inference::InferenceError::Config(
-                        "Failed to initialize Wan 2.1 pipeline".into(),
-                    ))
+        let req_clone = req.clone();
+        let enclave_clone = enclave_dir.clone();
+        let model_id_owned = model_id.to_string();
+
+        let mut gen_handle = tokio::task::spawn_blocking(move || {
+            match model_id_owned.as_str() {
+                m if m.starts_with("wan-2.1") => {
+                    if let Ok(pipeline) = crate::inference::wan2_1::Wan2_1Pipeline::new_with_lock(
+                        crate::inference::wan2_1::Wan2_1Config::default(),
+                        manifest,
+                        candle_core::Device::Cpu,
+                        false,
+                    ) {
+                        pipeline.generate_to_file(&req_clone, &enclave_clone)
+                    } else {
+                        Err(crate::inference::InferenceError::Config(
+                            "Failed to initialize Wan 2.1 pipeline".into(),
+                        ))
+                    }
+                }
+                m if m.starts_with("ltx-video") => {
+                    if let Ok(pipeline) = crate::inference::ltx_video::LtxVideoPipeline::new_with_lock(
+                        crate::inference::ltx_video::LtxVideoConfig::default(),
+                        manifest,
+                        candle_core::Device::Cpu,
+                        false,
+                    ) {
+                        pipeline.generate_to_file(&req_clone, &enclave_clone)
+                    } else {
+                        Err(crate::inference::InferenceError::Config(
+                            "Failed to initialize LTX-Video pipeline".into(),
+                        ))
+                    }
+                }
+                _ => {
+                    if let Ok(pipeline) = crate::inference::minimax_h3::MiniMaxH3Pipeline::new_with_lock(
+                        crate::inference::minimax_h3::MiniMaxH3Config::default(),
+                        manifest,
+                        candle_core::Device::Cpu,
+                        false,
+                    ) {
+                        pipeline.generate_to_file(&req_clone, &enclave_clone)
+                    } else {
+                        Err(crate::inference::InferenceError::Config(
+                            "Failed to initialize MiniMax H3 pipeline".into(),
+                        ))
+                    }
                 }
             }
-            m if m.starts_with("ltx-video") => {
-                if let Ok(pipeline) = crate::inference::ltx_video::LtxVideoPipeline::new_with_lock(
-                    crate::inference::ltx_video::LtxVideoConfig::default(),
-                    manifest,
-                    candle_core::Device::Cpu,
-                    false,
-                ) {
-                    pipeline.generate_to_file(&req, &enclave_dir)
-                } else {
-                    Err(crate::inference::InferenceError::Config(
-                        "Failed to initialize LTX-Video pipeline".into(),
-                    ))
+        });
+
+        let gen_result = loop {
+            tokio::select! {
+                res = &mut gen_handle => {
+                    break match res {
+                        Ok(inner) => inner,
+                        Err(e) => Err(crate::inference::InferenceError::Config(format!("Inference task failed: {}", e))),
+                    };
                 }
-            }
-            _ => {
-                if let Ok(pipeline) = crate::inference::minimax_h3::MiniMaxH3Pipeline::new_with_lock(
-                    crate::inference::minimax_h3::MiniMaxH3Config::default(),
-                    manifest,
-                    candle_core::Device::Cpu,
-                    false,
-                ) {
-                    pipeline.generate_to_file(&req, &enclave_dir)
-                } else {
-                    Err(crate::inference::InferenceError::Config(
-                        "Failed to initialize MiniMax H3 pipeline".into(),
-                    ))
+                Some(pct) = progress_rx.recv() => {
+                    let msg = RunnerMessageRequest {
+                        client_message_id: format!("prog-{}-{}", job.id, pct),
+                        kind: "job_progress".to_string(),
+                        payload: serde_json::json!({
+                            "job_id": job.id,
+                            "take_id": take_id,
+                            "progress": pct,
+                        }),
+                    };
+                    let _ = post_metadata(plane, msg).await;
                 }
             }
         };

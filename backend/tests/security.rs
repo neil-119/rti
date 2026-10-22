@@ -343,6 +343,7 @@ async fn ack_marks_job_received_not_completed() {
             continuation: None,
             audio: None,
             audio_duration: None,
+            progress: None,
         },
     );
     take.id = "take-1".into();

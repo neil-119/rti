@@ -6,36 +6,26 @@ Do not use Local Engineer workers for this repository. Implement directly by def
 
 Security and code reviews must always be performed by GPT-6.1 Sol with High or Max reasoning. The primary agent may perform the review itself when running that model and reasoning level; a separate reviewer is not required. Luna reviews do not satisfy this requirement.
 
-## Local Rancher Desktop deployment
+## Local Docker deployment
 
-- Build/deploy/test/inspect/destroy the local-only stack with
-  `scripts/deploy-rancher.ps1` (actions `Build`, `Deploy`, `Test`, `Status`,
-  `Destroy`). `Destroy` requires the explicit `-ConfirmDestroy` switch.
-- The guard refuses any cluster whose in-VM Kubernetes API endpoint is not
-  exactly `https://127.0.0.1:6443`, verified via the bundled `kubectl`; it
-  deliberately does not trust the context name. `rdctl info` is used only as
-  the Rancher Desktop availability check.
-- Local manifests live under `deploy/` and target the `rti` namespace (frontend,
-  backend, and an ephemeral MongoDB with no persistent volume). `Deploy` applies
-  only `deploy/00-03`; `Test` applies `deploy/04-e2e-job.yaml`.
-- Custom images are built locally into Rancher Desktop (`rti/frontend:local`,
-  `rti/backend:local`, `rti/e2e:local`) and run with `imagePullPolicy: Never`.
-  There is no remote image publication (custom images are never pushed to a
-  remote application registry); the first build may still pull public base
-  images from their upstream registries (e.g. `node:22-alpine`, `rust`,
-  `debian`, `mongo:7`). No AKS, Docker Desktop, remote application registry, or
-  insecure TLS is used.
-- Rancher Desktop's K3s node is Docker-backed (`docker://`). The helper uses
-  its in-VM Docker daemon, not `nerdctl` or a containerd image namespace; no
-  host Docker Desktop daemon is used.
+- Build/deploy/inspect/destroy the local-only stack with Docker Compose and
+  `scripts/deploy-docker.ps1` (actions `Build`, `Deploy`, `Status`, `Logs`,
+  `Destroy`). `Destroy` requires the explicit `-ConfirmDestroy` switch to remove volumes.
+- Local containers live in Docker Compose:
+  - `frontend`: port `3000` (mapped to container `8080`)
+  - `backend`: port `8081` (mapped to container `8080`)
+  - `mongo`: port `27017` (ephemeral/local data volume `rti-mongo-data`)
+- Custom images are built locally (`backend/Dockerfile`, `frontend/Dockerfile`)
+  with local Docker daemon cache. There is no remote image publication (custom images
+  are never pushed to a remote application registry); the first build may pull public
+  base images from upstream registries (e.g. `node:22-alpine`, `rust:1.97-slim`,
+  `debian:trixie-slim`, `mongo:7`).
 - Test auth (`RTI_ALLOW_TEST_AUTH=true`) is permitted only in the local deploy
-  manifest and must never be used in shared or production environments.
-- **Always deploy for human testing.** After any change to the frontend or
-  backend source, run `scripts/deploy-rancher.ps1 Build` then
-  `scripts/deploy-rancher.ps1 Deploy` before telling the user the work is done.
-  The user tests in their browser via `kubectl port-forward`; changes that are
-  not deployed to the local cluster are not testable and are not considered
-  complete.
+  configuration and must never be used in shared or production environments.
+- **Deploy for human testing.** After any change to the frontend or backend
+  source, run `scripts/deploy-docker.ps1 Build` then `scripts/deploy-docker.ps1 Deploy`
+  before telling the user the work is done. The user tests in their browser via
+  `http://localhost:3000` (web app) and `http://localhost:8081` (backend API).
 
 ## Model Weight File Format Policy
 

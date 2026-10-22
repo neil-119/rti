@@ -347,6 +347,19 @@
                       <span>Running for: {formatWaitTime(job.age_secs)}</span>
                       <span>Type: {job.job_type}</span>
                     </div>
+
+                    <div class="job-progress-container">
+                      <div class="job-progress-header">
+                        <span class="progress-title">Job Progress</span>
+                        <span class="progress-badge">{job.progress ?? 0}%</span>
+                      </div>
+                      <div class="progress-track">
+                        <div
+                          class="progress-bar-fill"
+                          style="width: {job.progress ?? 0}%;"
+                        ></div>
+                      </div>
+                    </div>
                   </div>
                 {/each}
               </div>
@@ -991,6 +1004,42 @@
     gap: 16px;
     font-size: 0.78rem;
     color: #8da4d8;
+  }
+  .job-progress-container {
+    width: 100%;
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .job-progress-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 0.76rem;
+    margin-bottom: 5px;
+  }
+  .progress-title {
+    color: #94a3b8;
+    font-weight: 500;
+  }
+  .progress-badge {
+    color: #38bdf8;
+    font-weight: 700;
+    font-family: ui-monospace, monospace;
+    font-size: 0.8rem;
+  }
+  .progress-track {
+    width: 100%;
+    height: 6px;
+    background: rgba(255, 255, 255, 0.08);
+    border-radius: 9999px;
+    overflow: hidden;
+  }
+  .progress-bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #0ea5e9, #10b981);
+    border-radius: 9999px;
+    transition: width 0.3s ease-in-out;
   }
 
   /* Queued Card Columns */

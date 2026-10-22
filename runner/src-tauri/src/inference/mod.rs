@@ -86,6 +86,25 @@ pub struct GenerationRequest {
     /// Target duration in seconds (parsed or explicitly provided)
     #[serde(default)]
     pub duration: Option<f64>,
+    /// Optional progress callback (0..=100%)
+    #[serde(skip)]
+    pub progress_callback: Option<ProgressCallback>,
+}
+
+#[derive(Clone)]
+pub struct ProgressCallback(pub std::sync::Arc<dyn Fn(u8) + Send + Sync>);
+
+impl std::fmt::Debug for ProgressCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ProgressCallback")
+    }
+}
+
+impl std::ops::Deref for ProgressCallback {
+    type Target = dyn Fn(u8) + Send + Sync;
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

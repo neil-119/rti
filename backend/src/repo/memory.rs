@@ -424,6 +424,7 @@ impl Repository for InMemoryRepository {
                 let job_type = v.get("job_type").and_then(|s| s.as_str()).unwrap_or("take.ingest").to_string();
                 let job_id = v.get("id").and_then(|s| s.as_str()).unwrap_or("").to_string();
                 let payload = v.get("payload").cloned().unwrap_or(serde_json::Value::Null);
+                let progress = v.get("progress").and_then(|p| p.as_u64()).map(|p| p as u8);
 
                 let is_active = (status_str == "in_progress" || status_str == "received")
                     && job_runner_id == runner_id
@@ -449,6 +450,7 @@ impl Repository for InMemoryRepository {
                         queue_rank: None,
                         lease_expires_at: lease_exp,
                         payload,
+                        progress,
                     });
                     continue;
                 }
@@ -476,6 +478,7 @@ impl Repository for InMemoryRepository {
                             priority,
                             created_at,
                             payload,
+                            progress,
                         ));
                     }
                 }
@@ -488,7 +491,7 @@ impl Repository for InMemoryRepository {
         }
 
         let mut scored_candidates = Vec::new();
-        for (job_id, job_type, model_id, attempts, priority, created_at, payload) in raw_queued_candidates {
+        for (job_id, job_type, model_id, attempts, priority, created_at, payload, progress) in raw_queued_candidates {
             let age_secs = (now - created_at).num_seconds().max(0);
             let is_starving = age_secs > crate::models::STARVATION_TIMEOUT_SECS;
             let is_emergency = age_secs > crate::models::EMERGENCY_STARVATION_SECS;
@@ -524,6 +527,7 @@ impl Repository for InMemoryRepository {
                 queue_rank: None,
                 lease_expires_at: None,
                 payload,
+                progress,
             };
 
             scored_candidates.push(ScoredCandidate { item, tier });
