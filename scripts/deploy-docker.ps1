@@ -32,7 +32,7 @@ param(
     [switch]$ConfirmDestroy
 )
 
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 Set-StrictMode -Version Latest
 
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -43,7 +43,7 @@ function Assert-Docker {
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         throw 'Docker CLI was not found on PATH. Start Docker Desktop and verify docker is available.'
     }
-    $null = & docker info 2>$null
+    cmd /c "docker info >nul 2>&1"
     if ($LASTEXITCODE -ne 0) {
         throw 'Docker daemon is not running or unreachable. Ensure Docker Desktop is started.'
     }
