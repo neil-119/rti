@@ -344,6 +344,11 @@ async fn ack_marks_job_received_not_completed() {
             audio: None,
             audio_duration: None,
             progress: None,
+            step: None,
+            total_steps: None,
+            chunk: None,
+            total_chunks: None,
+            stage: None,
         },
     );
     take.id = "take-1".into();

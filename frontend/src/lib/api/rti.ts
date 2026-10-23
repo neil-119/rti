@@ -97,6 +97,11 @@ export interface Take {
   audio?: boolean;
   audio_duration?: string;
   progress?: number;
+  step?: number;
+  total_steps?: number;
+  chunk?: number;
+  total_chunks?: number;
+  stage?: string;
   created_at: string;
   updated_at: string;
 }
@@ -117,6 +122,11 @@ export interface RunnerJobQueueItem {
   lease_expires_at?: string;
   payload?: Record<string, unknown>;
   progress?: number;
+  step?: number;
+  total_steps?: number;
+  chunk?: number;
+  total_chunks?: number;
+  stage?: string;
 }
 
 export interface RunnerQueueResponse {

@@ -249,16 +249,16 @@ pub async fn process_job(
             .get("duration")
             .and_then(|v| v.as_f64());
 
-        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<u8>(32);
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<crate::inference::ProgressUpdate>(32);
         let last_reported_pct = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
 
         let progress_callback = crate::inference::ProgressCallback(std::sync::Arc::new({
             let last_pct = last_reported_pct.clone();
-            move |pct: u8| {
+            move |update: crate::inference::ProgressUpdate| {
                 let prev = last_pct.load(std::sync::atomic::Ordering::Relaxed);
-                if pct > prev || (pct == 100 && prev != 100) {
-                    last_pct.store(pct, std::sync::atomic::Ordering::Relaxed);
-                    let _ = progress_tx.try_send(pct);
+                if update.progress > prev || (update.progress == 100 && prev != 100) || update.step.is_some() {
+                    last_pct.store(update.progress, std::sync::atomic::Ordering::Relaxed);
+                    let _ = progress_tx.try_send(update);
                 }
             }
         }));
@@ -342,14 +342,20 @@ pub async fn process_job(
                         Err(e) => Err(crate::inference::InferenceError::Config(format!("Inference task failed: {}", e))),
                     };
                 }
-                Some(pct) = progress_rx.recv() => {
+                Some(update) = progress_rx.recv() => {
+                    let step_key = update.step.unwrap_or(0);
                     let msg = RunnerMessageRequest {
-                        client_message_id: format!("prog-{}-{}", job.id, pct),
+                        client_message_id: format!("prog-{}-{}-{}", job.id, update.progress, step_key),
                         kind: "job_progress".to_string(),
                         payload: serde_json::json!({
                             "job_id": job.id,
                             "take_id": take_id,
-                            "progress": pct,
+                            "progress": update.progress,
+                            "step": update.step,
+                            "total_steps": update.total_steps,
+                            "chunk": update.chunk,
+                            "total_chunks": update.total_chunks,
+                            "stage": update.stage,
                         }),
                     };
                     let _ = post_metadata(plane, msg).await;

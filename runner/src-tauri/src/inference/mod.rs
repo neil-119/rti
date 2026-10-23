@@ -86,13 +86,29 @@ pub struct GenerationRequest {
     /// Target duration in seconds (parsed or explicitly provided)
     #[serde(default)]
     pub duration: Option<f64>,
-    /// Optional progress callback (0..=100%)
+    /// Optional progress callback (reporting progress %, current step, chunk, and stage)
     #[serde(skip)]
     pub progress_callback: Option<ProgressCallback>,
 }
 
+/// Detailed inference progress update carrying step, chunk, and stage metrics.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProgressUpdate {
+    pub progress: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_chunks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+}
+
 #[derive(Clone)]
-pub struct ProgressCallback(pub std::sync::Arc<dyn Fn(u8) + Send + Sync>);
+pub struct ProgressCallback(pub std::sync::Arc<dyn Fn(ProgressUpdate) + Send + Sync>);
 
 impl std::fmt::Debug for ProgressCallback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -101,7 +117,7 @@ impl std::fmt::Debug for ProgressCallback {
 }
 
 impl std::ops::Deref for ProgressCallback {
-    type Target = dyn Fn(u8) + Send + Sync;
+    type Target = dyn Fn(ProgressUpdate) + Send + Sync;
     fn deref(&self) -> &Self::Target {
         &*self.0
     }

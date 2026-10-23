@@ -16,6 +16,7 @@ use crate::inference::minimax_audio_vae::BigVGANAudioDecoder;
 use crate::inference::minimax_dit::{time_shift_sigma, MiniMaxDiT};
 use crate::inference::minimax_qwen::encode_prompt_qwen3vl;
 use crate::inference::minimax_vae::MiniMaxH3VideoVAE;
+use crate::inference::ProgressUpdate;
 
 /// Builds the flow-matching sigma schedule with `shift = 12.0` (video) and synchronized
 /// mid/tail subdivision so both video ($\sigma_v$, `shift_v = 12.0`) and audio ($\sigma_a$, `shift_a = 3.0`)
@@ -159,21 +160,27 @@ pub fn generate_minimax_h3_video_chained_with_progress(
     duration_secs: f64,
     enable_audio: bool,
     cuda_device_id: usize,
-    on_progress: Option<&dyn Fn(u8)>,
+    on_progress: Option<&dyn Fn(ProgressUpdate)>,
 ) -> CandleResult<PathBuf> {
-    if let Some(cb) = on_progress {
-        cb(2);
-    }
-    let t_total = Instant::now();
-    // Align width and height to multiples of 32 (so lat_w = width/16 and lat_h = height/16 are even for 2x2 patchification)
-    let width = ((width.max(704) + 31) / 32) * 32;
-    let height = ((height.max(480) + 31) / 32) * 32;
-
     let num_chunks = if duration_secs <= 0.75 {
         1usize
     } else {
         ((duration_secs * 24.0 - 1.0) / 16.0).round().max(1.0) as usize
     };
+    if let Some(cb) = on_progress {
+        cb(ProgressUpdate {
+            progress: 2,
+            step: None,
+            total_steps: Some(steps as u32),
+            chunk: None,
+            total_chunks: Some(num_chunks as u32),
+            stage: Some("Initializing".into()),
+        });
+    }
+    let t_total = Instant::now();
+    // Align width and height to multiples of 32 (so lat_w = width/16 and lat_h = height/16 are even for 2x2 patchification)
+    let width = ((width.max(704) + 31) / 32) * 32;
+    let height = ((height.max(480) + 31) / 32) * 32;
     let total_frames = 1 + 16 * num_chunks;
     let effective_duration = total_frames as f64 / 24.0;
 
@@ -199,7 +206,14 @@ pub fn generate_minimax_h3_video_chained_with_progress(
         let qwen_embed = encode_prompt_qwen3vl(prompt, &text_path, &tok_path, &dev1, dtype)?;
         println!("[RTI Pure Rust Pipeline] Stage 1 complete! Text embedding: {:?}", qwen_embed.dims());
         if let Some(cb) = on_progress {
-            cb(8);
+            cb(ProgressUpdate {
+                progress: 8,
+                step: None,
+                total_steps: Some(steps as u32),
+                chunk: None,
+                total_chunks: Some(num_chunks as u32),
+                stage: Some("Text Encoding".into()),
+            });
         }
         qwen_embed.to_device(&Device::Cpu)?
     };
@@ -285,7 +299,14 @@ pub fn generate_minimax_h3_video_chained_with_progress(
                     let global_step = chunk_idx * total_steps + i + 1;
                     let total_global = num_chunks * total_steps;
                     let pct = 8 + ((global_step as f32 / total_global as f32) * 77.0) as u8;
-                    cb(pct.min(85));
+                    cb(ProgressUpdate {
+                        progress: pct.min(85),
+                        step: Some((i + 1) as u32),
+                        total_steps: Some(total_steps as u32),
+                        chunk: Some((chunk_idx + 1) as u32),
+                        total_chunks: Some(num_chunks as u32),
+                        stage: Some(format!("Denoising Chunk {}/{}", chunk_idx + 1, num_chunks)),
+                    });
                 }
 
                 if (i + 1) % 5 == 0 || (i + 1) == total_steps {
@@ -325,7 +346,14 @@ pub fn generate_minimax_h3_video_chained_with_progress(
         drop(refined_text);
         println!("[RTI Pure Rust Pipeline] Stage 2 all {} chunks complete!", num_chunks);
         if let Some(cb) = on_progress {
-            cb(86);
+            cb(ProgressUpdate {
+                progress: 86,
+                step: Some(total_steps as u32),
+                total_steps: Some(total_steps as u32),
+                chunk: Some(num_chunks as u32),
+                total_chunks: Some(num_chunks as u32),
+                stage: Some("Denoising Complete".into()),
+            });
         }
         (video_chunks, audio_chunks)
     };
@@ -369,7 +397,14 @@ pub fn generate_minimax_h3_video_chained_with_progress(
             full_video.dims()
         );
         if let Some(cb) = on_progress {
-            cb(91);
+            cb(ProgressUpdate {
+                progress: 91,
+                step: None,
+                total_steps: None,
+                chunk: None,
+                total_chunks: None,
+                stage: Some("Video VAE Decoding".into()),
+            });
         }
         full_video
     };
@@ -401,7 +436,14 @@ pub fn generate_minimax_h3_video_chained_with_progress(
         }
 
         if let Some(cb) = on_progress {
-            cb(95);
+            cb(ProgressUpdate {
+                progress: 95,
+                step: None,
+                total_steps: None,
+                chunk: None,
+                total_chunks: None,
+                stage: Some("Audio VAE Decoding".into()),
+            });
         }
         Some(pcm)
     } else {
@@ -414,7 +456,14 @@ pub fn generate_minimax_h3_video_chained_with_progress(
             );
         }
         if let Some(cb) = on_progress {
-            cb(95);
+            cb(ProgressUpdate {
+                progress: 95,
+                step: None,
+                total_steps: None,
+                chunk: None,
+                total_chunks: None,
+                stage: Some("Audio Skipped".into()),
+            });
         }
         None
     };
@@ -499,7 +548,14 @@ pub fn generate_minimax_h3_video_chained_with_progress(
     }
 
     if let Some(cb) = on_progress {
-        cb(98);
+        cb(ProgressUpdate {
+            progress: 98,
+            step: None,
+            total_steps: None,
+            chunk: None,
+            total_chunks: None,
+            stage: Some("Multiplexing MP4".into()),
+        });
     }
     let output = child.wait_with_output().map_err(|e| candle_core::Error::Msg(format!("ffmpeg failed: {}", e)))?;
     if audio_temp_path.exists() {
@@ -523,7 +579,14 @@ pub fn generate_minimax_h3_video_chained_with_progress(
         .output();
 
     if let Some(cb) = on_progress {
-        cb(100);
+        cb(ProgressUpdate {
+            progress: 100,
+            step: Some(steps as u32),
+            total_steps: Some(steps as u32),
+            chunk: Some(num_chunks as u32),
+            total_chunks: Some(num_chunks as u32),
+            stage: Some("Complete".into()),
+        });
     }
 
     println!("==================================================================");

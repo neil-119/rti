@@ -331,6 +331,16 @@ pub struct Take {
     pub audio_duration: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_chunks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -366,6 +376,16 @@ pub struct TakeCreate {
     pub audio_duration: Option<String>,
     #[serde(default)]
     pub progress: Option<u8>,
+    #[serde(default)]
+    pub step: Option<u32>,
+    #[serde(default)]
+    pub total_steps: Option<u32>,
+    #[serde(default)]
+    pub chunk: Option<u32>,
+    #[serde(default)]
+    pub total_chunks: Option<u32>,
+    #[serde(default)]
+    pub stage: Option<String>,
 }
 
 impl Take {
@@ -391,6 +411,11 @@ impl Take {
             audio: dto.audio,
             audio_duration: dto.audio_duration.clone(),
             progress: dto.progress,
+            step: dto.step,
+            total_steps: dto.total_steps,
+            chunk: dto.chunk,
+            total_chunks: dto.total_chunks,
+            stage: dto.stage.clone(),
             created_at: ts,
             updated_at: ts,
         }
@@ -577,6 +602,16 @@ pub struct Job {
     /// Execution progress percentage (0..=100) reported by the runner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_chunks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
 }
 
 impl Job {
@@ -610,6 +645,11 @@ impl Job {
             owner_uid: None,
             priority: 0,
             progress: None,
+            step: None,
+            total_steps: None,
+            chunk: None,
+            total_chunks: None,
+            stage: None,
         }
     }
 
@@ -651,6 +691,11 @@ impl Job {
             owner_uid: Some(owner_uid.to_string()),
             priority: 0,
             progress: None,
+            step: None,
+            total_steps: None,
+            chunk: None,
+            total_chunks: None,
+            stage: None,
         }
     }
 }
@@ -914,6 +959,11 @@ pub struct TakeUpdate {
     pub audio: Option<bool>,
     pub audio_duration: Option<String>,
     pub progress: Option<u8>,
+    pub step: Option<u32>,
+    pub total_steps: Option<u32>,
+    pub chunk: Option<u32>,
+    pub total_chunks: Option<u32>,
+    pub stage: Option<String>,
 }
 
 /// Starvation threshold in seconds: jobs waiting longer than 30 minutes are considered starving.
@@ -954,6 +1004,21 @@ pub fn apply_take(mut t: Take, u: TakeUpdate) -> Take {
     if let Some(v) = u.progress {
         t.progress = Some(v);
     }
+    if let Some(v) = u.step {
+        t.step = Some(v);
+    }
+    if let Some(v) = u.total_steps {
+        t.total_steps = Some(v);
+    }
+    if let Some(v) = u.chunk {
+        t.chunk = Some(v);
+    }
+    if let Some(v) = u.total_chunks {
+        t.total_chunks = Some(v);
+    }
+    if let Some(v) = u.stage {
+        t.stage = Some(v);
+    }
     t.updated_at = now();
     t
 }
@@ -979,6 +1044,16 @@ pub struct RunnerJobQueueItem {
     pub payload: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_chunks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -523,7 +523,7 @@ impl MiniMaxH3Pipeline {
             let enable_audio = req.audio.unwrap_or(true);
             let target_w = req.width.unwrap_or(960).clamp(640, 1920);
             let target_h = req.height.unwrap_or(544).clamp(360, 1080);
-            let cb_ref = req.progress_callback.as_ref().map(|f| &**f as &dyn Fn(u8));
+            let cb_ref = req.progress_callback.as_ref().map(|f| &**f as &dyn Fn(crate::inference::ProgressUpdate));
             match crate::inference::minimax_pipeline::generate_minimax_h3_video_chained_with_progress(
                 &req.prompt,
                 m_dir,

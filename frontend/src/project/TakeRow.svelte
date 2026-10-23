@@ -146,7 +146,15 @@
     <span class="status {statusClass}">
       {#if isGenerating}
         <span class="pulse-dot"></span>
-        <span>Generating{take.progress !== undefined && take.progress !== null ? ` ${take.progress}%` : '...'}</span>
+        <span>
+          {#if take.step && take.total_steps}
+            Step {take.step}/{take.total_steps} ({take.progress ?? 0}%)
+          {:else if take.progress !== undefined && take.progress !== null}
+            Generating {take.progress}%
+          {:else}
+            Generating...
+          {/if}
+        </span>
         {#if take.progress !== undefined && take.progress !== null}
           <span class="take-progress-bar">
             <span class="take-progress-fill" style="width: {take.progress}%;"></span>

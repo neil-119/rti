@@ -350,7 +350,15 @@
 
                     <div class="job-progress-container">
                       <div class="job-progress-header">
-                        <span class="progress-title">Job Progress</span>
+                        <span class="progress-title">
+                          {job.stage || 'Inference'}
+                          {#if job.step && job.total_steps}
+                            · Step {job.step}/{job.total_steps}
+                          {/if}
+                          {#if job.chunk && job.total_chunks && job.total_chunks > 1}
+                            (Chunk {job.chunk}/{job.total_chunks})
+                          {/if}
+                        </span>
                         <span class="progress-badge">{job.progress ?? 0}%</span>
                       </div>
                       <div class="progress-track">

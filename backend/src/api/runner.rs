@@ -367,9 +367,20 @@ async fn handle_runner_message(
         else {
             return;
         };
+        let step = message.payload.get("step").and_then(|v| v.as_u64()).map(|v| v as u32);
+        let total_steps = message.payload.get("total_steps").and_then(|v| v.as_u64()).map(|v| v as u32);
+        let chunk = message.payload.get("chunk").and_then(|v| v.as_u64()).map(|v| v as u32);
+        let total_chunks = message.payload.get("total_chunks").and_then(|v| v.as_u64()).map(|v| v as u32);
+        let stage = message.payload.get("stage").and_then(|v| v.as_str()).map(|s| s.to_string());
+
         if let Ok(Some(mut job)) = state.repo.get_job(tenant_id, job_id).await {
             if job.runner_id == runner_id {
                 job.progress = Some(progress);
+                job.step = step;
+                job.total_steps = total_steps;
+                job.chunk = chunk;
+                job.total_chunks = total_chunks;
+                job.stage = stage.clone();
                 job.updated_at = chrono::Utc::now();
                 let _ = state.repo.update_job(&job).await;
             }
@@ -378,6 +389,11 @@ async fn handle_runner_message(
             if let Ok(Some(mut take)) = state.repo.get_take(tenant_id, take_id).await {
                 if take.job_id.as_deref() == Some(job_id) {
                     take.progress = Some(progress);
+                    take.step = step;
+                    take.total_steps = total_steps;
+                    take.chunk = chunk;
+                    take.total_chunks = total_chunks;
+                    take.stage = stage;
                     take.updated_at = chrono::Utc::now();
                     let _ = state.repo.update_take(&take).await;
                 }
@@ -403,6 +419,7 @@ async fn handle_runner_message(
             crate::models::JobStatus::Failed
         };
         job.progress = if is_complete { Some(100) } else { None };
+        job.stage = if is_complete { Some("Complete".to_string()) } else { Some("Failed".to_string()) };
         job.updated_at = chrono::Utc::now();
         let _ = state.repo.update_job(&job).await;
 
@@ -413,6 +430,7 @@ async fn handle_runner_message(
                         take.status = crate::models::TakeStatus::Completed;
                         take.job_status = Some(crate::models::JobStatus::Completed);
                         take.progress = Some(100);
+                        take.stage = Some("Complete".to_string());
                         if let Some(asset_id) =
                             message.payload.get("asset_id").and_then(|v| v.as_str())
                         {
@@ -421,6 +439,7 @@ async fn handle_runner_message(
                     } else {
                         take.status = crate::models::TakeStatus::Failed;
                         take.job_status = Some(crate::models::JobStatus::Failed);
+                        take.stage = Some("Failed".to_string());
                     }
                     take.updated_at = chrono::Utc::now();
                     let _ = state.repo.update_take(&take).await;

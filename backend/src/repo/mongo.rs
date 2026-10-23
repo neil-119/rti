@@ -643,6 +643,11 @@ impl Repository for MongoRepository {
                     lease_expires_at: job.lease_expires_at,
                     payload: job.payload,
                     progress: job.progress,
+                    step: job.step,
+                    total_steps: job.total_steps,
+                    chunk: job.chunk,
+                    total_chunks: job.total_chunks,
+                    stage: job.stage,
                 });
                 continue;
             }
@@ -710,6 +715,11 @@ impl Repository for MongoRepository {
                 lease_expires_at: None,
                 payload: job.payload,
                 progress: job.progress,
+                step: job.step,
+                total_steps: job.total_steps,
+                chunk: job.chunk,
+                total_chunks: job.total_chunks,
+                stage: job.stage,
             };
 
             scored_candidates.push(ScoredCandidate { item, tier });

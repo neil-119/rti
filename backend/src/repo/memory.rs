@@ -425,6 +425,11 @@ impl Repository for InMemoryRepository {
                 let job_id = v.get("id").and_then(|s| s.as_str()).unwrap_or("").to_string();
                 let payload = v.get("payload").cloned().unwrap_or(serde_json::Value::Null);
                 let progress = v.get("progress").and_then(|p| p.as_u64()).map(|p| p as u8);
+                let step = v.get("step").and_then(|p| p.as_u64()).map(|p| p as u32);
+                let total_steps = v.get("total_steps").and_then(|p| p.as_u64()).map(|p| p as u32);
+                let chunk = v.get("chunk").and_then(|p| p.as_u64()).map(|p| p as u32);
+                let total_chunks = v.get("total_chunks").and_then(|p| p.as_u64()).map(|p| p as u32);
+                let stage = v.get("stage").and_then(|s| s.as_str()).map(|s| s.to_string());
 
                 let is_active = (status_str == "in_progress" || status_str == "received")
                     && job_runner_id == runner_id
@@ -451,6 +456,11 @@ impl Repository for InMemoryRepository {
                         lease_expires_at: lease_exp,
                         payload,
                         progress,
+                        step,
+                        total_steps,
+                        chunk,
+                        total_chunks,
+                        stage,
                     });
                     continue;
                 }
@@ -479,6 +489,11 @@ impl Repository for InMemoryRepository {
                             created_at,
                             payload,
                             progress,
+                            step,
+                            total_steps,
+                            chunk,
+                            total_chunks,
+                            stage,
                         ));
                     }
                 }
@@ -491,7 +506,7 @@ impl Repository for InMemoryRepository {
         }
 
         let mut scored_candidates = Vec::new();
-        for (job_id, job_type, model_id, attempts, priority, created_at, payload, progress) in raw_queued_candidates {
+        for (job_id, job_type, model_id, attempts, priority, created_at, payload, progress, step, total_steps, chunk, total_chunks, stage) in raw_queued_candidates {
             let age_secs = (now - created_at).num_seconds().max(0);
             let is_starving = age_secs > crate::models::STARVATION_TIMEOUT_SECS;
             let is_emergency = age_secs > crate::models::EMERGENCY_STARVATION_SECS;
@@ -528,6 +543,11 @@ impl Repository for InMemoryRepository {
                 lease_expires_at: None,
                 payload,
                 progress,
+                step,
+                total_steps,
+                chunk,
+                total_chunks,
+                stage,
             };
 
             scored_candidates.push(ScoredCandidate { item, tier });
