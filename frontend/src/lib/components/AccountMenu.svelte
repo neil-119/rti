@@ -61,7 +61,7 @@
         <div class="account-menu-items">
           <button class="account-menu-item" type="button" onclick={() => { close(); showSupportModal = true; }}>
             <Icon name="heart" size={16} />
-            <span>{supporterState.isSupporter ? 'Supporter Perks & Discord' : 'Support on Patreon'}</span>
+            <span>{supporterState.isSupporter ? 'Supporter Perks & Discord' : '(Optional) Support on Patreon'}</span>
           </button>
           <button class="account-menu-item" type="button" onclick={() => supporterState.toggle()}>
             <Icon name="crown" size={16} />

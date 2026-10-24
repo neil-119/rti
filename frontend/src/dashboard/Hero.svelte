@@ -51,7 +51,7 @@
       {#if supporterState.isSupporter}
         <strong>💎 Patreon Supporter</strong><span>Thank you for your support!</span>
       {:else}
-        <strong>100% Free Software</strong><span>Support on Patreon</span>
+        <strong>100% Free Software</strong><span>(Optional) Support on Patreon</span>
       {/if}
     </div>
   </div>

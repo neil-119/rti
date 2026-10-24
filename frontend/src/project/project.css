@@ -19,7 +19,7 @@
   --orange: #f5a04f;
   --yellow: #e8c652;
   --danger: #ff6d7a;
-  --sidebar: 184px;
+  --sidebar-width: 184px;
   --projectbar: 300px;
   --assistant: 320px;
   --radius-xl: 20px;
@@ -51,7 +51,7 @@ svg { display: block; }
 .app-shell { min-height: 100vh; }
 .global-sidebar {
   position: fixed; inset: 0 auto 0 0; z-index: 50;
-  width: var(--sidebar); padding: 22px 14px 18px;
+  width: var(--sidebar-width); padding: 22px 14px 18px;
   display: flex; flex-direction: column;
   border-right: 1px solid var(--border);
   background: linear-gradient(180deg, rgba(8,11,22,.98), rgba(4,6,13,.99));
@@ -81,7 +81,7 @@ svg { display: block; }
 .plan-mini button { width:100%; }
 
 .project-sidebar {
-  position: fixed; z-index:45; inset:0 auto 0 var(--sidebar); width:var(--projectbar);
+  position: fixed; z-index:45; inset:0 auto 0 var(--sidebar-width); width:var(--projectbar);
   padding:72px 14px 18px; border-right:1px solid var(--border);
   background:linear-gradient(180deg,rgba(8,12,23,.96),rgba(6,9,17,.98)); overflow:auto;
 }
@@ -104,7 +104,7 @@ svg { display: block; }
 .tree-empty strong { color:var(--text-soft); display:block; margin-bottom:4px; }
 
 .topbar {
-  position:fixed; z-index:48; top:0; left:calc(var(--sidebar) + var(--projectbar)); right:0; height:60px;
+  position:fixed; z-index:48; top:0; left:calc(var(--sidebar-width) + var(--projectbar)); right:0; height:60px;
   display:flex; align-items:center; justify-content:space-between; padding:0 18px;
   border-bottom:1px solid var(--border); background:rgba(5,8,16,.82); backdrop-filter:blur(18px);
 }
@@ -114,7 +114,7 @@ svg { display: block; }
 .search { width:225px; height:34px; padding:0 11px; color:var(--text-soft); border:1px solid var(--border); border-radius:9px; background:rgba(9,13,24,.72); }
 
 .workspace {
-  margin-left:calc(var(--sidebar) + var(--projectbar)); padding-top:60px; min-height:100vh;
+  margin-left:calc(var(--sidebar-width) + var(--projectbar)); padding-top:60px; min-height:100vh;
 }
 .workspace.has-assistant { margin-right:var(--assistant); }
 .main { padding:24px clamp(18px,2.3vw,34px) 44px; }
@@ -316,7 +316,7 @@ svg { display: block; }
   .mobile-assistant-toggle { display:inline-grid; }
 }
 @media (max-width: 820px) {
-  :root { --sidebar: 72px; --projectbar: 230px; }
+  :root { --sidebar-width: 72px; --projectbar: 230px; }
   .global-sidebar { padding-left:9px; padding-right:9px; align-items:center; }
   .brand-tagline, .nav-item span:not(.nav-badge), .plan-mini { display:none; }
   .nav-item { justify-content:center; width:46px; padding:0; }
@@ -328,7 +328,7 @@ svg { display: block; }
   .scene-row .metric:nth-of-type(2), .scene-row > .icon-button { display:none; }
 }
 @media (max-width: 680px) {
-  :root { --sidebar: 0px; --projectbar: 0px; }
+  :root { --sidebar-width: 0px; --projectbar: 0px; }
   .global-sidebar, .project-sidebar { display:none; }
   .topbar { left:0; }
   .workspace { margin-left:0; }

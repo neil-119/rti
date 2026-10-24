@@ -32,7 +32,7 @@
     <strong>{supporterState.isSupporter ? '💎 Patreon Supporter' : '100% Free Software'}</strong>
     <p>{supporterState.isSupporter ? 'Thank you for your support!' : 'Free & open source forever'}</p>
     <button class="button secondary small" type="button" onclick={() => showSupportModal = true}>
-      {supporterState.isSupporter ? 'Supporter Perks' : 'Support on Patreon'}
+      {supporterState.isSupporter ? 'Supporter Perks' : '(Optional) Support on Patreon'}
     </button>
   </div>
 </aside>

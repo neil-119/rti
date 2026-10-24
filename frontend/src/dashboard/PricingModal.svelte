@@ -59,7 +59,7 @@
         <!-- Patreon Community Support -->
         <div class="support-card patreon-tier">
           <div class="card-kicker">Help Keep RTI Alive</div>
-          <h3>Support on Patreon</h3>
+          <h3>(Optional) Support on Patreon</h3>
           <div class="price">Community<span>/donations</span></div>
           <p class="card-desc">
             RTI has zero corporate backing or cloud markups. However, running signaling servers and web infrastructure has real monthly costs.
@@ -74,7 +74,7 @@
           <div class="patreon-actions">
             <a class="patreon-btn" href={PATREON_URL} target="_blank" rel="noopener noreferrer">
               <Icon name="heart" size={18} />
-              <span>Support RTI on Patreon</span>
+              <span>(Optional) Support RTI on Patreon</span>
             </a>
 
             <button

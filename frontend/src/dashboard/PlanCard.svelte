@@ -39,13 +39,13 @@
         <strong>Patreon Supporter Active</strong>
         <span>Thank you for keeping RTI servers online and free for everyone!</span>
       {:else}
-        <strong>Support RTI on Patreon</strong>
+        <strong>(Optional) Support RTI on Patreon</strong>
         <span>Help cover cloud hosting, join our private Discord, and vote on features.</span>
       {/if}
     </p>
   </div>
   <button class="button button-plan" type="button" onclick={() => showSupportModal = true}>
-    {supporterState.isSupporter ? '⭐ View Supporter Perks' : '❤️ Support on Patreon'}
+    {supporterState.isSupporter ? '⭐ View Supporter Perks' : '❤️ (Optional) Support on Patreon'}
   </button>
 </section>
 
