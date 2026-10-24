@@ -1,7 +1,6 @@
 <script lang="ts">
   import Icon from '$lib/components/Icon.svelte';
   import Tabs from './Tabs.svelte';
-  import ModelPicker from './ModelPicker.svelte';
   import TakeRow from './TakeRow.svelte';
   import {
     state as projectState,
@@ -231,10 +230,6 @@
     <div class="field">
       <label for="scene-name">Scene Name</label>
       <input id="scene-name" value={currentScene?.name || ""} placeholder="Scene Name" />
-    </div>
-    <div class="field">
-      <label for="scene-description">Description</label>
-      <textarea id="scene-description" rows="3" placeholder="Scene narrative and action description...">{currentScene?.description || ""}</textarea>
     </div>
     <div class="field">
       <label for="scene-mood">Mood</label>
@@ -501,11 +496,6 @@
       <button class="option-card" onclick={sceneFromScratch}><strong><Icon name="clapper" size={16} /> From scratch</strong><span>Describe a new scene manually or with AI.</span></button>
       <button class="option-card" onclick={sceneFromAssets}><strong><Icon name="image" size={16} /> From existing assets</strong><span>Build a scene from media already on your runners.</span></button>
     </div>
-  </section>
-  <section class="panel bottom-card">
-    <h3>Continuity & transition</h3>
-    <div class="transition-row"><label for="to-next-scene">To next scene</label><select id="to-next-scene" class="transition-select" value={projectState.transition} onchange={(e) => setTransition((e.currentTarget as HTMLSelectElement).value)}>{#each transitions as t (t)}<option>{t}</option>{/each}</select><ModelPicker id="transition" kind="transition" label="Transition model" /></div>
-    <p style="color:#7f879f;font-size:9px;line-height:1.5;margin:10px 0 0">Continuity and transition controls are UI-only prototype settings and are not sent to a runner.</p>
   </section>
 </div>
 

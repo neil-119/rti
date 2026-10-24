@@ -271,7 +271,7 @@ svg { display: block; }
 .promoted-badge { color:#78efaa; font-size:9px; font-weight:800; }
 .promotion-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:10px; padding:10px 11px; border-top:1px solid rgba(145,157,194,.10); }
 .promotion-bar p { margin:0; color:var(--muted); font-size:10px; }
-.scene-bottom { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:12px; }
+.scene-bottom { display:grid; grid-template-columns:1fr; gap:12px; margin-top:12px; }
 .bottom-card { padding:14px; }
 .bottom-card h3 { margin:0 0 9px; font-size:12px; }
 .create-scene-options { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
