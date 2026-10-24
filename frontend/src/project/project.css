@@ -511,3 +511,22 @@ button.tree-row {
   font-size: 12px;
   margin-left: 4px;
 }
+.toolbar-icon-dropdown {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.toolbar-icon-dropdown .toolbar-icon-prefix {
+  position: absolute;
+  left: 8px;
+  pointer-events: none;
+  color: #94a3b8;
+  z-index: 2;
+  transition: color 0.15s ease;
+}
+.toolbar-icon-dropdown:hover .toolbar-icon-prefix {
+  color: #c4b5fd;
+}
+.toolbar-select.with-icon {
+  padding-left: 26px;
+}

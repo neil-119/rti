@@ -5,7 +5,6 @@
   import TakeRow from './TakeRow.svelte';
   import {
     state as projectState,
-    toggleContinuity,
     setTransition,
     promote,
     sceneFromScratch,
@@ -223,11 +222,6 @@
 
 <div class="scene-top">
   <div><h1>{currentScene?.name || 'Scene'} <span class="pill">In Progress</span></h1><div class="breadcrumbs"><span>Season {projectState.seasons[0]?.number || 1}</span><Icon name="chevron" size={12} /><span>Episode {projectState.episodes[0]?.number || 1}</span><Icon name="chevron" size={12} /><strong>{currentScene?.name || 'New Scene'}</strong></div></div>
-  <div class="scene-top-actions">
-    <span class="switch-wrap">Continue from previous scene <button class="switch {projectState.continueFromPrevious ? 'on' : ''}" onclick={toggleContinuity} aria-label="Continue from previous scene" aria-pressed={projectState.continueFromPrevious}><span></span></button></span>
-    <label class="switch-wrap">Transition <select class="transition-select" value={projectState.transition} onchange={(e) => setTransition((e.currentTarget as HTMLSelectElement).value)}>{#each transitions as t (t)}<option>{t}</option>{/each}</select></label>
-    <button class="button secondary" onclick={sceneFromScratch}>New Scene</button>
-  </div>
 </div>
 <Tabs active="scenes" />
 
@@ -314,6 +308,21 @@
               <option value="t2v">⚡ Fresh Scene (T2V)</option>
               <option value="continuation">🔄 Continue Previous (I2V)</option>
               <option value="reference">🎨 Reference Guided</option>
+            </select>
+          </div>
+
+          <!-- Scene Transition Selector with Icon -->
+          <div class="toolbar-dropdown-wrap toolbar-icon-dropdown" title="Scene Transition">
+            <Icon name="sequence" size={13} className="toolbar-icon-prefix" />
+            <select
+              class="toolbar-select with-icon"
+              value={projectState.transition}
+              onchange={(e) => setTransition((e.currentTarget as HTMLSelectElement).value)}
+              title="Scene Transition"
+            >
+              {#each transitions as t (t)}
+                <option value={t}>{t}</option>
+              {/each}
             </select>
           </div>
 
