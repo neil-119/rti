@@ -41,12 +41,12 @@
   {:else}
     {@const noEpisodes = state.episodes.length === 0}
     <div class="tree">
-      <button class="tree-row {state.currentState === 'season' ? 'active' : ''}" type="button" onclick={() => setState('season')}><Icon name="folder" size={14} /><span>{state.seasons[0]?.name || 'Season'}</span><button class="icon-button" style="margin-left:auto" aria-label="Create Season" type="button" onclick={(e) => { e.stopPropagation(); createSeason(); }}><Icon name="plus" size={14} /></button></button>
+      <div class="tree-row {state.currentState === 'season' ? 'active' : ''}"><span style="display:flex;align-items:center;gap:6px;flex:1;cursor:pointer" role="button" tabindex="0" onclick={() => setState('season')} onkeydown={(e) => { if (e.key === 'Enter') setState('season'); }}><Icon name="folder" size={14} /><span>{state.seasons[0]?.name || 'Season'}</span></span><button class="icon-button" style="margin-left:auto" aria-label="Create Season" type="button" onclick={createSeason}><Icon name="plus" size={14} /></button></div>
       <div class="tree-indent">
         {#if noEpisodes}
           <div class="tree-empty"><strong>No episodes yet</strong>Add the first episode.</div>
         {:else}
-          <button class="tree-row {state.currentState === 'pending' ? 'active' : ''}" type="button" onclick={() => setState('pending')}><Icon name="clapper" size={13} /><span>{state.episodes[0]?.name || 'Episode'}</span><span style="margin-left:auto"><Icon name="dots" size={13} /></span></button>
+          <div class="tree-row {state.currentState === 'pending' ? 'active' : ''}"><span style="display:flex;align-items:center;gap:6px;flex:1;cursor:pointer" role="button" tabindex="0" onclick={() => setState('pending')} onkeydown={(e) => { if (e.key === 'Enter') setState('pending'); }}><Icon name="clapper" size={13} /><span>{state.episodes[0]?.name || 'Episode'}</span></span><span style="margin-left:auto"><Icon name="dots" size={13} /></span></div>
           <div class="tree-indent">
             {#each sceneRows as row (row.id)}
               <button class="tree-row {row.active ? 'active' : ''}" type="button" onclick={() => void selectScene(row.id)}><Icon name="clapper" size={13} /><span>{row.label}</span></button>
