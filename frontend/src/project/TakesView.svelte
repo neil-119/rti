@@ -97,6 +97,23 @@
     return () => clearInterval(timer);
   });
 
+  const totalRunners = $derived(runners.length);
+  const onlineRunners = $derived(runners.filter((r) => r.status === "active").length);
+
+  const runnerOnlineText = $derived(
+    totalRunners === 0
+      ? "0 runners connected"
+      : `${onlineRunners}/${totalRunners} runners are online`
+  );
+
+  const runnerGuidanceText = $derived(
+    totalRunners === 0
+      ? "No runners are registered for this project. Launch the RTI Runner desktop app to connect a runner and install models."
+      : onlineRunners === 0
+        ? "Your registered runner is offline. Start the RTI Runner desktop app to bring your runner online."
+        : "Active runners do not have any verified SafeTensors models installed. Open the RTI Runner desktop app and install a model (such as MiniMax H3, Wan 2.1, or LTX Video) to begin generating takes."
+  );
+
   const installedModels = $derived.by(() => {
     const modelMap = new Map<string, { id: string; name: string; badge: string; quants: Map<string, string> }>();
 
@@ -217,242 +234,193 @@
 <div class="scene-layout" style="margin-top:12px">
   <section class="panel scene-form">
     <h2 style="font-size:14px;margin:0 0 12px">Scene Details</h2>
-    <div class="field"><label for="scene-name">Scene Name</label><input id="scene-name" value={currentScene?.name || ''} placeholder="Scene Name" /></div>
-    <div class="field"><label for="scene-description">Description</label><textarea id="scene-description" placeholder="Scene narrative and action description...">{currentScene?.description || ''}</textarea></div>
-    <div class="field"><label for="scene-mood">Mood</label><select id="scene-mood"><option value="">Select mood (optional)...</option><option>Somber, mysterious, vast</option><option>Tense and kinetic</option><option>Hopeful and intimate</option><option>Dramatic and suspenseful</option></select></div>
-    <div class="field"><label for="scene-visual-notes">Storyboard / Visual Notes</label><textarea id="scene-visual-notes" placeholder="Describe camera angles, framing, lighting, or visual notes..."></textarea></div>
     <div class="field">
-      <span class="scene-field-label">Scene creation model</span>
-      {#if !hasInstalledModels}
-        <div class="no-models-banner">
-          <div class="no-models-title">
-            <Icon name="alert" size={14} />
-            <span>No Models Installed on Runner</span>
-          </div>
-          <p>No model weights were detected on connected runners. Please open the <strong>RTI Runner desktop app</strong> and install a model to configure scene generation.</p>
-        </div>
-      {:else}
-        <select
-          id="scene-model-select"
-          class="gen-input"
-          value={projectState.takeGenSettings.modelId}
-          onchange={(e) => setTakeModel((e.currentTarget as HTMLSelectElement).value)}
-        >
-          {#each installedModels as m (m.id)}
-            <option value={m.id}>{m.name} ({m.badge})</option>
-          {/each}
-        </select>
-        <div class="model-readiness" style="margin-top:6px">
-          <span class="status-installed" style="color:var(--color-success,#4caf50);font-size:11px">● Installed on active runner</span>
-        </div>
-      {/if}
+      <label for="scene-name">Scene Name</label>
+      <input id="scene-name" value={currentScene?.name || ""} placeholder="Scene Name" />
     </div>
-    <div class="form-actions"><button class="button secondary small" onclick={prototype}>Cancel</button><button class="button primary small" onclick={() => showProjectToast('Scene saved', 'Scene details and continuity settings were saved.')}><Icon name="check" size={14} /> Save Scene</button></div>
+    <div class="field">
+      <label for="scene-description">Description</label>
+      <textarea id="scene-description" rows="3" placeholder="Scene narrative and action description...">{currentScene?.description || ""}</textarea>
+    </div>
+    <div class="field">
+      <label for="scene-mood">Mood</label>
+      <select id="scene-mood">
+        <option value="">Select mood (optional)...</option>
+        <option>Somber, mysterious, vast</option>
+        <option>Tense and kinetic</option>
+        <option>Hopeful and intimate</option>
+        <option>Dramatic and suspenseful</option>
+      </select>
+    </div>
+    <div class="form-actions">
+      <button class="button secondary small" onclick={prototype}>Cancel</button>
+      <button class="button primary small" onclick={() => showProjectToast("Scene saved", "Scene details were saved.")}>
+        <Icon name="check" size={14} /> Save Scene
+      </button>
+    </div>
   </section>
+
   <section class="panel takes-panel">
     <div class="takes-head">
       <div>
-        <h2>Takes for {currentScene?.name || 'Scene'}</h2>
+        <h2>Takes for {currentScene?.name || "Scene"}</h2>
         <span style="color:#747d96;font-size:10px">{projectState.takes.length} takes recorded</span>
       </div>
-      <button class="button secondary small" onclick={() => isGeneratorOpen = !isGeneratorOpen}>
-        <Icon name="magic" size={13} /> {isGeneratorOpen ? 'Collapse Controls' : 'Studio Generator'}
-      </button>
     </div>
 
-    {#if isGeneratorOpen}
-      <div class="take-generator-suite">
-        {#if !hasInstalledModels}
-          <div class="no-models-banner full-width">
-            <div class="no-models-title">
-              <Icon name="alert" size={16} />
-              <span>No Models Installed on Runners</span>
-            </div>
-            <p>Take generation requires model weights to be installed on an active runner. Please open the <strong>RTI Runner desktop app</strong> and install a model (such as MiniMax H3, Wan 2.1, or LTX Video) to begin generating takes.</p>
-          </div>
-        {/if}
-        <div class="gen-suite-top">
-          <span class="gen-suite-title"><Icon name="clapper" size={14} /> <strong>Take Generation Settings</strong></span>
-          <div class="quality-pills">
-            <button
-              class="quality-pill {projectState.takeGenSettings.quality === 'preview' ? 'active-preview' : ''}"
-              onclick={() => setTakeQuality('preview')}
-            >
-              ⚡ Preview (Fast / Low Quality)
-            </button>
-            <button
-              class="quality-pill {projectState.takeGenSettings.quality === 'production' ? 'active-prod' : ''}"
-              onclick={() => setTakeQuality('production')}
-            >
-              🎬 Production (High Quality)
-            </button>
-          </div>
+    {#if !hasInstalledModels}
+      <div class="no-models-banner full-width">
+        <div class="no-models-title">
+          <Icon name="alert" size={16} />
+          <span>No models available</span>
+          <span class="runner-count-badge">· {runnerOnlineText}</span>
         </div>
+        <p>{runnerGuidanceText}</p>
+      </div>
+    {/if}
 
-        <div class="intent-bar">
-          <span class="intent-title">Creative Intent:</span>
-          <div class="intent-pills">
-            <button
-              type="button"
-              class="intent-pill {projectState.takeGenSettings.intentMode === 't2v' ? 'active-intent' : ''}"
-              onclick={() => setTakeIntent('t2v')}
-            >
-              ⚡ Fresh Scene (T2V)
-            </button>
-            <button
-              type="button"
-              class="intent-pill {projectState.takeGenSettings.intentMode === 'continuation' ? 'active-intent' : ''}"
-              onclick={() => setTakeIntent('continuation')}
-            >
-              🔄 Continue Previous Scene (I2V)
-            </button>
-            <button
-              type="button"
-              class="intent-pill {projectState.takeGenSettings.intentMode === 'reference' ? 'active-intent' : ''}"
-              onclick={() => setTakeIntent('reference')}
-            >
-              🎨 Reference Guided
-            </button>
-          </div>
+    <!-- ChatGPT / Claude style unified prompt card -->
+    <div class="prompt-chat-card">
+      <textarea
+        class="prompt-chat-input"
+        rows="3"
+        placeholder="Describe camera action, character motion, lighting, and scene atmosphere..."
+        bind:value={customPrompt}
+      ></textarea>
+
+      {#if projectState.takeGenSettings.intentMode === "continuation"}
+        <div class="chat-intent-chip">
+          <Icon name="clapper" size={12} />
+          <span>Continuing from Scene {previousScene ? previousScene.number : 1}: {previousScene ? previousScene.name : "Sequence Start"} (Frame 0 anchor)</span>
         </div>
+      {:else if projectState.takeGenSettings.intentMode === "reference" && projectState.takeGenSettings.selectedReferenceAssetId}
+        <div class="chat-intent-chip">
+          <Icon name="image" size={12} />
+          <span>Reference guidance attached: {projectState.takeGenSettings.selectedReferenceAssetId}</span>
+        </div>
+      {/if}
 
-        {#if projectState.takeGenSettings.intentMode === 'continuation'}
-          <div class="continuation-card">
-            <div class="continuation-meta">
-              <span class="continuation-badge"><Icon name="clapper" size={12} /> Scene Continuation Active</span>
-              <span class="continuation-title">Continuing from Scene {previousScene ? previousScene.number : 1}: {previousScene ? previousScene.name : 'Sequence Start'}</span>
-              <p class="continuation-desc">
-                The final frame of Scene {previousScene ? previousScene.number : 1} is piped into the Candle DiT pipeline as frame 0 (t = 0). Motion evolves smoothly from the previous scene's composition.
-              </p>
-              <span class="model-auto-tag">
-                <Icon name="check" size={12} /> Auto-routed to <strong>{projectState.takeGenSettings.modelId.toUpperCase()}</strong> (First-Frame I2V conditioning)
-              </span>
-            </div>
-            {#if previousScene?.image}
-              <div class="continuation-thumb">
-                <img src={previousScene.image} alt="Scene start frame" />
-                <span class="thumb-tag">Frame 0 Anchor</span>
-              </div>
-            {/if}
-          </div>
-        {:else if projectState.takeGenSettings.intentMode === 'reference'}
-          <div class="reference-card">
-            <div class="ref-top">
-              <span class="continuation-badge">🎨 Visual Reference Conditioning</span>
-              <p class="ref-desc">Select an image from your model library / runner assets. The model conditions cross-attention on this anchor:</p>
-            </div>
-            <div class="ref-grid">
-              {#each localAssets as asset (asset.id)}
-                <button
-                  type="button"
-                  class="ref-item {projectState.takeGenSettings.selectedReferenceAssetId === asset.id ? 'selected' : ''}"
-                  onclick={() => setTakeReference(projectState.takeGenSettings.selectedReferenceAssetId === asset.id ? null : asset.id)}
-                >
-                  <img src={asset.image} alt={asset.name} />
-                  <div class="ref-item-info">
-                    <span class="name">{asset.name}</span>
-                    <span class="loc">{asset.location}</span>
-                  </div>
-                  {#if projectState.takeGenSettings.selectedReferenceAssetId === asset.id}
-                    <span class="ref-check"><Icon name="check" size={12} /></span>
-                  {/if}
-                </button>
-              {/each}
-            </div>
-          </div>
-        {/if}
-
-        <div class="gen-controls-grid">
-          <div class="gen-field">
-            <label for="gen-model">Model</label>
+      <!-- Bottom controls toolbar -->
+      <div class="prompt-chat-toolbar">
+        <div class="toolbar-left">
+          <!-- Creative Intent Selector -->
+          <div class="toolbar-dropdown-wrap">
             <select
-              id="gen-model"
-              class="gen-input"
+              class="toolbar-select"
+              value={projectState.takeGenSettings.intentMode}
+              onchange={(e) => setTakeIntent((e.currentTarget as HTMLSelectElement).value as any)}
+              title="Creative Intent"
+            >
+              <option value="t2v">⚡ Fresh Scene (T2V)</option>
+              <option value="continuation">🔄 Continue Previous (I2V)</option>
+              <option value="reference">🎨 Reference Guided</option>
+            </select>
+          </div>
+
+          <!-- Model Selector -->
+          <div class="toolbar-dropdown-wrap">
+            <select
+              class="toolbar-select"
               disabled={!hasInstalledModels}
               value={projectState.takeGenSettings.modelId}
               onchange={(e) => setTakeModel((e.currentTarget as HTMLSelectElement).value)}
+              title="Model"
             >
               {#if !hasInstalledModels}
                 <option value="">No models installed</option>
               {:else}
                 {#each installedModels as m (m.id)}
-                  <option value={m.id}>{m.name} ({m.badge})</option>
+                  <option value={m.id}>{m.name}</option>
                 {/each}
               {/if}
             </select>
           </div>
 
-          <div class="gen-field">
-            <label for="gen-quant">Quantization</label>
+          <!-- Quantization Selector -->
+          <div class="toolbar-dropdown-wrap">
             <select
-              id="gen-quant"
-              class="gen-input"
+              class="toolbar-select"
               disabled={!hasInstalledModels || availableQuants.length === 0}
               value={projectState.takeGenSettings.quant}
               onchange={(e) => setTakeQuant((e.currentTarget as HTMLSelectElement).value)}
+              title="Quantization"
             >
               {#if availableQuants.length === 0}
-                <option value="">No quants available</option>
+                <option value="">No quants</option>
               {:else}
                 {#each availableQuants as q (q.id)}
-                  <option value={q.id}>{q.label}</option>
+                  <option value={q.id}>{q.label.replace(" Quant", "")}</option>
                 {/each}
               {/if}
             </select>
           </div>
 
-          <div class="gen-field">
-            <label for="gen-duration">Duration</label>
-            <select
-              id="gen-duration"
-              class="gen-input"
-              value={projectState.takeGenSettings.duration}
-              onchange={(e) => setTakeDuration((e.currentTarget as HTMLSelectElement).value)}
+          <!-- Quality Toggle (Preview vs Studio) -->
+          <div class="quality-toggle-pill">
+            <button
+              type="button"
+              class="pill-btn {projectState.takeGenSettings.quality === 'preview' ? 'active' : ''}"
+              onclick={() => setTakeQuality("preview")}
+              title="Preview (Fast 4-step draft)"
             >
-              {#each durations as d (d.value)}
-                <option value={d.value}>{d.label}</option>
-              {/each}
-            </select>
+              ⚡ Preview
+            </button>
+            <button
+              type="button"
+              class="pill-btn {projectState.takeGenSettings.quality === 'production' ? 'active' : ''}"
+              onclick={() => setTakeQuality("production")}
+              title="Studio Quality (16-step full precision)"
+            >
+              🎬 Studio
+            </button>
           </div>
 
-          <div class="gen-field">
-            <label for="gen-res">Resolution</label>
+          <!-- Resolution Selector -->
+          <div class="toolbar-dropdown-wrap">
             <select
-              id="gen-res"
-              class="gen-input"
+              class="toolbar-select"
               value={projectState.takeGenSettings.res}
               onchange={(e) => setTakeRes((e.currentTarget as HTMLSelectElement).value)}
+              title="Resolution"
             >
               {#each resolutions as r (r.value)}
-                <option value={r.value}>{r.label}</option>
+                <option value={r.value}>{r.value}</option>
               {/each}
             </select>
           </div>
-        </div>
 
-        <div class="audio-control-bar">
-          <label class="audio-checkbox-wrap">
-            <input
-              type="checkbox"
-              id="gen-audio-toggle"
-              checked={projectState.takeGenSettings.audio}
-              onchange={(e) => setTakeAudio((e.currentTarget as HTMLInputElement).checked)}
-            />
-            <span class="audio-toggle-content">
-              <Icon name="audio" size={15} />
-              <span class="audio-toggle-title">Include Synchronized Audio</span>
-              <span class="audio-pill">32 kHz Stereo · BigVGAN v2</span>
-            </span>
-          </label>
+          <!-- Duration Selector -->
+          <div class="toolbar-dropdown-wrap">
+            <select
+              class="toolbar-select"
+              value={projectState.takeGenSettings.duration}
+              onchange={(e) => setTakeDuration((e.currentTarget as HTMLSelectElement).value)}
+              title="Duration"
+            >
+              {#each durations as d (d.value)}
+                <option value={d.value}>{d.label.split(" ")[0]}</option>
+              {/each}
+            </select>
+          </div>
+
+          <!-- Audio Toggle Button -->
+          <button
+            type="button"
+            class="toolbar-toggle-btn {projectState.takeGenSettings.audio ? 'active' : ''}"
+            onclick={() => setTakeAudio(!projectState.takeGenSettings.audio)}
+            title={projectState.takeGenSettings.audio ? "Audio enabled (BigVGAN v2)" : "Audio disabled (Video only)"}
+          >
+            <Icon name="audio" size={13} />
+            <span>{projectState.takeGenSettings.audio ? "Audio On" : "Muted"}</span>
+          </button>
 
           {#if projectState.takeGenSettings.audio}
-            <div class="gen-field audio-dur-field">
-              <label for="gen-audio-duration">Audio Length</label>
+            <div class="toolbar-dropdown-wrap">
               <select
-                id="gen-audio-duration"
-                class="gen-input"
+                class="toolbar-select"
                 value={projectState.takeGenSettings.audioDuration}
                 onchange={(e) => setTakeAudioDuration((e.currentTarget as HTMLSelectElement).value)}
+                title="Audio length"
               >
                 {#each audioDurations as ad (ad.value)}
                   <option value={ad.value}>{ad.label}</option>
@@ -462,44 +430,59 @@
           {/if}
         </div>
 
-        <div class="gen-field full-width">
-          <label for="gen-prompt">Generation Prompt (optional override)</label>
-          <textarea
-            id="gen-prompt"
-            class="gen-input"
-            rows="2"
-            placeholder={currentScene?.description || 'Cinematic shot prompt...'}
-            bind:value={customPrompt}
-          ></textarea>
+        <div class="toolbar-right">
+          <button
+            type="button"
+            class="button secondary small"
+            disabled={!hasInstalledModels}
+            onclick={handleQuickPreview}
+            title={hasInstalledModels ? "Quick draft preview" : "Install a model in the runner app first"}
+          >
+            ⚡ Preview
+          </button>
+          <button
+            type="button"
+            class="button primary small"
+            disabled={!hasInstalledModels}
+            onclick={handleFullProduction}
+            title={hasInstalledModels ? "Queue take with selected settings" : "Install a model in the runner app first"}
+          >
+            <Icon name="magic" size={14} /> Generate Take
+          </button>
         </div>
+      </div>
+    </div>
 
-        <div class="gen-footer">
-          <div class="mode-info">
-            {#if projectState.takeGenSettings.quality === 'preview'}
-              <span class="info-tag preview">⚡ 4 Sampling Steps · 360p Draft · Low compute overhead</span>
-            {:else}
-              <span class="info-tag prod">🎬 16 Sampling Steps · {projectState.takeGenSettings.res} · {projectState.takeGenSettings.quant.toUpperCase()} · Full precision neural video</span>
-            {/if}
-            {#if projectState.takeGenSettings.audio}
-              <span class="info-tag audio-tag">🎵 Synchronized Audio Active ({projectState.takeGenSettings.audioDuration === 'match' ? 'Match Video' : projectState.takeGenSettings.audioDuration})</span>
-            {:else}
-              <span class="info-tag muted">🔇 Video Only (No Audio)</span>
-            {/if}
-          </div>
-          <div class="gen-btns">
-            <button class="button secondary small" disabled={!hasInstalledModels} onclick={handleQuickPreview} title={hasInstalledModels ? "Generate a rapid preview draft" : "Please install a model on the runner app first"}>
-              ⚡ Quick Preview
+    <!-- Reference Picker Drawer when intentMode === "reference" -->
+    {#if projectState.takeGenSettings.intentMode === "reference"}
+      <div class="reference-card" style="margin-bottom: 16px;">
+        <div class="ref-top">
+          <span class="continuation-badge">🎨 Visual Reference Conditioning</span>
+          <p class="ref-desc">Select an image to condition the neural diffusion cross-attention:</p>
+        </div>
+        <div class="ref-grid">
+          {#each localAssets as asset (asset.id)}
+            <button
+              type="button"
+              class="ref-item {projectState.takeGenSettings.selectedReferenceAssetId === asset.id ? 'selected' : ''}"
+              onclick={() => setTakeReference(projectState.takeGenSettings.selectedReferenceAssetId === asset.id ? null : asset.id)}
+            >
+              <img src={asset.image} alt={asset.name} />
+              <div class="ref-item-info">
+                <span class="name">{asset.name}</span>
+                <span class="loc">{asset.location}</span>
+              </div>
+              {#if projectState.takeGenSettings.selectedReferenceAssetId === asset.id}
+                <span class="ref-check"><Icon name="check" size={12} /></span>
+              {/if}
             </button>
-            <button class="button primary small" disabled={!hasInstalledModels} onclick={handleFullProduction} title={hasInstalledModels ? "Queue take with selected settings" : "Please install a model on the runner app first"}>
-              <Icon name="magic" size={14} /> Generate Take
-            </button>
-          </div>
+          {/each}
         </div>
       </div>
     {/if}
 
     <div class="take-list">{#each projectState.takes as take (take.id)}<TakeRow {take} />{/each}</div>
-    <div class="promotion-bar"><p>{projectState.promotedTake ? `Take ${projectState.promotedTake} is currently promoted for this scene.` : 'No take promoted yet.'}</p><div><button class="button primary small" onclick={promote}><Icon name="check" size={14} /> Promote Selected</button></div></div>
+    <div class="promotion-bar"><p>{projectState.promotedTake ? `Take ${projectState.promotedTake} is currently promoted for this scene.` : "No take promoted yet."}</p><div><button class="button primary small" onclick={promote}><Icon name="check" size={14} /> Promote Selected</button></div></div>
   </section>
 </div>
 <div class="scene-bottom">
@@ -518,287 +501,6 @@
 </div>
 
 <style>
-  .take-generator-suite {
-    background: rgba(15, 23, 42, 0.7);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 8px;
-    padding: 12px;
-    margin-bottom: 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .gen-suite-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    padding-bottom: 8px;
-  }
-  .gen-suite-title {
-    font-size: 12px;
-    color: #e2e8f0;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .quality-pills {
-    display: flex;
-    gap: 6px;
-  }
-  .quality-pill {
-    font-size: 10.5px;
-    font-weight: 600;
-    padding: 4px 10px;
-    border-radius: 5px;
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    color: #94a3b8;
-    cursor: pointer;
-    transition: all 0.15s ease;
-  }
-  .quality-pill:hover {
-    background: rgba(255, 255, 255, 0.1);
-    color: #f8fafc;
-  }
-  .quality-pill.active-preview {
-    background: rgba(56, 189, 248, 0.2);
-    border-color: #38bdf8;
-    color: #38bdf8;
-    box-shadow: 0 0 10px rgba(56, 189, 248, 0.2);
-  }
-  .quality-pill.active-prod {
-    background: rgba(168, 85, 247, 0.2);
-    border-color: #c084fc;
-    color: #c084fc;
-    box-shadow: 0 0 10px rgba(168, 85, 247, 0.2);
-  }
-  .gen-controls-grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 10px;
-  }
-  .gen-field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .gen-field.full-width {
-    width: 100%;
-  }
-  .gen-field label {
-    font-size: 10.5px;
-    color: #94a3b8;
-    font-weight: 600;
-  }
-  .gen-input {
-    background: #090d16;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 6px;
-    padding: 6px 8px;
-    font-size: 11.5px;
-    color: #f1f5f9;
-  }
-  .gen-input:focus {
-    outline: none;
-    border-color: #38bdf8;
-  }
-  .audio-control-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    padding: 10px 12px;
-    background: rgba(30, 41, 59, 0.4);
-    border: 1px solid rgba(56, 189, 248, 0.2);
-    border-radius: 8px;
-    flex-wrap: wrap;
-  }
-  .audio-checkbox-wrap {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    cursor: pointer;
-    user-select: none;
-  }
-  .audio-checkbox-wrap input[type="checkbox"] {
-    width: 16px;
-    height: 16px;
-    accent-color: #38bdf8;
-    cursor: pointer;
-  }
-  .audio-toggle-content {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    color: #f1f5f9;
-    font-size: 12px;
-  }
-  .audio-toggle-title {
-    font-weight: 600;
-  }
-  .audio-pill {
-    font-size: 10px;
-    background: rgba(56, 189, 248, 0.15);
-    color: #38bdf8;
-    padding: 2px 6px;
-    border-radius: 4px;
-    border: 1px solid rgba(56, 189, 248, 0.3);
-  }
-  .audio-dur-field {
-    min-width: 180px;
-  }
-  .info-tag.audio-tag {
-    color: #34d399;
-    background: rgba(52, 211, 153, 0.1);
-    padding: 2px 6px;
-    border-radius: 4px;
-    border: 1px solid rgba(52, 211, 153, 0.2);
-  }
-  .info-tag.muted {
-    color: #94a3b8;
-    background: rgba(148, 163, 184, 0.1);
-    padding: 2px 6px;
-    border-radius: 4px;
-  }
-  .gen-footer {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding-top: 4px;
-    flex-wrap: wrap;
-  }
-  .mode-info {
-    font-size: 10.5px;
-  }
-  .info-tag.preview {
-    color: #38bdf8;
-    background: rgba(56, 189, 248, 0.1);
-    padding: 2px 6px;
-    border-radius: 4px;
-  }
-  .info-tag.prod {
-    color: #c084fc;
-    background: rgba(168, 85, 247, 0.1);
-    padding: 2px 6px;
-    border-radius: 4px;
-  }
-  .gen-btns {
-    display: flex;
-    gap: 8px;
-  }
-  .intent-bar {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 8px 10px;
-    background: rgba(0, 0, 0, 0.35);
-    border-radius: 6px;
-    border: 1px solid rgba(255, 255, 255, 0.05);
-  }
-  .intent-title {
-    font-size: 11px;
-    font-weight: 600;
-    color: #94a3b8;
-    white-space: nowrap;
-  }
-  .intent-pills {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-  .intent-pill {
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: #cbd5e1;
-    font-size: 10.5px;
-    padding: 4px 10px;
-    border-radius: 4px;
-    cursor: pointer;
-    transition: all 0.15s ease;
-  }
-  .intent-pill:hover {
-    background: rgba(255, 255, 255, 0.1);
-    color: #f8fafc;
-  }
-  .intent-pill.active-intent {
-    background: rgba(56, 189, 248, 0.2);
-    border-color: #38bdf8;
-    color: #38bdf8;
-    font-weight: 600;
-  }
-  .continuation-card {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 14px;
-    background: linear-gradient(135deg, rgba(30, 41, 59, 0.7), rgba(15, 23, 42, 0.8));
-    border: 1px solid rgba(56, 189, 248, 0.3);
-    border-radius: 6px;
-    padding: 10px 12px;
-  }
-  .continuation-meta {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .continuation-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 9.5px;
-    text-transform: uppercase;
-    font-weight: 700;
-    color: #38bdf8;
-    letter-spacing: 0.5px;
-  }
-  .continuation-title {
-    font-size: 12px;
-    font-weight: 600;
-    color: #f1f5f9;
-  }
-  .continuation-desc {
-    font-size: 10.5px;
-    color: #94a3b8;
-    margin: 2px 0 0;
-    line-height: 1.4;
-  }
-  .model-auto-tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 10px;
-    color: #4ade80;
-    margin-top: 2px;
-  }
-  .continuation-thumb {
-    position: relative;
-    width: 80px;
-    height: 50px;
-    border-radius: 4px;
-    overflow: hidden;
-    border: 1px solid rgba(56, 189, 248, 0.4);
-    flex-shrink: 0;
-  }
-  .continuation-thumb img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-  }
-  .thumb-tag {
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    background: rgba(0, 0, 0, 0.75);
-    color: #38bdf8;
-    font-size: 8px;
-    text-align: center;
-    padding: 1px 0;
-  }
   .reference-card {
     background: rgba(15, 23, 42, 0.85);
     border: 1px solid rgba(168, 85, 247, 0.3);
@@ -808,10 +510,25 @@
     flex-direction: column;
     gap: 8px;
   }
+  .ref-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .continuation-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 9.5px;
+    text-transform: uppercase;
+    font-weight: 700;
+    color: #c084fc;
+    letter-spacing: 0.5px;
+  }
   .ref-desc {
     font-size: 10.5px;
     color: #94a3b8;
-    margin: 2px 0 0;
+    margin: 0;
   }
   .ref-grid {
     display: grid;

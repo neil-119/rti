@@ -367,3 +367,147 @@ button.project-link,
 button.tree-row {
   border: none;
 }
+
+/* ChatGPT / Claude style unified prompt card */
+.prompt-chat-card {
+  position: relative;
+  background: rgba(14, 20, 36, 0.85);
+  border: 1px solid rgba(140, 77, 255, 0.28);
+  border-radius: 14px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 20px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.prompt-chat-card:focus-within {
+  border-color: rgba(168, 85, 247, 0.6);
+  box-shadow: 0 8px 32px rgba(140, 77, 255, 0.15), 0 0 0 1px rgba(168, 85, 247, 0.3);
+}
+.prompt-chat-input {
+  width: 100%;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #f1f5f9;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  padding: 16px 18px 12px;
+  resize: vertical;
+  min-height: 74px;
+  box-sizing: border-box;
+}
+.prompt-chat-input::placeholder {
+  color: #64748b;
+}
+.prompt-chat-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  flex-wrap: wrap;
+  background: rgba(9, 13, 24, 0.45);
+  border-bottom-left-radius: 13px;
+  border-bottom-right-radius: 13px;
+}
+.toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1 1 auto;
+}
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.toolbar-select {
+  background: rgba(22, 29, 49, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 5px 8px;
+  border-radius: 8px;
+  outline: none;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  max-width: 180px;
+}
+.toolbar-select:hover:not(:disabled) {
+  border-color: rgba(140, 77, 255, 0.5);
+  color: #ffffff;
+}
+.toolbar-select:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.quality-toggle-pill {
+  display: inline-flex;
+  background: rgba(18, 24, 40, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+.pill-btn {
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.pill-btn:hover {
+  color: #ffffff;
+}
+.pill-btn.active {
+  background: linear-gradient(135deg, rgba(140, 77, 255, 0.35), rgba(99, 102, 241, 0.35));
+  color: #f1f5f9;
+  border: 1px solid rgba(168, 85, 247, 0.4);
+}
+.toolbar-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgba(22, 29, 49, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 5px 9px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.toolbar-toggle-btn.active {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(59, 130, 246, 0.45);
+  color: #93c5fd;
+}
+.chat-intent-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  margin: 0 14px 8px;
+  background: rgba(140, 77, 255, 0.12);
+  border: 1px solid rgba(140, 77, 255, 0.25);
+  border-radius: 6px;
+  font-size: 11px;
+  color: #c4b5fd;
+}
+.runner-count-badge {
+  font-weight: 500;
+  color: #fca5a5;
+  font-size: 12px;
+  margin-left: 4px;
+}
