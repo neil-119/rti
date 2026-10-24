@@ -457,11 +457,23 @@ async fn bootstrap_session(
         Some(id) => id,
         None => {
             // Register new Runner
+            let store = crate::model_store::ModelStore::new(crate::model_store::ModelStore::default_dir());
+            let manifests = store.discover_installed_models();
+            let inventory_items: Vec<serde_json::Value> = manifests.iter().map(|m| {
+                let quants: Vec<String> = m.available_quants.iter().map(|q| q.quant_id.clone()).collect();
+                serde_json::json!({
+                    "model_id": m.model_id,
+                    "state": "installed",
+                    "compatibility_state": "compatible",
+                    "quants": quants,
+                })
+            }).collect();
+
             let register_url = format!("{}/runners/register", config.backend_url.as_str().trim_end_matches('/'));
             let register_resp = client.post(&register_url)
                 .header("Authorization", format!("Bearer {}", token))
                 .header("x-rti-tenant-id", &tenant_id)
-                .json(&serde_json::json!({ "name": runner_name }))
+                .json(&serde_json::json!({ "name": runner_name, "inventory": inventory_items }))
                 .send().await.map_err(|e| e.to_string())?;
 
             if !register_resp.status().is_success() {
@@ -471,6 +483,28 @@ async fn bootstrap_session(
             register_data.runner.id
         }
     };
+
+    // Synchronize installed model inventory with backend
+    {
+        let store = crate::model_store::ModelStore::new(crate::model_store::ModelStore::default_dir());
+        let manifests = store.discover_installed_models();
+        let inventory_items: Vec<serde_json::Value> = manifests.iter().map(|m| {
+            let quants: Vec<String> = m.available_quants.iter().map(|q| q.quant_id.clone()).collect();
+            serde_json::json!({
+                "model_id": m.model_id,
+                "state": "installed",
+                "compatibility_state": "compatible",
+                "quants": quants,
+            })
+        }).collect();
+
+        let patch_url = format!("{}/runners/{}", config.backend_url.as_str().trim_end_matches('/'), runner_id);
+        let _ = client.patch(&patch_url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("x-rti-tenant-id", &tenant_id)
+            .json(&serde_json::json!({ "inventory": inventory_items }))
+            .send().await;
+    }
 
     // Session epoch transaction guard: execute persistence and memory update under the lifecycle lock
     let state_guard = state.clone();

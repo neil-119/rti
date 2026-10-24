@@ -121,22 +121,24 @@ mod tests {
         let scorer = SchedulingScorer::default();
         let now = Utc::now();
 
-        let mut r1 = Runner::new("tenant-1", "user-1", RunnerRegister { name: "r1".into() });
+        let mut r1 = Runner::new("tenant-1", "user-1", RunnerRegister { name: "r1".into(), inventory: None });
         r1.last_seen_at = now;
         r1.inventory.push(RunnerModelInventory {
             model_id: "wan-2.1".into(),
             state: InventoryState::Installed,
             compatibility_state: "ok".into(),
             diagnostic_code: None,
+            quants: Vec::new(),
         });
 
-        let mut r2 = Runner::new("tenant-1", "user-1", RunnerRegister { name: "r2".into() });
+        let mut r2 = Runner::new("tenant-1", "user-1", RunnerRegister { name: "r2".into(), inventory: None });
         r2.last_seen_at = now;
         r2.inventory.push(RunnerModelInventory {
             model_id: "wan-2.1".into(),
             state: InventoryState::Installed,
             compatibility_state: "ok".into(),
             diagnostic_code: None,
+            quants: Vec::new(),
         });
 
         let mut warm = HashMap::new();
@@ -162,22 +164,24 @@ mod tests {
         let scorer = SchedulingScorer::default();
         let now = Utc::now();
 
-        let mut r_stale = Runner::new("tenant-1", "user-1", RunnerRegister { name: "stale".into() });
+        let mut r_stale = Runner::new("tenant-1", "user-1", RunnerRegister { name: "stale".into(), inventory: None });
         r_stale.last_seen_at = now - Duration::seconds(60); // Heartbeat timed out
         r_stale.inventory.push(RunnerModelInventory {
             model_id: "wan-2.1".into(),
             state: InventoryState::Installed,
             compatibility_state: "ok".into(),
             diagnostic_code: None,
+            quants: Vec::new(),
         });
 
-        let mut r_uninstalled = Runner::new("tenant-1", "user-1", RunnerRegister { name: "uninstalled".into() });
+        let mut r_uninstalled = Runner::new("tenant-1", "user-1", RunnerRegister { name: "uninstalled".into(), inventory: None });
         r_uninstalled.last_seen_at = now;
         r_uninstalled.inventory.push(RunnerModelInventory {
             model_id: "wan-2.1".into(),
             state: InventoryState::Available, // Available but not Installed!
             compatibility_state: "ok".into(),
             diagnostic_code: None,
+            quants: Vec::new(),
         });
 
         let warm = HashMap::new();

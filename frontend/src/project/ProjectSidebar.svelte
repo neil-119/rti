@@ -1,7 +1,7 @@
 <script lang="ts">
   import Icon from '$lib/components/Icon.svelte';
   import { resolve } from '$app/paths';
-  import { createEpisode, createSeason, state, selectScene, sceneFromScratch } from './state.svelte.ts';
+  import { createEpisode, createSeason, state, selectScene, sceneFromScratch, setState } from './state.svelte.ts';
 
   const status = $derived(
     state.seasons.length === 0
@@ -41,12 +41,12 @@
   {:else}
     {@const noEpisodes = state.episodes.length === 0}
     <div class="tree">
-      <div class="tree-row {noEpisodes ? 'active' : ''}"><Icon name="folder" size={14} /><span>{state.seasons[0]?.name || 'Season'}</span><span style="margin-left:auto"><Icon name="plus" size={14} /></span></div>
+      <button class="tree-row {state.currentState === 'season' ? 'active' : ''}" type="button" onclick={() => setState('season')}><Icon name="folder" size={14} /><span>{state.seasons[0]?.name || 'Season'}</span><button class="icon-button" style="margin-left:auto" aria-label="Create Season" type="button" onclick={(e) => { e.stopPropagation(); createSeason(); }}><Icon name="plus" size={14} /></button></button>
       <div class="tree-indent">
         {#if noEpisodes}
           <div class="tree-empty"><strong>No episodes yet</strong>Add the first episode.</div>
         {:else}
-          <div class="tree-row {state.currentState === 'pending' ? 'active' : ''}"><Icon name="clapper" size={13} /><span>{state.episodes[0]?.name || 'Episode'}</span><span style="margin-left:auto"><Icon name="dots" size={13} /></span></div>
+          <button class="tree-row {state.currentState === 'pending' ? 'active' : ''}" type="button" onclick={() => setState('pending')}><Icon name="clapper" size={13} /><span>{state.episodes[0]?.name || 'Episode'}</span><span style="margin-left:auto"><Icon name="dots" size={13} /></span></button>
           <div class="tree-indent">
             {#each sceneRows as row (row.id)}
               <button class="tree-row {row.active ? 'active' : ''}" type="button" onclick={() => void selectScene(row.id)}><Icon name="clapper" size={13} /><span>{row.label}</span></button>

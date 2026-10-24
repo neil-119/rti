@@ -24,6 +24,7 @@
     getPreviousScene,
   } from './state.svelte.ts';
   import { localAssets } from './data.ts';
+  import { createRtiApiClient, type Runner } from '$lib/api/rti';
   import { showProjectToast } from './toasts.svelte.ts';
 
   const transitions = ['Cut', 'Cross dissolve', 'Match cut', 'Fade to black', 'AI smooth bridge'];
@@ -46,17 +47,131 @@
     { label: '720p (HD 1280x720)', value: '720p' },
     { label: '1080p (FHD 1920x1080)', value: '1080p' },
   ];
-  const models = [
-    { id: 'wan-2.1', name: 'Wan 2.1 Video (1.3B)', badge: '⚡ I2V · 🎨 Refs · FP16' },
-    { id: 'ltx-video', name: 'LTX Video (2B)', badge: '⚡ I2V · 🎨 Refs · BF16' },
-    { id: 'minimax-h3', name: 'MiniMax H3 (Hailuo 3)', badge: '⚡ I2V · INT8' },
-  ];
-  const quants = [
-    { id: 'int8', label: 'INT8 Quant (Optimal VRAM)' },
-    { id: 'fp8', label: 'FP8 Quant (Fast Tensor Core)' },
-    { id: 'fp16', label: 'FP16 (High Precision)' },
-    { id: 'bf16', label: 'BF16 (Bfloat16 Native)' },
-  ];
+  interface InstalledModelOption {
+    id: string;
+    name: string;
+    badge: string;
+    quants: { id: string; label: string }[];
+  }
+
+  const KNOWN_MODELS: Record<string, { name: string; badge: string; defaultQuants: { id: string; label: string }[] }> = {
+    'minimax-h3': {
+      name: 'MiniMax H3 (Hailuo 3)',
+      badge: '⚡ I2V · INT8',
+      defaultQuants: [{ id: 'int8', label: 'INT8 Quant (Optimal VRAM)' }],
+    },
+    'wan-2.1': {
+      name: 'Wan 2.1 Video (1.3B)',
+      badge: '⚡ I2V · 🎨 Refs · FP16',
+      defaultQuants: [{ id: 'fp16', label: 'FP16 (High Precision)' }],
+    },
+    'ltx-video': {
+      name: 'LTX Video (2B)',
+      badge: '⚡ I2V · 🎨 Refs · BF16',
+      defaultQuants: [{ id: 'bf16', label: 'BF16 (Bfloat16 Native)' }],
+    },
+  };
+
+  const QUANT_LABELS: Record<string, string> = {
+    'int8': 'INT8 Quant (Optimal VRAM)',
+    'fp8': 'FP8 Quant (Fast Tensor Core)',
+    'fp16': 'FP16 (High Precision)',
+    'bf16': 'BF16 (Bfloat16 Native)',
+    'int4': 'INT4 Quant (Ultra-Low VRAM)',
+  };
+
+  let runners = $state<Runner[]>([]);
+
+  async function loadRunners() {
+    try {
+      const api = createRtiApiClient();
+      runners = await api.listRunners();
+    } catch {
+      runners = [];
+    }
+  }
+
+  $effect(() => {
+    loadRunners();
+    const timer = setInterval(loadRunners, 4000);
+    return () => clearInterval(timer);
+  });
+
+  const installedModels = $derived.by(() => {
+    const modelMap = new Map<string, { id: string; name: string; badge: string; quants: Map<string, string> }>();
+
+    for (const r of runners) {
+      if (!Array.isArray(r.inventory)) continue;
+      for (const item of r.inventory as any[]) {
+        if (!item || !item.model_id) continue;
+        const stateStr = String(item.state || '').toLowerCase();
+        if (stateStr === 'installed' || stateStr === 'available') {
+          const mId = String(item.model_id).toLowerCase();
+          const meta = KNOWN_MODELS[mId] || {
+            name: item.model_id,
+            badge: 'Runner Model',
+            defaultQuants: [{ id: 'default', label: 'Default Quantization' }],
+          };
+
+          if (!modelMap.has(mId)) {
+            modelMap.set(mId, {
+              id: mId,
+              name: meta.name,
+              badge: meta.badge,
+              quants: new Map(),
+            });
+          }
+
+          const entry = modelMap.get(mId)!;
+          if (Array.isArray(item.quants) && item.quants.length > 0) {
+            for (const q of item.quants) {
+              const qStr = String(q).toLowerCase();
+              entry.quants.set(qStr, QUANT_LABELS[qStr] || qStr.toUpperCase());
+            }
+          } else {
+            for (const dq of meta.defaultQuants) {
+              entry.quants.set(dq.id, dq.label);
+            }
+          }
+        }
+      }
+    }
+
+    return Array.from(modelMap.values()).map(m => ({
+      id: m.id,
+      name: m.name,
+      badge: m.badge,
+      quants: Array.from(m.quants.entries()).map(([id, label]) => ({ id, label })),
+    }));
+  });
+
+  const hasInstalledModels = $derived(installedModels.length > 0);
+
+  $effect(() => {
+    if (installedModels.length > 0) {
+      const currentModelId = projectState.takeGenSettings.modelId;
+      const found = installedModels.find(m => m.id === currentModelId);
+      if (!found) {
+        setTakeModel(installedModels[0].id);
+      }
+    }
+  });
+
+  const availableQuants = $derived.by(() => {
+    if (installedModels.length === 0) return [];
+    const currentModelId = projectState.takeGenSettings.modelId;
+    const model = installedModels.find(m => m.id === currentModelId) || installedModels[0];
+    return model?.quants || [];
+  });
+
+  $effect(() => {
+    if (availableQuants.length > 0) {
+      const currentQuant = projectState.takeGenSettings.quant;
+      if (!availableQuants.some(q => q.id === currentQuant)) {
+        setTakeQuant(availableQuants[0].id);
+      }
+    }
+  });
 
   const currentScene = $derived(
     projectState.scenes.find((scene) => scene.id === projectState.selectedSceneId) ?? projectState.scenes[0],
@@ -98,18 +213,40 @@
   </div>
 </div>
 <Tabs active="scenes" />
-<div class="model-banner">
-  <div><strong>Active Model Architecture</strong><p>Video generation executes on connected runners using verified SafeTensors weights.</p></div>
-  <ModelPicker id="takes" kind="video" label="Generation model" />
-</div>
+
 <div class="scene-layout" style="margin-top:12px">
   <section class="panel scene-form">
     <h2 style="font-size:14px;margin:0 0 12px">Scene Details</h2>
-    <div class="field"><label for="scene-name">Scene Name</label><input id="scene-name" value={currentScene?.name || ''} /></div>
-    <div class="field"><label for="scene-description">Description</label><textarea id="scene-description">{currentScene?.description || ''}</textarea></div>
-    <div class="field"><label for="scene-mood">Mood</label><select id="scene-mood"><option>Somber, mysterious, vast</option><option>Tense and kinetic</option><option>Hopeful and intimate</option></select></div>
-    <div class="field"><label for="scene-visual-notes">Storyboard / Visual Notes</label><textarea id="scene-visual-notes">Wide establishing shot of the observatory ruins. Followed by a medium two-shot as they enter. Cool blue dusk light, drifting dust, ancient scale.</textarea></div>
-    <div class="field"><span class="scene-field-label">Scene creation model</span><ModelPicker id="sceneCreate" kind="video" label="Model" /></div>
+    <div class="field"><label for="scene-name">Scene Name</label><input id="scene-name" value={currentScene?.name || ''} placeholder="Scene Name" /></div>
+    <div class="field"><label for="scene-description">Description</label><textarea id="scene-description" placeholder="Scene narrative and action description...">{currentScene?.description || ''}</textarea></div>
+    <div class="field"><label for="scene-mood">Mood</label><select id="scene-mood"><option value="">Select mood (optional)...</option><option>Somber, mysterious, vast</option><option>Tense and kinetic</option><option>Hopeful and intimate</option><option>Dramatic and suspenseful</option></select></div>
+    <div class="field"><label for="scene-visual-notes">Storyboard / Visual Notes</label><textarea id="scene-visual-notes" placeholder="Describe camera angles, framing, lighting, or visual notes..."></textarea></div>
+    <div class="field">
+      <span class="scene-field-label">Scene creation model</span>
+      {#if !hasInstalledModels}
+        <div class="no-models-banner">
+          <div class="no-models-title">
+            <Icon name="alert" size={14} />
+            <span>No Models Installed on Runner</span>
+          </div>
+          <p>No model weights were detected on connected runners. Please open the <strong>RTI Runner desktop app</strong> and install a model to configure scene generation.</p>
+        </div>
+      {:else}
+        <select
+          id="scene-model-select"
+          class="gen-input"
+          value={projectState.takeGenSettings.modelId}
+          onchange={(e) => setTakeModel((e.currentTarget as HTMLSelectElement).value)}
+        >
+          {#each installedModels as m (m.id)}
+            <option value={m.id}>{m.name} ({m.badge})</option>
+          {/each}
+        </select>
+        <div class="model-readiness" style="margin-top:6px">
+          <span class="status-installed" style="color:var(--color-success,#4caf50);font-size:11px">● Installed on active runner</span>
+        </div>
+      {/if}
+    </div>
     <div class="form-actions"><button class="button secondary small" onclick={prototype}>Cancel</button><button class="button primary small" onclick={() => showProjectToast('Scene saved', 'Scene details and continuity settings were saved.')}><Icon name="check" size={14} /> Save Scene</button></div>
   </section>
   <section class="panel takes-panel">
@@ -125,6 +262,15 @@
 
     {#if isGeneratorOpen}
       <div class="take-generator-suite">
+        {#if !hasInstalledModels}
+          <div class="no-models-banner full-width">
+            <div class="no-models-title">
+              <Icon name="alert" size={16} />
+              <span>No Models Installed on Runners</span>
+            </div>
+            <p>Take generation requires model weights to be installed on an active runner. Please open the <strong>RTI Runner desktop app</strong> and install a model (such as MiniMax H3, Wan 2.1, or LTX Video) to begin generating takes.</p>
+          </div>
+        {/if}
         <div class="gen-suite-top">
           <span class="gen-suite-title"><Icon name="clapper" size={14} /> <strong>Take Generation Settings</strong></span>
           <div class="quality-pills">
@@ -222,12 +368,17 @@
             <select
               id="gen-model"
               class="gen-input"
+              disabled={!hasInstalledModels}
               value={projectState.takeGenSettings.modelId}
               onchange={(e) => setTakeModel((e.currentTarget as HTMLSelectElement).value)}
             >
-              {#each models as m (m.id)}
-                <option value={m.id}>{m.name} ({m.badge})</option>
-              {/each}
+              {#if !hasInstalledModels}
+                <option value="">No models installed</option>
+              {:else}
+                {#each installedModels as m (m.id)}
+                  <option value={m.id}>{m.name} ({m.badge})</option>
+                {/each}
+              {/if}
             </select>
           </div>
 
@@ -236,12 +387,17 @@
             <select
               id="gen-quant"
               class="gen-input"
+              disabled={!hasInstalledModels || availableQuants.length === 0}
               value={projectState.takeGenSettings.quant}
               onchange={(e) => setTakeQuant((e.currentTarget as HTMLSelectElement).value)}
             >
-              {#each quants as q (q.id)}
-                <option value={q.id}>{q.label}</option>
-              {/each}
+              {#if availableQuants.length === 0}
+                <option value="">No quants available</option>
+              {:else}
+                {#each availableQuants as q (q.id)}
+                  <option value={q.id}>{q.label}</option>
+                {/each}
+              {/if}
             </select>
           </div>
 
@@ -331,10 +487,10 @@
             {/if}
           </div>
           <div class="gen-btns">
-            <button class="button secondary small" onclick={handleQuickPreview} title="Generate a rapid preview draft">
+            <button class="button secondary small" disabled={!hasInstalledModels} onclick={handleQuickPreview} title={hasInstalledModels ? "Generate a rapid preview draft" : "Please install a model on the runner app first"}>
               ⚡ Quick Preview
             </button>
-            <button class="button primary small" onclick={handleFullProduction} title="Queue take with selected settings">
+            <button class="button primary small" disabled={!hasInstalledModels} onclick={handleFullProduction} title={hasInstalledModels ? "Queue take with selected settings" : "Please install a model on the runner app first"}>
               <Icon name="magic" size={14} /> Generate Take
             </button>
           </div>

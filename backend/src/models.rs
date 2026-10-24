@@ -461,6 +461,8 @@ pub struct RunnerModelInventory {
     pub state: InventoryState,
     pub compatibility_state: String,
     pub diagnostic_code: Option<String>,
+    #[serde(default)]
+    pub quants: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -532,6 +534,8 @@ pub fn default_runner_capacity() -> u32 {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunnerRegister {
     pub name: String,
+    #[serde(default)]
+    pub inventory: Option<Vec<RunnerModelInventory>>,
 }
 
 impl Runner {
@@ -543,7 +547,7 @@ impl Runner {
             firebase_uid: firebase_uid.to_string(),
             name: dto.name,
             status: RunnerStatus::Active,
-            inventory: Vec::new(),
+            inventory: dto.inventory.unwrap_or_default(),
             last_seen_at: ts,
             created_at: ts,
             capacity: 1,
@@ -1193,7 +1197,7 @@ mod tests {
 
     #[test]
     fn test_runner_inventory_validation() {
-        let runner = Runner::new("tenant1", "test-user", RunnerRegister { name: "r1".into() });
+        let runner = Runner::new("tenant1", "test-user", RunnerRegister { name: "r1".into(), inventory: None });
 
         let invalid_id = RunnerUpdate {
             name: None,
@@ -1203,6 +1207,7 @@ mod tests {
                 state: InventoryState::Installed,
                 compatibility_state: "ok".into(),
                 diagnostic_code: None,
+                quants: Vec::new(),
             }]),
         };
         assert!(apply_runner(runner.clone(), invalid_id).is_err());
@@ -1214,6 +1219,7 @@ mod tests {
                 state: InventoryState::Installed,
                 compatibility_state: "ok".into(),
                 diagnostic_code: None,
+                quants: Vec::new(),
             });
         }
         let huge_update = RunnerUpdate {
@@ -1231,6 +1237,7 @@ mod tests {
                 state: InventoryState::Installed,
                 compatibility_state: "ok".into(),
                 diagnostic_code: None,
+                quants: Vec::new(),
             }]),
         };
         let updated = apply_runner(runner, valid_update).unwrap();

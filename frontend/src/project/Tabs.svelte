@@ -10,7 +10,7 @@
 
   function onTab(tab: string): void {
     if (tab === 'seasons') setState(state.currentState === 'empty' ? 'empty' : 'season');
-    else if (tab === 'episodes') setState(state.currentState === 'season' ? 'season' : 'pending');
+    else if (tab === 'episodes') setState('pending');
     else if (tab === 'scenes' || tab === 'takes') setState('takes');
     else prototype();
   }

@@ -18,7 +18,7 @@
   <div class="empty-actions"><button class="button primary" onclick={createSeason}><Icon name="plus" size={16} /> Create Season</button></div>
   <div class="inline-tip">For movies, RTI can automatically create Season 1 and Episode 1 so you can move directly into scenes.</div>
   <div class="ingest-row">
-    <div><h3>Ingest your script or outline</h3><p>Use a local LLM to break your writing into seasons, episodes, scenes, and initial takes.</p></div>
+    <div class="ingest-text"><h3>Ingest your script or outline</h3><p>Use a local LLM to break your writing into seasons, episodes, scenes, and initial takes.</p></div>
     <div class="ingest-actions"><ModelPicker id="ingest" kind="story" label="Story model" /><button class="button secondary small" onclick={() => showProjectToast('Ready to ingest', `The selected file will be analyzed with ${selectedModelName('ingest')} on a compatible runner.`)}><Icon name="upload" size={15} /> Ingest Script or Text</button></div>
   </div>
 </section>

@@ -58,18 +58,18 @@ pub async fn register(
     Json(dto): Json<crate::models::RunnerRegister>,
 ) -> Result<(StatusCode, Json<RegisterResponse>)> {
     let claims = resolve_claims(&state, &headers).await?;
-    let name = dto.name.trim();
-    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+    let trimmed_name = dto.name.trim().to_string();
+    if trimmed_name.is_empty() || trimmed_name.chars().count() > 100 || trimmed_name.chars().any(char::is_control) {
         return Err(ApiError::BadRequest(
             "runner name must be 1-100 printable characters".to_string(),
         ));
     }
+    let mut reg = dto;
+    reg.name = trimmed_name;
     let runner = Runner::new(
         &claims.tenant_id,
         &claims.uid,
-        crate::models::RunnerRegister {
-            name: name.to_string(),
-        },
+        reg,
     );
     state.repo.upsert_runner(&runner).await?;
     Ok((StatusCode::CREATED, Json(RegisterResponse { runner })))

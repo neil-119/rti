@@ -178,10 +178,17 @@ svg { display: block; }
 .empty-hero p { max-width:620px; margin:0 auto 18px; color:var(--text-soft); font-size:12px; line-height:1.6; }
 .empty-actions { display:flex; justify-content:center; gap:10px; flex-wrap:wrap; }
 .inline-tip { max-width:590px; margin:16px auto 0; padding:9px 11px; border-radius:8px; background:rgba(140,77,255,.08); color:#b5acc8; font-size:10px; }
-.ingest-row { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:16px; align-items:center; margin:18px auto 0; max-width:760px; padding:14px; text-align:left; border:1px solid var(--border); border-radius:11px; background:rgba(9,13,24,.62); }
-.ingest-row h3 { margin:0 0 4px; font-size:13px; }
-.ingest-row p { margin:0; color:var(--muted); font-size:10px; }
-.ingest-actions { display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
+.ingest-row { display:flex; flex-direction:column; gap:14px; margin:18px auto 0; max-width:760px; padding:18px 20px; text-align:left; border:1px solid var(--border); border-radius:11px; background:rgba(9,13,24,.62); }
+.ingest-row .ingest-text h3 { margin:0 0 6px; font-size:14px; color:#e2e8f0; }
+.ingest-row .ingest-text p { margin:0; color:var(--muted); font-size:11px; line-height:1.5; }
+.ingest-actions { display:flex; gap:16px; flex-wrap:wrap; align-items:flex-end; justify-content:space-between; width:100%; }
+.ingest-actions .model-control { flex:1 1 260px; }
+
+.no-models-banner { padding:14px 16px; border:1px solid rgba(239,68,68,.35); border-radius:9px; background:rgba(239,68,68,.08); margin:8px 0; }
+.no-models-banner.full-width { margin:10px 0 16px; }
+.no-models-title { display:flex; align-items:center; gap:8px; color:#f87171; font-weight:600; font-size:12px; margin-bottom:6px; }
+.no-models-banner p { margin:0; color:#cbd5e1; font-size:11px; line-height:1.5; }
+.no-models-banner code { background:rgba(0,0,0,.35); padding:1px 5px; border-radius:4px; font-family:monospace; color:#fca5a5; }
 
 .season-list { display:grid; gap:10px; margin-bottom:14px; }
 .season-row { display:grid; grid-template-columns:76px 1fr auto; gap:12px; align-items:center; padding:10px; border:1px solid var(--border); border-radius:11px; background:rgba(12,17,30,.72); }

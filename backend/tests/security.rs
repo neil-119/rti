@@ -214,8 +214,8 @@ async fn registry_requires_auth() {
 #[tokio::test]
 async fn idempotent_queue_and_cross_runner_denial() {
     let repo = InMemoryRepository::new();
-    let runner_a = Runner::new("tenant-A", "test-user", RunnerRegister { name: "a".into() });
-    let runner_b = Runner::new("tenant-A", "test-user", RunnerRegister { name: "b".into() });
+    let runner_a = Runner::new("tenant-A", "test-user", RunnerRegister { inventory: None, name: "a".into() });
+    let runner_b = Runner::new("tenant-A", "test-user", RunnerRegister { inventory: None, name: "b".into() });
     repo.upsert_runner(&runner_a).await.unwrap();
     repo.upsert_runner(&runner_b).await.unwrap();
 
@@ -262,6 +262,7 @@ async fn target_runner_is_bound_to_the_authenticated_identity() {
         "runner-owner",
         RunnerRegister {
             name: "private".into(),
+            inventory: None,
         },
     );
     repo.upsert_runner(&runner).await.unwrap();
@@ -282,7 +283,7 @@ async fn target_runner_is_bound_to_the_authenticated_identity() {
 #[tokio::test]
 async fn receipt_retry_and_ack() {
     let repo = InMemoryRepository::new();
-    let runner = Runner::new("tenant-A", "test-user", RunnerRegister { name: "a".into() });
+    let runner = Runner::new("tenant-A", "test-user", RunnerRegister { inventory: None, name: "a".into() });
     repo.upsert_runner(&runner).await.unwrap();
     let config = Config::test();
 
@@ -321,6 +322,7 @@ async fn ack_marks_job_received_not_completed() {
         "test-user",
         RunnerRegister {
             name: "runner".into(),
+            inventory: None,
         },
     );
     repo.upsert_runner(&runner).await.unwrap();
@@ -582,12 +584,12 @@ async fn wildcard_job_binds_owner_and_cross_runner_denied() {
     let runner1 = Runner::new(
         "tenant-A",
         "test-user",
-        RunnerRegister { name: "r1".into() },
+        RunnerRegister { inventory: None, name: "r1".into() },
     );
     let runner2 = Runner::new(
         "tenant-A",
         "test-user",
-        RunnerRegister { name: "r2".into() },
+        RunnerRegister { inventory: None, name: "r2".into() },
     );
     repo.upsert_runner(&runner1).await.unwrap();
     repo.upsert_runner(&runner2).await.unwrap();
@@ -637,7 +639,7 @@ async fn wildcard_job_binds_owner_and_cross_runner_denied() {
 #[tokio::test]
 async fn retry_no_immediate_reclaim_and_final_failure() {
     let repo = InMemoryRepository::new();
-    let runner = Runner::new("tenant-A", "test-user", RunnerRegister { name: "a".into() });
+    let runner = Runner::new("tenant-A", "test-user", RunnerRegister { inventory: None, name: "a".into() });
     repo.upsert_runner(&runner).await.unwrap();
     let config = Config::test();
 
@@ -874,26 +876,29 @@ async fn adaptive_job_pool_claims_warm_first_and_fenced_leases() {
     let tenant_id = "tenant-A";
     let owner_uid = "user-1";
 
-    let mut r1 = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r1".into() });
+    let mut r1 = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "r1".into() });
     r1.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     r1.inventory.push(RunnerModelInventory {
         model_id: "flux.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
 
-    let mut r2 = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r2".into() });
+    let mut r2 = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "r2".into() });
     r2.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
 
     repo.upsert_runner(&r1).await.unwrap();
@@ -1008,12 +1013,13 @@ async fn adaptive_job_tenant_and_owner_isolation() {
     );
     repo.create_job(&job).await.unwrap();
 
-    let mut runner_intruder = Runner::new("tenant-A", "user-intruder", RunnerRegister { name: "intruder".into() });
+    let mut runner_intruder = Runner::new("tenant-A", "user-intruder", RunnerRegister { inventory: None, name: "intruder".into() });
     runner_intruder.inventory.push(RunnerModelInventory {
         model_id: "model-x".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&runner_intruder).await.unwrap();
 
@@ -1055,12 +1061,13 @@ async fn adaptive_job_lease_expiration_and_recovery() {
     let repo = InMemoryRepository::new();
     let tenant_id = "tenant-A";
     let owner_uid = "user-1";
-    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r1".into() });
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "r1".into() });
     runner.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&runner).await.unwrap();
 
@@ -1176,12 +1183,13 @@ async fn adaptive_job_cancellation_fencing_and_terminal_guarantee() {
     let repo = InMemoryRepository::new();
     let tenant_id = "tenant-A";
     let owner_uid = "user-1";
-    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r1".into() });
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "r1".into() });
     runner.inventory.push(RunnerModelInventory {
         model_id: "flux.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&runner).await.unwrap();
 
@@ -1235,18 +1243,20 @@ async fn adaptive_job_aging_fairness_supersedes_warm_preference() {
     let repo = InMemoryRepository::new();
     let tenant_id = "tenant-A";
     let owner_uid = "user-1";
-    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r1".into() });
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "r1".into() });
     runner.inventory.push(RunnerModelInventory {
         model_id: "warm-model".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     runner.inventory.push(RunnerModelInventory {
         model_id: "cold-model".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&runner).await.unwrap();
 
@@ -1302,19 +1312,21 @@ async fn adaptive_job_concurrent_claims_dispatch_distinct_jobs() {
     let tenant_id = "tenant-A";
     let owner_uid = "user-1";
 
-    let mut r1 = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r1".into() });
+    let mut r1 = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "r1".into() });
     r1.inventory.push(RunnerModelInventory {
         model_id: "shared-model".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
-    let mut r2 = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r2".into() });
+    let mut r2 = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "r2".into() });
     r2.inventory.push(RunnerModelInventory {
         model_id: "shared-model".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&r1).await.unwrap();
     repo.upsert_runner(&r2).await.unwrap();
@@ -1384,18 +1396,20 @@ async fn adaptive_scheduling_bounded_aging_fairness_scan_order() {
     let owner_uid = "user-1";
     let now = Utc::now();
 
-    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r1".into() });
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "r1".into() });
     runner.inventory.push(RunnerModelInventory {
         model_id: "flux.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     runner.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&runner).await.unwrap();
 
@@ -1481,12 +1495,13 @@ async fn adaptive_scheduling_authoritative_runner_and_inventory_checks() {
     assert!(claim_missing_runner.is_none(), "Non-existent runner must fail closed");
 
     // 2. Runner owned by different user -> claim fails closed
-    let mut r_other_owner = Runner::new(tenant_id, "user-intruder", RunnerRegister { name: "intruder".into() });
+    let mut r_other_owner = Runner::new(tenant_id, "user-intruder", RunnerRegister { inventory: None, name: "intruder".into() });
     r_other_owner.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&r_other_owner).await.unwrap();
     let claim_bad_owner = repo
@@ -1503,13 +1518,14 @@ async fn adaptive_scheduling_authoritative_runner_and_inventory_checks() {
     assert!(claim_bad_owner.is_none(), "Owner mismatch must fail closed");
 
     // 3. Runner status is Idle -> claim fails closed
-    let mut r_idle = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "idle".into() });
+    let mut r_idle = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "idle".into() });
     r_idle.status = RunnerStatus::Idle;
     r_idle.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&r_idle).await.unwrap();
     let claim_idle = repo
@@ -1526,13 +1542,14 @@ async fn adaptive_scheduling_authoritative_runner_and_inventory_checks() {
     assert!(claim_idle.is_none(), "Idle runner must fail closed");
 
     // 4. Runner heartbeat stale (> 30s) -> claim fails closed
-    let mut r_stale = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "stale".into() });
+    let mut r_stale = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "stale".into() });
     r_stale.last_seen_at = now - chrono::Duration::seconds(60);
     r_stale.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&r_stale).await.unwrap();
     let claim_stale = repo
@@ -1549,7 +1566,7 @@ async fn adaptive_scheduling_authoritative_runner_and_inventory_checks() {
     assert!(claim_stale.is_none(), "Stale runner heartbeat must fail closed");
 
     // 5. Runner empty inventory -> claim fails closed
-    let r_empty_inv = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "empty".into() });
+    let r_empty_inv = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "empty".into() });
     repo.upsert_runner(&r_empty_inv).await.unwrap();
     let claim_empty = repo
         .claim_adaptive_job(
@@ -1565,12 +1582,13 @@ async fn adaptive_scheduling_authoritative_runner_and_inventory_checks() {
     assert!(claim_empty.is_none(), "Empty runner inventory must fail closed");
 
     // 6. Model in runner inventory is Available, but not Installed -> claim fails closed
-    let mut r_uninstalled = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "uninstalled".into() });
+    let mut r_uninstalled = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "uninstalled".into() });
     r_uninstalled.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Available,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&r_uninstalled).await.unwrap();
     let claim_uninstalled = repo
@@ -1587,12 +1605,13 @@ async fn adaptive_scheduling_authoritative_runner_and_inventory_checks() {
     assert!(claim_uninstalled.is_none(), "Uninstalled model must fail closed");
 
     // 7. Model is Installed, but compatibility_state is unsupported -> claim fails closed
-    let mut r_unsupported = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "unsupported".into() });
+    let mut r_unsupported = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "unsupported".into() });
     r_unsupported.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "unsupported".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&r_unsupported).await.unwrap();
     let claim_unsupported = repo
@@ -1609,12 +1628,13 @@ async fn adaptive_scheduling_authoritative_runner_and_inventory_checks() {
     assert!(claim_unsupported.is_none(), "Unsupported compatibility model must fail closed");
 
     // 7b. Model is Installed, but compatibility_state is empty ("") -> unknown executor fails closed
-    let mut r_empty_compat = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "empty-compat".into() });
+    let mut r_empty_compat = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "empty-compat".into() });
     r_empty_compat.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&r_empty_compat).await.unwrap();
     let claim_empty_compat = repo
@@ -1660,12 +1680,13 @@ async fn adaptive_scheduling_authoritative_runner_and_inventory_checks() {
     assert!(claim_too_many.is_none(), "Claim with >100 models must fail closed");
 
     // 8. Fully compliant runner -> claim succeeds
-    let mut r_valid = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "valid".into() });
+    let mut r_valid = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "valid".into() });
     r_valid.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "supported".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&r_valid).await.unwrap();
     let claim_valid = repo
@@ -1691,13 +1712,14 @@ async fn adaptive_scheduling_concurrent_10_claims_capacity_2_bounded() {
     let owner_uid = "user-1";
 
     // Runner declared with capacity = 2
-    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r-cap2".into() });
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "r-cap2".into() });
     runner.capacity = 2;
     runner.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&runner).await.unwrap();
 
@@ -1766,19 +1788,21 @@ async fn adaptive_scheduling_one_runner_multiple_model_queues() {
     let tenant_id = "tenant-A";
     let owner_uid = "user-1";
 
-    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "r-multi".into() });
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "r-multi".into() });
     runner.capacity = 2;
     runner.inventory.push(RunnerModelInventory {
         model_id: "wan-2.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     runner.inventory.push(RunnerModelInventory {
         model_id: "flux.1".into(),
         state: InventoryState::Installed,
         compatibility_state: "ok".into(),
         diagnostic_code: None,
+        quants: Vec::new(),
     });
     repo.upsert_runner(&runner).await.unwrap();
 
@@ -1910,7 +1934,7 @@ async fn adaptive_scheduling_anti_thrashing_drains_warm_starving_jobs() {
     let owner_uid = "user-thrash-test";
     let runner_id = "runner-anti-thrash";
 
-    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "gpu-node".into() });
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "gpu-node".into() });
     runner.id = runner_id.to_string();
     runner.capacity = 1;
     runner.last_seen_at = Utc::now();
@@ -1920,12 +1944,14 @@ async fn adaptive_scheduling_anti_thrashing_drains_warm_starving_jobs() {
             state: InventoryState::Installed,
             compatibility_state: "supported".into(),
             diagnostic_code: None,
+            quants: Vec::new(),
         },
         RunnerModelInventory {
             model_id: "model-B".into(),
             state: InventoryState::Installed,
             compatibility_state: "supported".into(),
             diagnostic_code: None,
+            quants: Vec::new(),
         },
     ];
     repo.upsert_runner(&runner).await.unwrap();
@@ -1978,7 +2004,7 @@ async fn adaptive_scheduling_user_prioritized_jobs_guaranteed_run_next() {
     let owner_uid = "user-prio-test";
     let runner_id = "runner-prio";
 
-    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "gpu-node".into() });
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "gpu-node".into() });
     runner.id = runner_id.to_string();
     runner.capacity = 1;
     runner.last_seen_at = Utc::now();
@@ -1988,12 +2014,14 @@ async fn adaptive_scheduling_user_prioritized_jobs_guaranteed_run_next() {
             state: InventoryState::Installed,
             compatibility_state: "supported".into(),
             diagnostic_code: None,
+            quants: Vec::new(),
         },
         RunnerModelInventory {
             model_id: "model-B".into(),
             state: InventoryState::Installed,
             compatibility_state: "supported".into(),
             diagnostic_code: None,
+            quants: Vec::new(),
         },
     ];
     repo.upsert_runner(&runner).await.unwrap();
@@ -2031,7 +2059,7 @@ async fn adaptive_scheduling_runner_queue_order_and_rank() {
     let owner_uid = "user-queue";
     let runner_id = "runner-queue-1";
 
-    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { name: "my-workstation".into() });
+    let mut runner = Runner::new(tenant_id, owner_uid, RunnerRegister { inventory: None, name: "my-workstation".into() });
     runner.id = runner_id.to_string();
     runner.capacity = 2;
     runner.last_seen_at = Utc::now();
@@ -2041,6 +2069,7 @@ async fn adaptive_scheduling_runner_queue_order_and_rank() {
             state: InventoryState::Installed,
             compatibility_state: "supported".into(),
             diagnostic_code: None,
+            quants: Vec::new(),
         },
     ];
     repo.upsert_runner(&runner).await.unwrap();

@@ -394,6 +394,27 @@ impl ModelStore {
     pub fn is_model_installed(&self, model_id: &str) -> bool {
         self.inspect_model(model_id).map(|m| m.is_valid).unwrap_or(false)
     }
+
+    /// Discovers all valid installed models and their quantization variants in the root directory.
+    pub fn discover_installed_models(&self) -> Vec<ModelManifest> {
+        let mut results = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                if let Ok(file_type) = entry.file_type() {
+                    if file_type.is_dir() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if let Ok(manifest) = self.inspect_model(&name) {
+                            if manifest.is_valid && !manifest.safetensor_files.is_empty() {
+                                results.push(manifest);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        results.sort_by(|a, b| a.model_id.cmp(&b.model_id));
+        results
+    }
 }
 
 #[cfg(test)]
