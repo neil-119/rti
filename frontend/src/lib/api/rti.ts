@@ -382,6 +382,12 @@ export class RtiApiClient {
 }
 
 export function validateApiUrl(rawUrl: string | undefined): string {
+  if (typeof window !== 'undefined' && window.location?.hostname) {
+    const host = window.location.hostname;
+    if (host !== 'localhost' && host !== '127.0.0.1') {
+      return `http://${host}:8081`;
+    }
+  }
   if (!rawUrl || !rawUrl.trim()) {
     if (!dev) {
       throw new Error('PUBLIC_RTI_API_URL must be configured in production');

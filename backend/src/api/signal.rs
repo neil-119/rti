@@ -165,7 +165,7 @@ pub async fn ws_handler(
 
     // Strict origin validation
     if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let is_valid_origin = state.config.cors_allow_origins.iter().any(|allowed| allowed == origin)
+        let is_valid_origin = state.config.cors_allow_origins.iter().any(|allowed| allowed == origin || allowed == "*")
             || origin == "tauri://localhost"
             || origin == "http://tauri.localhost"
             || (state.config.allow_test_auth && (

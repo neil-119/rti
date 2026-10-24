@@ -28,10 +28,15 @@
     try {
       const url = new URL(raw);
       if (url.protocol !== 'http:') return null;
-      if (url.hostname !== '127.0.0.1') return null;
       if (url.port !== '13337') return null;
       if (url.pathname !== '/auth/callback') return null;
       if (url.username || url.password || url.hash) return null;
+      const host = url.hostname;
+      const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+      const isPrivateIp = /^192\.168\.\d+\.\d+$/.test(host) ||
+                          /^10\.\d+\.\d+\.\d+$/.test(host) ||
+                          /^172\.(1[6-9]|2[0-9]|3[0-1])\.\d+\.\d+$/.test(host);
+      if (!isLoopback && !isPrivateIp) return null;
       return url;
     } catch {
       return null;
@@ -51,7 +56,7 @@
         const loopbackUrl = validateRunnerCallback(rawRunnerCallback);
         if (!loopbackUrl) {
           runnerExchangeAttempted = true;
-          formError = 'Invalid runner callback URL. Only http://127.0.0.1:13337/auth/callback is permitted.';
+          formError = 'Invalid runner callback URL. Only local runner callback port 13337 (/auth/callback) is permitted.';
           return;
         }
 

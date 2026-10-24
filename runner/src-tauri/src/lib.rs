@@ -666,7 +666,7 @@ pub async fn login_via_browser_internal(state: &AppState, app: Option<&tauri::Ap
     // Obtain login lease and cancellation token at very flow entry before binding listener or launching browser
     let (lease, cancel_token) = state.lifecycle.begin_login().await;
 
-    let listener = match TcpListener::bind("127.0.0.1:13337").await {
+    let listener = match TcpListener::bind("0.0.0.0:13337").await {
         Ok(l) => l,
         Err(e) => return Err(format!("Could not bind auth callback port 13337: {}", e)),
     };
@@ -681,10 +681,22 @@ pub async fn login_via_browser_internal(state: &AppState, app: Option<&tauri::Ap
     let expected_state = format!("st_{}", uuid::Uuid::new_v4().simple());
 
     let frontend_url_raw = std::env::var("RTI_FRONTEND_URL")
-        .unwrap_or_else(|_| "http://localhost:8080".to_string());
+        .unwrap_or_else(|_| "http://localhost:3000".to_string());
     let frontend_url = config::validate_secure_base_url(&frontend_url_raw, "RTI_FRONTEND_URL")
         .map_err(|e| format!("Invalid RTI_FRONTEND_URL: {}", e))?;
-    let callback_param = "http%3A%2F%2F127.0.0.1%3A13337%2Fauth%2Fcallback";
+
+    let default_callback = if let Some(h) = frontend_url.host_str() {
+        if h != "localhost" && h != "127.0.0.1" {
+            format!("http://{}:13337/auth/callback", h)
+        } else {
+            "http://127.0.0.1:13337/auth/callback".to_string()
+        }
+    } else {
+        "http://127.0.0.1:13337/auth/callback".to_string()
+    };
+
+    let callback_raw = std::env::var("RTI_RUNNER_CALLBACK_URL").unwrap_or(default_callback);
+    let callback_param = url::form_urlencoded::byte_serialize(callback_raw.as_bytes()).collect::<String>();
     let url = format!(
         "{}/login?runner_callback={}&code_challenge={}&state={}",
         frontend_url.as_str().trim_end_matches('/'),
@@ -705,7 +717,7 @@ pub async fn login_via_browser_internal(state: &AppState, app: Option<&tauri::Ap
         println!("Note: Could not open browser automatically ({}), please open the URL manually.", e);
     }
 
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
     let mut code = String::new();
     let mut received_stream = None;
 
@@ -788,7 +800,14 @@ pub async fn login_via_browser_internal(state: &AppState, app: Option<&tauri::Ap
             continue;
         }
         let host_val = host_headers[0][5..].trim();
-        if host_val != "127.0.0.1:13337" {
+        let host_name = host_val.split(':').next().unwrap_or(host_val);
+        let host_port = host_val.split(':').nth(1).unwrap_or("13337");
+        let is_valid_host = (host_name == "127.0.0.1"
+            || host_name == "localhost"
+            || host_name.starts_with("192.168.")
+            || host_name.starts_with("10.")
+            || host_name.starts_with("172.")) && host_port == "13337";
+        if !is_valid_host {
             let err_resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nInvalid Host Header";
             let _ = stream.write_all(err_resp.as_bytes()).await;
             continue;

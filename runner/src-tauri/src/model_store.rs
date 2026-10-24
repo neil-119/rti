@@ -309,7 +309,11 @@ impl ModelStore {
                 }
 
                 let path = entry.path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if file_type.is_dir() {
+                    if name.starts_with('.') {
+                        continue;
+                    }
                     let canon_sub = path.canonicalize().map_err(|e| {
                         ModelStoreError::Validation(format!(
                             "Failed to canonicalize directory {}: {}",
@@ -326,9 +330,8 @@ impl ModelStore {
                     }
                     to_visit.push(path);
                 } else if file_type.is_file() {
-                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if name.ends_with(".json") || name == "README.md" || name == ".gitattributes" {
-                        // Allowed metadata files (e.g. config.json, model.safetensors.index.json)
+                    if name.starts_with('.') || name.ends_with(".json") || name == "README.md" || name == ".gitattributes" || name.ends_with(".model") || name.ends_with(".txt") {
+                        // Allowed metadata, cache, and tokenizer files (e.g. .gitignore, config.json, spiece.model, vocab.txt)
                         continue;
                     }
 

@@ -29,7 +29,7 @@ services:
       RTI_MONGODB_DB: "rti"
       RTI_ALLOW_TEST_AUTH: "true"
       RTI_FIREBASE_PROJECT_ID: "rti-app-f76da"
-      RTI_CORS_ALLOW_ORIGINS: "http://localhost:3000,http://localhost:5173,http://localhost:8080,http://localhost:8081"
+      RTI_CORS_ALLOW_ORIGINS: "*,http://localhost:3000,http://localhost:5173,http://localhost:8080,http://localhost:8081"
     depends_on:
       mongo:
         condition: service_healthy
