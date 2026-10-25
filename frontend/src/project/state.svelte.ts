@@ -72,7 +72,7 @@ export function setTakeIntent(mode: 't2v' | 'continuation' | 'reference'): void 
   state.takeGenSettings.intentMode = mode;
   if (mode === 'continuation') {
     state.continueFromPrevious = true;
-    if (state.takeGenSettings.modelId === 'auto-video' || !['wan-2.1', 'ltx-video', 'minimax-h3'].includes(state.takeGenSettings.modelId)) {
+    if (state.takeGenSettings.modelId === 'auto-video' || !['wan-2.1', 'ltx-video', 'minimax-h3', 'minimax-h3-fastvideo'].includes(state.takeGenSettings.modelId)) {
       setTakeModel('wan-2.1');
       setTakeQuant('fp16');
     }
@@ -121,6 +121,8 @@ export function setTakeModel(m: string): void {
   } else if (m === 'wan-2.1') {
     state.takeGenSettings.quant = 'fp16';
   } else if (m === 'minimax-h3') {
+    state.takeGenSettings.quant = 'int8';
+  } else if (m === 'minimax-h3-fastvideo') {
     state.takeGenSettings.quant = 'int8';
   }
 }
@@ -440,6 +442,22 @@ export async function createScene(): Promise<void> {
     showProjectToast('Scene created', 'A new scene was added to Episode 1 via the backend.');
   } catch (error) {
     showProjectToast('Error', 'Failed to create scene.');
+  }
+}
+
+export async function updateSceneName(sceneId: string, newName: string): Promise<void> {
+  const trimmed = newName.trim();
+  if (!trimmed) return;
+  try {
+    const api = createRtiApiClient();
+    const updated = await api.updateScene(sceneId, { name: trimmed });
+    const idx = state.scenes.findIndex((s) => s.id === sceneId);
+    if (idx !== -1) {
+      state.scenes[idx] = { ...state.scenes[idx], name: updated.name };
+    }
+    showProjectToast('Scene Updated', `Scene renamed to "${trimmed}".`);
+  } catch (error) {
+    showProjectToast('Error', 'Failed to rename scene.');
   }
 }
 

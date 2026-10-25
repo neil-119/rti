@@ -97,10 +97,19 @@ pub fn validate_secure_base_url(raw: &str, field: &'static str) -> Result<Url, C
         || host == "::1"
         || host == "[::1]";
 
-    if url.scheme() == "http" && !is_loopback {
+    let is_lan = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(ipv4) => ipv4.is_loopback() || ipv4.is_private() || ipv4.is_link_local(),
+            std::net::IpAddr::V6(ipv6) => ipv6.is_loopback(),
+        }
+    } else {
+        false
+    };
+
+    if url.scheme() == "http" && !is_loopback && !is_lan {
         return Err(ConfigError::Invalid {
             field,
-            reason: "non-loopback hosts must use HTTPS to prevent plaintext credential exposure".into(),
+            reason: "non-loopback and non-LAN hosts must use HTTPS to prevent plaintext credential exposure".into(),
         });
     }
 
@@ -156,7 +165,7 @@ mod tests {
     fn test_remote_http_rejected() {
         let res = validate_secure_base_url("http://api.example.com", "RTI_BACKEND_URL");
         assert!(res.is_err());
-        assert!(res.unwrap_err().to_string().contains("non-loopback hosts must use HTTPS"));
+        assert!(res.unwrap_err().to_string().contains("must use HTTPS"));
     }
 
     #[test]
@@ -166,9 +175,11 @@ mod tests {
     }
 
     #[test]
-    fn test_loopback_http_accepted() {
+    fn test_loopback_and_lan_http_accepted() {
         assert!(validate_secure_base_url("http://127.0.0.1:8081", "RTI_BACKEND_URL").is_ok());
         assert!(validate_secure_base_url("http://localhost:8080", "RTI_FRONTEND_URL").is_ok());
+        assert!(validate_secure_base_url("http://192.168.90.108:3000", "RTI_FRONTEND_URL").is_ok());
+        assert!(validate_secure_base_url("http://10.0.0.5:8081", "RTI_BACKEND_URL").is_ok());
     }
 
     #[test]

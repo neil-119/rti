@@ -8,7 +8,6 @@
     promote,
     sceneFromScratch,
     sceneFromAssets,
-    prototype,
     createTake,
     setTakeDuration,
     setTakeRes,
@@ -20,10 +19,10 @@
     setTakeAudio,
     setTakeAudioDuration,
     getPreviousScene,
+    updateSceneName,
   } from './state.svelte.ts';
   import { localAssets } from './data.ts';
   import { createRtiApiClient, type Runner } from '$lib/api/rti';
-  import { showProjectToast } from './toasts.svelte.ts';
 
   const transitions = ['Cut', 'Cross dissolve', 'Match cut', 'Fade to black', 'AI smooth bridge'];
   const durations = [
@@ -57,6 +56,15 @@
       name: 'MiniMax H3 (Hailuo 3)',
       badge: '⚡ I2V · INT8',
       defaultQuants: [{ id: 'int8', label: 'INT8 Quant (Optimal VRAM)' }],
+    },
+    'minimax-h3-fastvideo': {
+      name: 'MiniMax H3 FastVideo (8-Step Distilled)',
+      badge: '🚀 8-Step · VSA · Audio',
+      defaultQuants: [
+        { id: 'int8', label: 'INT8 Quant (Optimal VRAM)' },
+        { id: 'bf16', label: 'BF16 (High Precision)' },
+        { id: 'fp8', label: 'FP8 Quant (Fast Tensor Core)' },
+      ],
     },
     'wan-2.1': {
       name: 'Wan 2.1 Video (1.3B)',
@@ -194,7 +202,45 @@
   const previousScene = $derived(getPreviousScene());
 
   let customPrompt = $state('');
-  let isGeneratorOpen = $state(true);
+
+  let isEditingSceneName = $state(false);
+  let isSavingSceneName = $state(false);
+  let editSceneNameValue = $state('');
+  let lastEditedSceneId = $state<string | undefined>(undefined);
+
+  $effect(() => {
+    const activeId = currentScene?.id;
+    if (activeId !== lastEditedSceneId) {
+      lastEditedSceneId = activeId;
+      isEditingSceneName = false;
+      isSavingSceneName = false;
+    }
+  });
+
+  function startEditingScene() {
+    editSceneNameValue = currentScene?.name || 'Scene 1';
+    isEditingSceneName = true;
+  }
+
+  function cancelEditingScene() {
+    isEditingSceneName = false;
+  }
+
+  async function saveSceneName() {
+    if (!currentScene || isSavingSceneName) return;
+    const sceneId = currentScene.id;
+    const currentName = currentScene.name;
+    const trimmed = editSceneNameValue.trim();
+    isEditingSceneName = false;
+    if (trimmed && trimmed !== currentName) {
+      isSavingSceneName = true;
+      try {
+        await updateSceneName(sceneId, trimmed);
+      } finally {
+        isSavingSceneName = false;
+      }
+    }
+  }
 
   function handleQuickPreview() {
     createTake({
@@ -220,35 +266,53 @@
 </script>
 
 <div class="scene-top">
-  <div><h1>{currentScene?.name || 'Scene'} <span class="pill">In Progress</span></h1><div class="breadcrumbs"><span>Season {projectState.seasons[0]?.number || 1}</span><Icon name="chevron" size={12} /><span>Episode {projectState.episodes[0]?.number || 1}</span><Icon name="chevron" size={12} /><strong>{currentScene?.name || 'New Scene'}</strong></div></div>
+  <div>
+    {#if isEditingSceneName}
+      <div class="scene-title-edit-wrap">
+        <input
+          class="scene-title-input"
+          bind:value={editSceneNameValue}
+          placeholder="Scene Name"
+          onkeydown={(e) => {
+            if (e.key === 'Enter') saveSceneName();
+            if (e.key === 'Escape') cancelEditingScene();
+          }}
+          autofocus
+        />
+        <button type="button" class="icon-btn-pill save" onclick={saveSceneName} title="Save scene name" aria-label="Save scene name">
+          <Icon name="check" size={14} />
+        </button>
+        <button type="button" class="icon-btn-pill cancel" onclick={cancelEditingScene} title="Cancel" aria-label="Cancel">
+          <Icon name="close" size={14} />
+        </button>
+      </div>
+    {:else}
+      <h1 class="scene-title-heading">
+        <span>{currentScene?.name || 'Scene'}</span>
+        <span class="pill">In Progress</span>
+        <button
+          type="button"
+          class="scene-pencil-btn"
+          onclick={startEditingScene}
+          title="Edit scene name"
+          aria-label="Edit scene name"
+        >
+          <Icon name="pencil" size={14} />
+        </button>
+      </h1>
+    {/if}
+    <div class="breadcrumbs">
+      <span>Season {projectState.seasons[0]?.number || 1}</span>
+      <Icon name="chevron" size={12} />
+      <span>Episode {projectState.episodes[0]?.number || 1}</span>
+      <Icon name="chevron" size={12} />
+      <strong>{currentScene?.name || 'New Scene'}</strong>
+    </div>
+  </div>
 </div>
 <Tabs active="scenes" />
 
 <div class="scene-layout" style="margin-top:12px">
-  <section class="panel scene-form">
-    <h2 style="font-size:14px;margin:0 0 12px">Scene Details</h2>
-    <div class="field">
-      <label for="scene-name">Scene Name</label>
-      <input id="scene-name" value={currentScene?.name || ""} placeholder="Scene Name" />
-    </div>
-    <div class="field">
-      <label for="scene-mood">Mood</label>
-      <select id="scene-mood">
-        <option value="">Select mood (optional)...</option>
-        <option>Somber, mysterious, vast</option>
-        <option>Tense and kinetic</option>
-        <option>Hopeful and intimate</option>
-        <option>Dramatic and suspenseful</option>
-      </select>
-    </div>
-    <div class="form-actions">
-      <button class="button secondary small" onclick={prototype}>Cancel</button>
-      <button class="button primary small" onclick={() => showProjectToast("Scene saved", "Scene details were saved.")}>
-        <Icon name="check" size={14} /> Save Scene
-      </button>
-    </div>
-  </section>
-
   <section class="panel takes-panel">
     <div class="takes-head">
       <div>
@@ -486,7 +550,14 @@
     {/if}
 
     <div class="take-list">{#each projectState.takes as take (take.id)}<TakeRow {take} />{/each}</div>
-    <div class="promotion-bar"><p>{projectState.promotedTake ? `Take ${projectState.promotedTake} is currently promoted for this scene.` : "No take promoted yet."}</p><div><button class="button primary small" onclick={promote}><Icon name="check" size={14} /> Promote Selected</button></div></div>
+    <div class="promotion-bar">
+      <p>{projectState.promotedTake ? `Take ${projectState.promotedTake} is currently promoted for this scene.` : "No take promoted yet."}</p>
+      <div>
+        {#if projectState.selectedTake}
+          <button class="button primary small" onclick={promote}><Icon name="check" size={14} /> Promote Selected</button>
+        {/if}
+      </div>
+    </div>
   </section>
 </div>
 <div class="scene-bottom">
@@ -583,5 +654,86 @@
     top: 4px;
     right: 4px;
     color: #c084fc;
+  }
+
+  .scene-title-heading {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+  }
+
+  .scene-pencil-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--muted, #94a3b8);
+    cursor: pointer;
+    transition: all 0.15s ease;
+    padding: 0;
+  }
+  .scene-pencil-btn:hover {
+    color: #c084fc;
+    background: rgba(168, 85, 247, 0.12);
+    border-color: rgba(168, 85, 247, 0.3);
+  }
+
+  .scene-title-edit-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .scene-title-input {
+    background: rgba(15, 23, 42, 0.95);
+    border: 1px solid rgba(168, 85, 247, 0.4);
+    border-radius: 6px;
+    padding: 5px 10px;
+    color: #f8fafc;
+    font-size: 16px;
+    font-weight: 600;
+    outline: none;
+    min-width: 220px;
+    box-shadow: 0 0 0 2px rgba(168, 85, 247, 0.15);
+  }
+  .scene-title-input:focus {
+    border-color: #c084fc;
+    box-shadow: 0 0 0 3px rgba(168, 85, 247, 0.25);
+  }
+
+  .icon-btn-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: all 0.15s ease;
+    padding: 0;
+  }
+  .icon-btn-pill.save {
+    background: rgba(34, 197, 94, 0.15);
+    border-color: rgba(34, 197, 94, 0.35);
+    color: #4ade80;
+  }
+  .icon-btn-pill.save:hover {
+    background: rgba(34, 197, 94, 0.25);
+  }
+  .icon-btn-pill.cancel {
+    background: rgba(239, 68, 68, 0.15);
+    border-color: rgba(239, 68, 68, 0.35);
+    color: #f87171;
+  }
+  .icon-btn-pill.cancel:hover {
+    background: rgba(239, 68, 68, 0.25);
   }
 </style>

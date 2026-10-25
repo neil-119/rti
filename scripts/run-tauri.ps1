@@ -16,6 +16,7 @@ bypassing the MSVC linking errors.
 [CmdletBinding()]
 param (
     [switch]$Headless,
+    [switch]$AutoUnloadModels,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$AdditionalArgs
 )
@@ -44,12 +45,20 @@ $env:RTI_BACKEND_URL = "http://127.0.0.1:8081"
 $env:RTI_FIREBASE_PROJECT_ID = "rti-app-f76da"
 $env:RTI_FIREBASE_AUTH_DOMAIN = "rti-app-f76da.firebaseapp.com"
 $env:RTI_FIREBASE_API_KEY = "AIzaSyC2p-g2XzY3Uo6fVWzWKWyMLWjUMJ-kKuk"
+$env:RTI_MODELS_DIR = "$PSScriptRoot\..\models"
 
-$cargoArgs = @("run", "--manifest-path", "runner/src-tauri/Cargo.toml")
+if ($AutoUnloadModels) {
+    $env:RTI_AUTO_UNLOAD_MODELS = "true"
+}
+
+$cargoArgs = @("run", "--release", "--manifest-path", "runner/src-tauri/Cargo.toml")
 $appArgs = @()
 
 if ($Headless) {
     $appArgs += "--headless"
+}
+if ($AutoUnloadModels) {
+    $appArgs += "--auto-unload-models"
 }
 if ($AdditionalArgs) {
     foreach ($arg in $AdditionalArgs) {

@@ -1,61 +1,180 @@
 # RTI Studio
 
-Project and runner-control workspace for future audio, video, and image generation.
+Secure, multi-tenant generative media workspace and peer-to-peer compute runner for video, audio, and image generation.
+
+---
 
 ## Overview
 
-RTI Studio is an early-stage workspace for organizing generative-media projects. It provides a secure, multi-tenant control plane in the cloud (backend), a reactive web frontend, and native desktop runners for executing workloads.
+RTI Studio is a distributed platform for organizing, generating, and streaming generative media. It consists of:
+1. **Cloud Backend**: High-performance Axum Rust API server providing multi-tenant isolation, job scheduling, anti-thrashing queue dispatch, and metadata-only WebRTC WebSocket signaling.
+2. **Web Frontend**: Modern SvelteKit 5 / Svelte runes web application with project workspaces (Seasons → Episodes → Scenes → Takes), runner queue management, and real-time WebRTC media playback.
+3. **Desktop & CLI Runner**: High-throughput compute worker powered by Rust, Tauri, and Candle that runs models locally on hardware (such as NVIDIA GeForce RTX GPUs) and streams outputs peer-to-peer directly to browsers via WebRTC data channels.
 
-## Features
+---
 
-- **Project Workspace**: A hierarchical workspace (Seasons -> Episodes -> Scenes -> Takes) to organize your generative content.
-- **Tenant Management**: Secure, isolated multi-tenant architecture using Firebase JWT authentication and an overarching role-based control plane.
-- **WebRTC Data Plane**: 
-  - Assets stream directly from the Desktop Runner to the browser frontend via WebRTC data channels.
-  - The backend only serves as a WebSocket signaling server, meaning media bytes never proxy through or persist in the cloud.
-- **Runner Architecture**:
-  - A secure Rust/Tauri runner featuring Firebase interactive login, an isolated AppData storage enclave, and a bounded, cancellable metadata poll loop.
-  - Seamlessly integrates with the backend via WebSocket signaling and streams generated assets directly to the frontend.
-- **Model UI**: Model selections provide detailed metadata. Model download and inference logic is stubbed for future expansion.
+## Key Features
 
-## Structures and Technology
+- **Project Workspace**: Hierarchical storytelling structure (*Seasons → Episodes → Scenes → Takes*) with synchronized audio/video prompts, duration controls, transitions, and camera directions.
+- **Strict SafeTensors Policy**: Exclusively loads and processes `.safetensors` files. Legacy or insecure formats (`.pt`, `.ckpt`, `.bin`, `.pth`, `.pickle`) are strictly prohibited and rejected by security filters.
+- **Pure Rust Candle Inference**: In-process execution of advanced video generation models (MiniMax H3, Wan 2.1, LTX-Video) using memory-mapped `.safetensors` with zero external Python dependencies.
+- **WebRTC Direct Data Plane**: Rendered media streams directly from the runner to the client browser over peer-to-peer WebRTC data channels using Cloudflare public STUN. Asset bytes never transit or store on cloud servers.
+- **Intelligent Queue Scheduling**: Anti-thrashing tiered job scheduler with warm-model prioritization, starvation recovery, and manual priority overrides.
+- **Automatic Model Unloading**: Optional memory management toggle to immediately evict models and release GPU VRAM/RAM when idle.
+- **Dual Runner Modes**: Full desktop GUI application or headless background daemon with CLI login support over LAN/mobile devices.
 
-### Frontend
-- **SvelteKit 5**: High-performance, reactive UI powered by Svelte 5 runes.
-- **Firebase Auth**: JWT-based session and tenant administration.
-- **Mdsvex**: Integrated Markdown documentation rendering directly within the app (/docs).
-- **Browser WebRTC**: Native RTCPeerConnection for streaming large media chunks directly into <video>/<img> tags.
+---
 
-### Backend
-- **Rust (Axum)**: High-performance async API server.
-- **WebSockets**: Real-time broadcast signaling for WebRTC peer discovery (	okio::sync::broadcast).
-- **MongoDB**: Ephemeral in-memory persistence used in local-auth mode via Rancher deployment.
-- **Control-plane only**: The backend only routes JSON signaling payloads and metadata; it does not process or accept model or asset bytes.
+## Model Weight Policy
 
-### Runner
-- **Tauri / Rust**: Secure Desktop application acting as the compute/storage worker.
-- **Firebase Desktop Login**: Implements native REST-based Firebase authentication using the keyring crate for secure OS-level credential persistence.
-- **WebRTC Native**: Uses the Rust webrtc crate to negotiate peer connections, parse RPC commands on data channels, and stream chunked bytes from the isolated local enclave.
+> [!IMPORTANT]
+> **ONLY `.safetensors` files are permitted** across RTI (runners, backend, frontend, and pipelines).
+> Executable and legacy serialization formats (`.ckpt`, `.pt`, `.bin`, `.pth`, `.pickle`) are strictly forbidden to eliminate arbitrary code execution vulnerabilities and ensure predictable memory-mapping behavior.
 
-## Getting Started
+Model directories are organized under `models/<family>/` (e.g., `models/minimax-h3/`, `models/wan-2.1/`, `models/ltx-video/`).
 
-### Local Cluster Deployment (Recommended)
-RTI Studio provides deployment manifests to easily deploy and test the E2E architecture locally using Rancher Desktop.
+---
 
-1. **Build and Deploy**:
-   `ps1
-   .\scripts\deploy-rancher.ps1 Build
-   .\scripts\deploy-rancher.ps1 Deploy
-   `
-2. **Access the Application**:
-   - Navigate to http://localhost:8080 to access the Svelte frontend.
-   - The Axum Backend API is hosted on http://localhost:8081.
+## Local Docker Deployment (Backend & Web App)
 
-### Desktop Runner
-To launch the Tauri Desktop Runner locally, use the provided helper script. It will automatically resolve Windows GNU compilation toolchain paths (MSYS2) and launch the application.
+RTI uses Docker Compose for local stack deployment.
 
-`ps1
+### Prerequisites
+- Docker Desktop with Compose V2 installed and running.
+
+### Commands
+
+Run the management script from PowerShell:
+
+```powershell
+# 1. Build local container images (frontend & backend)
+.\scripts\deploy-docker.ps1 Build
+
+# 2. Deploy the local stack
+.\scripts\deploy-docker.ps1 Deploy
+
+# 3. Check container status
+.\scripts\deploy-docker.ps1 Status
+
+# 4. View container logs
+.\scripts\deploy-docker.ps1 Logs
+
+# 5. Tear down containers (add -ConfirmDestroy to wipe MongoDB volumes)
+.\scripts\deploy-docker.ps1 Destroy -ConfirmDestroy
+```
+
+### Endpoints
+- **Web App**: `http://localhost:3000` (or `http://<LAN_IP>:3000`)
+- **Backend API**: `http://localhost:8081` (or `http://<LAN_IP>:8081`)
+- **MongoDB**: `localhost:27017`
+
+Containers bind to `0.0.0.0` and private subnets (`192.168.*`, `10.*`, `172.*`) are supported by CORS and dynamic API routing, allowing access from mobile phones or other PCs on your local network.
+
+---
+
+## Runner: Modes, CLI Options & Usage
+
+The RTI Runner supports both an interactive Desktop GUI and a headless background daemon.
+
+### 1. Runner CLI Commands
+
+```powershell
+# Authenticate via browser / mobile PKCE flow:
+.\runner\src-tauri\target\release\rti-runner.exe login
+# (or use the helper script):
+.\scripts\login-runner.ps1
+
+# Clear stored credentials and session from the OS keyring:
+.\runner\src-tauri\target\release\rti-runner.exe logout
+
+# Start the runner in Headless CLI mode (no GUI window):
+.\runner\src-tauri\target\release\rti-runner.exe --headless
+
+# Start the runner with Automatic Model Unloading enabled:
+.\runner\src-tauri\target\release\rti-runner.exe --auto-unload-models
+
+# Combine headless execution with auto-unload:
+.\runner\src-tauri\target\release\rti-runner.exe --headless --auto-unload-models
+```
+
+### 2. PowerShell Helper Script (`scripts/run-tauri.ps1`)
+
+The runner helper script configures environment variables, configures the MSYS2 GNU toolchain if required, and starts the runner:
+
+```powershell
+# Launch Desktop GUI:
 .\scripts\run-tauri.ps1
-`
 
-Once running, set your "Runner Name", log in, and navigate to the Assets page on the web dashboard to establish the WebRTC stream.
+# Launch Headless service:
+.\scripts\run-tauri.ps1 -Headless
+
+# Launch with Auto-Unload enabled:
+.\scripts\run-tauri.ps1 -AutoUnloadModels
+
+# Launch Headless with Auto-Unload:
+.\scripts\run-tauri.ps1 -Headless -AutoUnloadModels
+```
+
+### 3. CLI Options Reference
+
+| Flag / Parameter | Environment Variable | Description |
+| :--- | :--- | :--- |
+| `login`, `--login` | — | Starts local auth listener on port `13337`, opens/displays browser login URL, and securely saves credentials to the OS keyring. |
+| `logout`, `--logout` | — | Clears persisted credentials and session data from the OS keyring. |
+| `--headless`, `-headless` | — | Runs runner as an unattended background service with no desktop window. |
+| `--auto-unload-models`, `-auto-unload-models`, `--unload-models` | `RTI_AUTO_UNLOAD_MODELS=true` | Immediately releases model weights, VRAM, and RAM allocations when idle after a generation completes. |
+
+---
+
+## Automatic Model Unloading ("Auto-Unload")
+
+When running models locally, keeping 40GB+ models resident in GPU VRAM accelerates subsequent runs of the same model (*warm dispatch*). However, when sharing compute with games or desktop tasks, you may want VRAM freed immediately.
+
+Auto-Unload can be toggled through three methods:
+1. **CLI / Env Flag**: Pass `--auto-unload-models` or set `$env:RTI_AUTO_UNLOAD_MODELS = "true"`.
+2. **Runner Desktop GUI**: Open **Settings** and toggle *"Automatically unload models when not in use"*.
+3. **Web App Control Plane**: On the **Runners** page (`/runners`) or inside the **Runner Queue Modal**, click the `⚡ Auto-Unload` pill to switch between `⚡ Auto-Unload: ON` and `🔥 Keep Hot in VRAM`.
+
+---
+
+## Authentication from Mobile / Other LAN Devices
+
+You can log in to a runner running on your PC directly from your phone:
+
+1. Launch `login`:
+   ```powershell
+   .\scripts\login-runner.ps1
+   ```
+2. The console displays a URL pointing to your PC's LAN IP (e.g. `http://192.168.x.x:3000/login?runner_callback=http%3A%2F%2F192.168.x.x%3A13337%2Fauth%2Fcallback&...`).
+3. Open the link on your mobile browser (connected to the same Wi-Fi).
+4. Authenticate via Firebase. Your mobile browser redirects back to the PC's runner listener on port `13337`, completing the PKCE exchange and storing the session in the Windows OS keyring.
+5. Launch the runner in headless or GUI mode.
+
+---
+
+## Building from Source
+
+### Prerequisites
+- **Rust**: 1.85+ (stable toolchain)
+- **Node.js**: v22+ and `pnpm` (v10+)
+- **Docker**: Docker Desktop with Compose V2
+- **C Compiler**: MSVC Build Tools or MSYS2 UCRT64 (for Windows GNU target)
+
+### Building the Runner Binary
+```powershell
+# Debug build
+cargo build --manifest-path runner/src-tauri/Cargo.toml
+
+# Release build
+cargo build --release --manifest-path runner/src-tauri/Cargo.toml
+```
+
+### Running Tests
+```powershell
+# Backend unit & security integration tests (50 tests)
+cargo test --manifest-path backend/Cargo.toml
+
+# Frontend typecheck & vitest tests
+pnpm --dir frontend check
+pnpm --dir frontend test
+```

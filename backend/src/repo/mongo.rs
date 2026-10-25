@@ -749,6 +749,7 @@ impl Repository for MongoRepository {
             runner_id: runner.id,
             runner_name: runner.name,
             capacity: runner.capacity,
+            auto_unload_models: runner.auto_unload_models,
             warm_model_id: detected_warm_model,
             active_jobs,
             queued_jobs,

@@ -248,7 +248,8 @@ svg { display: block; }
 .switch span { position:absolute; top:3px; left:3px; width:12px; height:12px; border-radius:50%; background:#fff; transition:160ms ease; }
 .switch.on { background:#7440da; }
 .switch.on span { left:19px; }
-.scene-layout { display:grid; grid-template-columns:300px minmax(0,1fr); gap:12px; }
+.scene-layout { display:grid; grid-template-columns:1fr; gap:12px; }
+.scene-layout.full-width { grid-template-columns:1fr; }
 .scene-form { padding:14px; }
 .field { margin-bottom:12px; }
 .field label,

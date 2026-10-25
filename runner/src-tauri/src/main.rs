@@ -11,5 +11,14 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| {
+        a == "--auto-unload-models"
+            || a == "-auto-unload-models"
+            || a == "--unload-models"
+            || a == "-unload-models"
+    }) {
+        std::env::set_var("RTI_AUTO_UNLOAD_MODELS", "true");
+    }
+
     rti_runner::run()
 }

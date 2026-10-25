@@ -133,6 +133,7 @@ export interface RunnerQueueResponse {
   runner_id: string;
   runner_name: string;
   capacity: number;
+  auto_unload_models?: boolean;
   warm_model_id?: string;
   active_jobs: RunnerJobQueueItem[];
   queued_jobs: RunnerJobQueueItem[];
@@ -156,6 +157,7 @@ export interface Runner {
   inventory: unknown[];
   last_seen_at: string;
   created_at: string;
+  auto_unload_models?: boolean;
 }
 
 export interface RunnerStats {
@@ -232,6 +234,13 @@ export class RtiApiClient {
     return this.request<Scene>('/scenes', { method: 'POST', body });
   }
 
+  async updateScene(sceneId: string, body: Record<string, unknown>): Promise<Scene> {
+    return this.request<Scene>(`/scenes/${encodeURIComponent(sceneId)}`, {
+      method: 'PATCH',
+      body,
+    });
+  }
+
   async listTakes(sceneId?: string): Promise<Take[]> {
     const q = sceneId ? `?scene_id=${encodeURIComponent(sceneId)}` : '';
     return this.request<Take[]>(`/takes${q}`);
@@ -287,6 +296,16 @@ export class RtiApiClient {
   async deleteRunner(runnerId: string): Promise<void> {
     return this.request(`/runners/${encodeURIComponent(runnerId)}`, {
       method: 'DELETE',
+    });
+  }
+
+  async updateRunner(
+    runnerId: string,
+    updates: { name?: string; auto_unload_models?: boolean; inventory?: unknown[] },
+  ): Promise<Runner> {
+    return this.request<Runner>(`/runners/${encodeURIComponent(runnerId)}`, {
+      method: 'PATCH',
+      body: updates,
     });
   }
 

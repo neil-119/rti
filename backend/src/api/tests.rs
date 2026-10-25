@@ -488,6 +488,7 @@ mod tests {
             created_at: now,
             capacity: 1,
             active_leases: vec![],
+            auto_unload_models: false,
         })
         .await
         .unwrap();

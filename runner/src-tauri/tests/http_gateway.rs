@@ -54,7 +54,13 @@ async fn poll_uses_current_token_and_tenant_header() {
         token: Ok("my-fresh-token".into()),
     });
 
-    let plane = HttpControlPlane::new(&config, provider, "test-tenant".into(), "test-runner".into());
+    let plane = HttpControlPlane::new(
+        &config,
+        provider,
+        "test-tenant".into(),
+        "test-runner".into(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
     let result = plane.poll().await;
 
     assert!(
@@ -71,7 +77,13 @@ async fn failed_absent_auth_configuration() {
         token: Err(AuthError::NotConfigured),
     });
 
-    let plane = HttpControlPlane::new(&config, provider, "test-tenant".into(), "test-runner".into());
+    let plane = HttpControlPlane::new(
+        &config,
+        provider,
+        "test-tenant".into(),
+        "test-runner".into(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
     let result = plane.poll().await;
     assert!(matches!(
         result,

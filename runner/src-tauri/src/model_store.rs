@@ -64,12 +64,30 @@ impl ModelManifest {
     }
 
     /// Returns the files for a specific requested quantization format if available,
+    /// retaining essential companion `.safetensors` files (e.g. VAE, text encoders),
     /// or falls back to the default/primary safetensor files.
     pub fn files_for_quant(&self, target_quant: Option<&str>) -> Vec<PathBuf> {
         if let Some(target) = target_quant {
             let target_lower = target.to_ascii_lowercase();
             if let Some(q) = self.available_quants.iter().find(|q| q.quant_id.to_ascii_lowercase() == target_lower) {
-                return q.files.clone();
+                let mut result = q.files.clone();
+                for f in &self.safetensor_files {
+                    if !result.contains(f) {
+                        let name_lower = f
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if name_lower.contains("vae")
+                            || name_lower.contains("qwen")
+                            || name_lower.contains("umt5")
+                            || name_lower.contains("t5")
+                        {
+                            result.push(f.clone());
+                        }
+                    }
+                }
+                return result;
             }
         }
         self.safetensor_files.clone()

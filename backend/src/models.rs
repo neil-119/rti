@@ -525,13 +525,15 @@ pub struct Runner {
     pub capacity: u32,
     #[serde(default)]
     pub active_leases: Vec<RunnerLeaseSlot>,
+    #[serde(default)]
+    pub auto_unload_models: bool,
 }
 
 pub fn default_runner_capacity() -> u32 {
     1
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct RunnerRegister {
     pub name: String,
     #[serde(default)]
@@ -552,6 +554,7 @@ impl Runner {
             created_at: ts,
             capacity: 1,
             active_leases: Vec::new(),
+            auto_unload_models: false,
         }
     }
 }
@@ -1065,6 +1068,8 @@ pub struct RunnerQueueResponse {
     pub runner_id: String,
     pub runner_name: String,
     pub capacity: u32,
+    #[serde(default)]
+    pub auto_unload_models: bool,
     pub warm_model_id: Option<String>,
     pub active_jobs: Vec<RunnerJobQueueItem>,
     pub queued_jobs: Vec<RunnerJobQueueItem>,
@@ -1155,6 +1160,7 @@ pub struct RunnerUpdate {
     pub name: Option<String>,
     pub status: Option<RunnerStatus>,
     pub inventory: Option<Vec<RunnerModelInventory>>,
+    pub auto_unload_models: Option<bool>,
 }
 
 pub fn apply_runner(mut r: Runner, u: RunnerUpdate) -> Result<Runner, crate::error::ApiError> {
@@ -1163,6 +1169,9 @@ pub fn apply_runner(mut r: Runner, u: RunnerUpdate) -> Result<Runner, crate::err
     }
     if let Some(status) = u.status {
         r.status = status;
+    }
+    if let Some(unload) = u.auto_unload_models {
+        r.auto_unload_models = unload;
     }
     if let Some(inventory) = u.inventory {
         if inventory.len() > 100 {
@@ -1209,6 +1218,7 @@ mod tests {
                 diagnostic_code: None,
                 quants: Vec::new(),
             }]),
+            auto_unload_models: None,
         };
         assert!(apply_runner(runner.clone(), invalid_id).is_err());
 
@@ -1226,6 +1236,7 @@ mod tests {
             name: None,
             status: None,
             inventory: Some(huge_inventory),
+            auto_unload_models: None,
         };
         assert!(apply_runner(runner.clone(), huge_update).is_err());
 
@@ -1239,8 +1250,10 @@ mod tests {
                 diagnostic_code: None,
                 quants: Vec::new(),
             }]),
+            auto_unload_models: Some(true),
         };
         let updated = apply_runner(runner, valid_update).unwrap();
+        assert!(updated.auto_unload_models);
         assert_eq!(updated.inventory.len(), 1);
         assert_eq!(updated.inventory[0].model_id, "valid-model-123");
     }

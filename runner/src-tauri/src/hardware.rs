@@ -259,6 +259,7 @@ fn detect_hardware_internal(enclave_dir: &Path) -> SystemSpecs {
     let drive_letter = enclave_dir
         .to_str()
         .and_then(|s| s.chars().next())
+        .filter(|c| c.is_ascii_alphabetic())
         .unwrap_or('C')
         .to_uppercase()
         .to_string();
@@ -316,6 +317,9 @@ pub fn get_models_directory(enclave_dir: &Path) -> PathBuf {
 }
 
 fn check_model_downloaded(model_id: &str, filename: &str, models_dir: &Path) -> bool {
+    if crate::model_store::ModelStore::sanitize_model_id(model_id).is_err() {
+        return false;
+    }
     if models_dir.join(filename).exists() {
         return true;
     }
@@ -435,6 +439,63 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         author: "Comfy-Org / MiniMax".to_string(),
         description: "State-of-the-art cinematic video generation model. Supports first-frame to video and reference generation.".to_string(),
         quants: minimax_quants,
+    };
+
+    // FastVideo FastH3 Quants (FastVideo/FastVideo-FastH3-8-Step-V2 & ComfyUI)
+    let fastvideo_quants = vec![
+        ModelQuant {
+            quant_id: "fasth3_8step_pruned_int8_convrot".to_string(),
+            filename: "fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "FastVideo/FastVideo-FastH3-Comfy".to_string(),
+            huggingface_path: "diffusion_models/fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/FastVideo/FastVideo-FastH3-Comfy/resolve/main/diffusion_models/fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot (8-Step Distilled)".to_string(),
+            size_gb: 19.53,
+            min_vram_gb: 20.0,
+            is_compatible: specs.gpu_vram_gb >= 20.0,
+            is_downloaded: check_model_downloaded("minimax-h3-fastvideo", "fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors", &_models_dir)
+                || check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3-fastvideo", "fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors", &_models_dir)
+                || check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("fast_draft".to_string()),
+        },
+        ModelQuant {
+            quant_id: "fasth3_8step_pruned_bf16".to_string(),
+            filename: "fastvideo_fasth3_8step_v2_pruned_bf16.safetensors".to_string(),
+            huggingface_repo: "FastVideo/FastVideo-FastH3-8-Step-V2".to_string(),
+            huggingface_path: "fastvideo_fasth3_8step_v2_pruned_bf16.safetensors".to_string(),
+            download_url: "https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2/resolve/main/fastvideo_fasth3_8step_v2_pruned_bf16.safetensors".to_string(),
+            precision: "BF16 Pruned (8-Step High Precision)".to_string(),
+            size_gb: 37.46,
+            min_vram_gb: 40.0,
+            is_compatible: specs.gpu_vram_gb >= 40.0,
+            is_downloaded: check_model_downloaded("minimax-h3-fastvideo", "fastvideo_fasth3_8step_v2_pruned_bf16.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3-fastvideo", "fastvideo_fasth3_8step_v2_pruned_bf16.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("quality".to_string()),
+        },
+        ModelQuant {
+            quant_id: "fasth3_4step_preview_int8".to_string(),
+            filename: "minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Kijai/MiniMax-H3-experimental".to_string(),
+            huggingface_path: "minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Kijai/MiniMax-H3-experimental/resolve/main/minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot (4-Step Rapid Preview)".to_string(),
+            size_gb: 19.53,
+            min_vram_gb: 18.0,
+            is_compatible: specs.gpu_vram_gb >= 18.0,
+            is_downloaded: check_model_downloaded("minimax-h3-fastvideo", "minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3-fastvideo", "minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("prototyping".to_string()),
+        },
+    ];
+
+    let fastvideo_model = ModelDescriptor {
+        id: "minimax-h3-fastvideo".to_string(),
+        name: "MiniMax-H3 FastVideo (8-Step Distilled)".to_string(),
+        modality: "Video".to_string(),
+        author: "FastVideo / Comfy-Org".to_string(),
+        description: "DMD2-distilled 8-step Video Sparse Attention (VSA) model with native synchronized stereo audio.".to_string(),
+        quants: fastvideo_quants,
     };
 
     // Wan 2.1 Quants (Comfy-Org/Wan_2.1_ComfyUI_repackaged & Wan-AI)
@@ -674,7 +735,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
 
     ModelCatalogResponse {
         specs: specs.clone(),
-        models: vec![minimax_model, wan_model, ltx_model, flux_model, whisper_model, llama_model],
+        models: vec![minimax_model, fastvideo_model, wan_model, ltx_model, flux_model, whisper_model, llama_model],
         peer_runners,
         pool_summary,
     }
@@ -840,6 +901,32 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
 
         Ok(AutoDownloadPlan {
             family: "minimax-h3".to_string(),
+            fast_prototyping_quant: proto,
+            studio_quality_quant: quality,
+            companion_files: vec![],
+            explanation,
+        })
+    } else if lower_family.contains("fastvideo") {
+        let fv = catalog.models.iter().find(|m| m.id == "minimax-h3-fastvideo")
+            .ok_or_else(|| "FastVideo FastH3 model definition not found".to_string())?;
+
+        let proto = fv.quants.iter().find(|q| q.quant_id.contains("4step") || q.quant_id.contains("int8"))
+            .cloned().ok_or_else(|| "FastVideo quant not found".to_string())?;
+
+        let quality = if specs.gpu_vram_gb >= 40.0 {
+            fv.quants.iter().find(|q| q.quant_id.contains("bf16"))
+                .cloned().unwrap_or_else(|| proto.clone())
+        } else {
+            proto.clone()
+        };
+
+        let explanation = format!(
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Paired FastVideo FastH3 8-Step Distilled ({:.1} GB) with Video Sparse Attention for 5x faster generation and synchronized audio.",
+            specs.gpu_name, specs.gpu_vram_gb, proto.size_gb
+        );
+
+        Ok(AutoDownloadPlan {
+            family: "minimax-h3-fastvideo".to_string(),
             fast_prototyping_quant: proto,
             studio_quality_quant: quality,
             companion_files: vec![],

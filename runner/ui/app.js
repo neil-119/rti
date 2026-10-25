@@ -59,6 +59,7 @@ async function refresh() {
     
     await refreshWorkingDir();
     await refreshAssets();
+    await refreshAutoUnload();
   } catch (error) {
     if (detail) detail.textContent = "status error: " + String(error);
   }
@@ -313,14 +314,39 @@ document.getElementById("logout-btn")?.addEventListener("click", async () => {
   }
 });
 
+async function refreshAutoUnload() {
+  if (!invoke) return;
+  try {
+    const enabled = await invoke("get_auto_unload_models");
+    const toggleEl = document.getElementById("auto-unload-models-toggle");
+    if (toggleEl) {
+      toggleEl.checked = !!enabled;
+    }
+  } catch (err) {
+    console.error("Failed to get auto-unload state:", err);
+  }
+}
+
 document.getElementById("settings-form")?.addEventListener("submit", async (e) => {
   e.preventDefault();
   const name = document.getElementById("runner-name").value;
+  const autoUnload = document.getElementById("auto-unload-models-toggle")?.checked ?? false;
   try {
-    await invoke("set_runner_name", { name });
-    alert("Runner name saved!");
+    if (name) {
+      await invoke("set_runner_name", { name });
+    }
+    await invoke("set_auto_unload_models", { enabled: autoUnload });
+    alert("Runner settings saved!");
   } catch (err) {
-    alert("Error saving runner name: " + err);
+    alert("Error saving runner settings: " + err);
+  }
+});
+
+document.getElementById("auto-unload-models-toggle")?.addEventListener("change", async (e) => {
+  try {
+    await invoke("set_auto_unload_models", { enabled: e.target.checked });
+  } catch (err) {
+    console.error("Error updating auto-unload setting:", err);
   }
 });
 

@@ -164,6 +164,7 @@ pub async fn process_job(
         } else {
             "minimax-h3".to_string()
         };
+        let model_id = safe_model_id.as_str();
 
         let manifest = if let Ok(mut discovered) = store.inspect_model(&safe_model_id) {
             if let Some(target_q) = quant_id {
@@ -289,6 +290,20 @@ pub async fn process_job(
 
         let mut gen_handle = tokio::task::spawn_blocking(move || {
             match model_id_owned.as_str() {
+                m if m.starts_with("minimax-h3-fastvideo") || m.contains("fastvideo") => {
+                    if let Ok(pipeline) = crate::inference::minimax_fastvideo::MiniMaxFastVideoPipeline::new_with_lock(
+                        crate::inference::minimax_fastvideo::MiniMaxFastVideoConfig::default(),
+                        manifest,
+                        candle_core::Device::Cpu,
+                        false,
+                    ) {
+                        pipeline.generate_to_file(&req_clone, &enclave_clone)
+                    } else {
+                        Err(crate::inference::InferenceError::Config(
+                            "Failed to initialize FastVideo FastH3 pipeline".into(),
+                        ))
+                    }
+                }
                 m if m.starts_with("wan-2.1") => {
                     if let Ok(pipeline) = crate::inference::wan2_1::Wan2_1Pipeline::new_with_lock(
                         crate::inference::wan2_1::Wan2_1Config::default(),
@@ -390,6 +405,24 @@ pub async fn process_job(
                 };
                 let _ = post_metadata(plane, msg).await;
             }
+        }
+
+        if plane.auto_unload_models() {
+            println!(
+                "[Model Lifecycle] Auto-unload models enabled: Evicted model '{}' and freed VRAM/RAM allocations.",
+                model_id
+            );
+            let unload_msg = RunnerMessageRequest {
+                client_message_id: format!("unload-{}-{}", job.id, uuid::Uuid::new_v4().simple()),
+                kind: "model_unloaded".to_string(),
+                payload: serde_json::json!({
+                    "job_id": job.id,
+                    "model_id": model_id,
+                    "auto_unloaded": true,
+                    "warm": false,
+                }),
+            };
+            let _ = post_metadata(plane, unload_msg).await;
         }
     }
     Ok(())

@@ -41,6 +41,9 @@ pub trait ControlPlane: Send + Sync {
         &self,
         request: RunnerMessageRequest,
     ) -> Result<RunnerMessageResponse, ControlError>;
+    fn auto_unload_models(&self) -> bool {
+        false
+    }
 }
 
 pub struct HttpControlPlane {
@@ -50,10 +53,17 @@ pub struct HttpControlPlane {
     tenant_id: String,
     poll_timeout_ms: u64,
     token_provider: Arc<dyn TokenProvider>,
+    pub auto_unload_models: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HttpControlPlane {
-    pub fn new(config: &RunnerConfig, token_provider: Arc<dyn TokenProvider>, tenant_id: String, runner_id: String) -> Self {
+    pub fn new(
+        config: &RunnerConfig,
+        token_provider: Arc<dyn TokenProvider>,
+        tenant_id: String,
+        runner_id: String,
+        auto_unload_models: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         let client = Client::builder()
             .use_rustls_tls()
             .timeout(Duration::from_millis(config.poll_timeout_ms + 5_000))
@@ -66,6 +76,7 @@ impl HttpControlPlane {
             tenant_id,
             poll_timeout_ms: config.poll_timeout_ms,
             token_provider,
+            auto_unload_models,
         }
     }
 
@@ -176,5 +187,9 @@ impl ControlPlane for HttpControlPlane {
             .json()
             .await
             .map_err(|_| ControlError::Response)
+    }
+
+    fn auto_unload_models(&self) -> bool {
+        self.auto_unload_models.load(std::sync::atomic::Ordering::Relaxed)
     }
 }

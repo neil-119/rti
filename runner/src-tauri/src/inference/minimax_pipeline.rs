@@ -162,6 +162,36 @@ pub fn generate_minimax_h3_video_chained_with_progress(
     cuda_device_id: usize,
     on_progress: Option<&dyn Fn(ProgressUpdate)>,
 ) -> CandleResult<PathBuf> {
+    generate_minimax_h3_video_chained_with_options(
+        prompt,
+        models_dir,
+        output_mp4,
+        width,
+        height,
+        steps,
+        duration_secs,
+        enable_audio,
+        cuda_device_id,
+        None,
+        on_progress,
+    )
+}
+
+/// Generates an arbitrary-length photorealistic video clip with synchronized 32 kHz stereo audio,
+/// optional custom flow-matching sigma schedule (e.g. FastVideo 8-step/4-step DMD2), and progress reporting.
+pub fn generate_minimax_h3_video_chained_with_options(
+    prompt: &str,
+    models_dir: &Path,
+    output_mp4: &Path,
+    width: usize,
+    height: usize,
+    steps: usize,
+    duration_secs: f64,
+    enable_audio: bool,
+    cuda_device_id: usize,
+    custom_sigmas: Option<Vec<f64>>,
+    on_progress: Option<&dyn Fn(ProgressUpdate)>,
+) -> CandleResult<PathBuf> {
     let num_chunks = if duration_secs <= 0.75 {
         1usize
     } else {
@@ -221,7 +251,31 @@ pub fn generate_minimax_h3_video_chained_with_progress(
     // -----------------------------------------------------------------------
     // Stage 2: MiniMax DiT 50-Block Chained Denoising (alone in VRAM)
     // -----------------------------------------------------------------------
-    let dit_path = models_dir.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors");
+    let dit_candidates = [
+        "fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors",
+        "minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors",
+        "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "fastvideo_fasth3_8step_v2_pruned_bf16.safetensors",
+        "minimax_h3_fl2va_pruned_bf16.safetensors",
+    ];
+    let dit_path = if custom_sigmas.is_some() {
+        dit_candidates
+            .iter()
+            .map(|name| models_dir.join(name))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| models_dir.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors"))
+    } else {
+        let primary = models_dir.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors");
+        if primary.exists() {
+            primary
+        } else {
+            dit_candidates
+                .iter()
+                .map(|name| models_dir.join(name))
+                .find(|p| p.exists())
+                .unwrap_or(primary)
+        }
+    };
     let (all_video_latents_cpu, all_audio_latents_cpu) = {
         let dev2 = Device::new_cuda(cuda_device_id)?;
         let qwen_embed_cuda = qwen_embed_cpu.to_device(&dev2)?;
@@ -239,7 +293,10 @@ pub fn generate_minimax_h3_video_chained_with_progress(
 
         let shift_v = 12.0f64;
         let shift_a = 3.0f64;
-        let sigmas = build_flow_matching_sigmas(steps, shift_v);
+        let sigmas = match custom_sigmas {
+            Some(s) if s.len() >= 2 => s,
+            _ => build_flow_matching_sigmas(steps, shift_v),
+        };
         let total_steps = sigmas.len() - 1;
 
         let mut video_chunks: Vec<Tensor> = Vec::with_capacity(num_chunks);

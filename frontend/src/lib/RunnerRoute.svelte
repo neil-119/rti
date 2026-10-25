@@ -69,6 +69,27 @@
     }
   }
 
+  let updatingUnloadId = $state<string | null>(null);
+
+  async function toggleAutoUnload(runner: Runner) {
+    updatingUnloadId = runner.id;
+    const nextState = !runner.auto_unload_models;
+    try {
+      await api.updateRunner(runner.id, { auto_unload_models: nextState });
+      runner.auto_unload_models = nextState;
+      if (queueModalRunner && queueModalRunner.id === runner.id) {
+        queueModalRunner.auto_unload_models = nextState;
+      }
+      if (queueData) {
+        queueData.auto_unload_models = nextState;
+      }
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Failed to update runner auto-unload setting';
+    } finally {
+      updatingUnloadId = null;
+    }
+  }
+
   function formatWaitTime(secs: number): string {
     if (secs < 60) return `${secs}s`;
     const mins = Math.floor(secs / 60);
@@ -214,6 +235,17 @@
                 <span class="label">Last Seen</span>
                 <span class="value">{runner.last_seen_at ? new Date(runner.last_seen_at).toLocaleTimeString() : 'Recently'}</span>
               </div>
+              <div class="info-item">
+                <span class="label">Auto-Unload</span>
+                <button
+                  type="button"
+                  class="toggle-unload-pill {runner.auto_unload_models ? 'enabled' : 'disabled'}"
+                  onclick={() => toggleAutoUnload(runner)}
+                  disabled={updatingUnloadId === runner.id}
+                  title="Automatically unload models when not in use">
+                  {runner.auto_unload_models ? '⚡ Auto-Unload: ON' : '🔥 Keep Hot in VRAM'}
+                </button>
+              </div>
             </div>
 
             <div class="card-actions">
@@ -307,6 +339,18 @@
             <span class="meta-value warm-badge">
               {queueData?.warm_model_id ? `🔥 ${queueData.warm_model_id}` : '⚪ None (Cold)'}
             </span>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">AUTO-UNLOAD:</span>
+            <button
+              type="button"
+              class="toggle-unload-pill {queueModalRunner.auto_unload_models ? 'enabled' : 'disabled'}"
+              onclick={() => toggleAutoUnload(queueModalRunner!)}
+              disabled={updatingUnloadId === queueModalRunner.id}
+              style="margin-left: 6px; padding: 2px 8px; font-size: 11px;"
+              title="Automatically unload models when not in use">
+              {queueModalRunner.auto_unload_models ? '⚡ ON (Frees VRAM)' : '🔥 OFF (Keep Hot)'}
+            </button>
           </div>
           <div class="meta-item">
             <span class="meta-label">DISPATCH POLICY:</span>
@@ -497,6 +541,39 @@
 </AppShell>
 
 <style>
+  .toggle-unload-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 10px;
+    border-radius: 9999px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: all 0.15s ease;
+  }
+  .toggle-unload-pill.enabled {
+    background: rgba(56, 189, 248, 0.15);
+    border-color: #38bdf8;
+    color: #7dd3fc;
+  }
+  .toggle-unload-pill.enabled:hover {
+    background: rgba(56, 189, 248, 0.25);
+  }
+  .toggle-unload-pill.disabled {
+    background: rgba(249, 115, 22, 0.15);
+    border-color: #f97316;
+    color: #fdba74;
+  }
+  .toggle-unload-pill.disabled:hover {
+    background: rgba(249, 115, 22, 0.25);
+  }
+  .toggle-unload-pill:disabled {
+    opacity: 0.6;
+    cursor: wait;
+  }
+
   .eyebrow { color: #91a9ff; font-size: .75rem; letter-spacing: .16em; font-weight: 600; margin-bottom: 4px; }
   h1 { margin: 0 0 6px 0; font-size: clamp(1.8rem, 4vw, 2.6rem); font-weight: 700; color: #fff; }
   .intro { color: #bac5df; margin: 0; line-height: 1.5; font-size: 0.95rem; }

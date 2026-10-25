@@ -268,7 +268,16 @@
               <span class="field-desc">The human-readable label shown to users in the web dashboard.</span>
               <input type="text" id="runner-name" placeholder="e.g. RTX 5090 PC" />
             </label>
-            <button type="submit" class="submit" style="width: auto;">Save Runner Name</button>
+
+            <label style="display: flex; align-items: flex-start; gap: 12px; margin-bottom: 16px; cursor: pointer;">
+              <input type="checkbox" id="auto-unload-models-toggle" style="width: auto; margin-top: 4px;" />
+              <div>
+                <span class="field-title" style="display: block; font-weight: 600;">Automatically unload models when not in use</span>
+                <span class="field-desc" style="display: block; font-size: 13px; color: var(--text-muted, #888);">Immediately frees GPU VRAM and system memory allocations after each generation finishes when idle.</span>
+              </div>
+            </label>
+
+            <button type="submit" class="submit" style="width: auto;">Save Settings</button>
           </form>
 
           <div class="divider"></div>
