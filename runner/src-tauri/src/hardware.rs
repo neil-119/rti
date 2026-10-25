@@ -690,6 +690,33 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         quants: whisper_quants,
     };
 
+    // Ming 3.0 TTS 0.5B (inclusionAI/Ming-3.0-tts-0.5B) - Pure Audio TTS
+    let ming_quants = vec![
+        ModelQuant {
+            quant_id: "ming_3_0_tts_0_5b_bf16".to_string(),
+            filename: "model.safetensors".to_string(),
+            huggingface_repo: "inclusionAI/Ming-3.0-tts-0.5B".to_string(),
+            huggingface_path: "model.safetensors".to_string(),
+            download_url: "https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5B/resolve/main/model.safetensors".to_string(),
+            precision: "BF16 (44.1 kHz Speech)".to_string(),
+            size_gb: 2.96,
+            min_vram_gb: 4.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("ming-3.0-tts-0.5b", "model.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("ming-3.0-tts-0.5b", "model.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("tts".to_string()),
+        },
+    ];
+
+    let ming_tts_model = ModelDescriptor {
+        id: "ming-3.0-tts-0.5b".to_string(),
+        name: "Ming 3.0 TTS 0.5B (Audio)".to_string(),
+        modality: "Audio".to_string(),
+        author: "inclusionAI / HuggingFace".to_string(),
+        description: "Zero-shot multilingual TTS with paralinguistic tag control ([laughter], [sigh], [breath]) and natural-language voice design.".to_string(),
+        quants: ming_quants,
+    };
+
     // Llama 3.1 Text Companion (Text)
     let llama_quants = vec![
         ModelQuant {
@@ -735,7 +762,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
 
     ModelCatalogResponse {
         specs: specs.clone(),
-        models: vec![minimax_model, fastvideo_model, wan_model, ltx_model, flux_model, whisper_model, llama_model],
+        models: vec![minimax_model, fastvideo_model, wan_model, ltx_model, flux_model, whisper_model, ming_tts_model, llama_model],
         peer_runners,
         pool_summary,
     }
@@ -929,6 +956,23 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
             family: "minimax-h3-fastvideo".to_string(),
             fast_prototyping_quant: proto,
             studio_quality_quant: quality,
+            companion_files: vec![],
+            explanation,
+        })
+    } else if lower_family.contains("ming") || lower_family.contains("tts") {
+        let ming = catalog.models.iter().find(|m| m.id == "ming-3.0-tts-0.5b")
+            .ok_or_else(|| "Ming 3.0 TTS model definition not found".to_string())?;
+
+        let quant = ming.quants[0].clone();
+        let explanation = format!(
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected Ming 3.0 TTS 0.5B ({:.2} GB) for zero-shot 44.1 kHz speech synthesis.",
+            specs.gpu_name, specs.gpu_vram_gb, quant.size_gb
+        );
+
+        Ok(AutoDownloadPlan {
+            family: "ming-3.0-tts-0.5b".to_string(),
+            fast_prototyping_quant: quant.clone(),
+            studio_quality_quant: quant,
             companion_files: vec![],
             explanation,
         })

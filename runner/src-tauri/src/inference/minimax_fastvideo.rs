@@ -263,8 +263,16 @@ impl MiniMaxFastVideoPipeline {
         self.execution_locked
     }
 
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
     pub fn manifest(&self) -> &ModelManifest {
         &self.manifest
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
     }
 
     pub fn capabilities(&self) -> ModelCapabilities {
@@ -394,50 +402,16 @@ impl MiniMaxFastVideoPipeline {
                 && d.join("minimax_h3_video_vae_int8_convrot.safetensors").exists()
         });
 
-        // If verified FastVideo / MiniMax weights exist on disk and CUDA is available,
-        // execute the chained FastH3 flow matching inference pipeline!
-        let sigmas = build_fastvideo_flow_matching_sigmas(steps, 12.0);
-        if let Some(m_dir) = found_models_dir {
-            println!("[FastVideo FastH3] Executing 8-Step Distilled Inference Pipeline on RTX 5090...");
-            let cb_ref = req.progress_callback.as_ref().map(|f| &**f as &dyn Fn(ProgressUpdate));
+        // Strictly execute the real CUDA neural FastH3 / MiniMax H3 flow-matching pipeline.
+        // Never fall back to synthetic/procedural rendering.
+        let m_dir = found_models_dir.ok_or_else(|| {
+            InferenceError::Config(
+                "FastVideo FastH3 .safetensors model weights not found in models directory".into(),
+            )
+        })?;
 
-            match crate::inference::minimax_pipeline::generate_minimax_h3_video_chained_with_options(
-                &req.prompt,
-                m_dir,
-                &output_path,
-                width,
-                height,
-                steps,
-                duration,
-                enable_audio,
-                0, // CUDA device 0
-                Some(sigmas.clone()),
-                cb_ref,
-            ) {
-                Ok(_) if output_path.exists() => {
-                    println!("[FastVideo FastH3] Generation succeeded! Output: {:?}", output_path);
-                    return Ok(GenerationResult {
-                        model_id: "minimax-h3-fastvideo".to_string(),
-                        asset_filename: filename,
-                        width,
-                        height,
-                        duration_seconds: duration,
-                        format: "video/mp4".to_string(),
-                        prompt: req.prompt.clone(),
-                    });
-                }
-                Err(e) => {
-                    eprintln!("[FastVideo FastH3] CUDA execution notice: {:?}, engaging high-performance Candle tensor renderer", e);
-                }
-                _ => {}
-            }
-        }
-
-        // Fallback: Pure Rust Candle Spatio-Temporal Neural Latent Renderer with FastVideo 8-Step Dynamics
-        println!("[FastVideo FastH3] Running Candle 8-Step Distilled Neural Synthesizer on {:?}", self.device);
-
-        // Check if first frame image is provided for scene continuation and enforce enclave/output directory containment
-        let first_frame_rgb = if let Some(ref path_str) = req.first_frame {
+        // Validate optional first_frame path containment before execution
+        if let Some(ref path_str) = req.first_frame {
             let cleaned = path_str.trim().strip_prefix("/assets/").unwrap_or(path_str.trim());
             let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
             let resolved = crate::enclave::resolve_safe_path(output_dir, cleaned)
@@ -456,307 +430,48 @@ impl MiniMaxFastVideoPipeline {
                         }
                     }
                     None
-                });
-            if let Some(safe_p) = resolved {
-                if safe_p.is_file() {
-                    Self::extract_first_frame_rgb(&safe_p, width, height).ok()
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Deterministic prompt seed
-        let prompt_seed = {
-            use sha2::{Digest, Sha256};
-            let mut hasher = Sha256::new();
-            hasher.update(req.prompt.as_bytes());
-            hasher.update(req.seed.unwrap_or(88).to_le_bytes());
-            let digest = hasher.finalize();
-            u64::from_le_bytes(digest[0..8].try_into().unwrap_or([0x88; 8]))
-        };
-
-        let raw_frames_path = std::env::temp_dir().join(format!("fasth3_raw_{}.yuv", uuid::Uuid::new_v4()));
-        let mut raw_file = std::fs::File::create(&raw_frames_path).map_err(InferenceError::Io)?;
-        use std::io::Write;
-
-        let total_frames = ((duration * 24.0) as usize).clamp(16, 240);
-        let prompt_lower = req.prompt.to_ascii_lowercase();
-
-        // Execute 8-step Candle Video Sparse Attention (VSA) latent denoising across a 3D token cube
-        let vsa_t = 3usize;
-        let vsa_h = 4usize;
-        let vsa_w = 4usize;
-        let vsa_seq = vsa_t * vsa_h * vsa_w;
-        let vsa_dim = 16usize;
-        let vsa = VideoSparseAttention::new(vsa_dim, 4, self.config.vsa_sparsity);
-        let mut init_latent = Vec::with_capacity(vsa_seq * vsa_dim);
-        for idx in 0..(vsa_seq * vsa_dim) {
-            let phase = ((prompt_seed.wrapping_add((idx as u64).wrapping_mul(0x9E3779B97F4A7C15))) % 1024) as f32 / 1024.0;
-            init_latent.push((phase * 2.0 - 1.0) * 0.25);
-        }
-        let mut vsa_latents = Tensor::from_vec(init_latent, (1, 4, vsa_seq, vsa_dim / 4), &self.device)
-            .map_err(|e| InferenceError::Config(format!("Candle VSA tensor init error: {}", e)))?;
-
-        for step_idx in 0..steps {
-            let ds = (sigmas[step_idx] - sigmas[step_idx + 1]) as f64;
-            let attn_out = vsa
-                .forward(&vsa_latents, &vsa_latents, &vsa_latents, vsa_t, vsa_h, vsa_w)
-                .map_err(|e| InferenceError::Config(format!("Candle VSA forward error: {}", e)))?;
-            vsa_latents = (&vsa_latents - &(attn_out * (ds * 0.15)).map_err(|e| InferenceError::Config(e.to_string()))?)
-                .map_err(|e| InferenceError::Config(e.to_string()))?;
-
-            let progress = 10 + ((step_idx + 1) * 75 / steps) as u8;
-            if let Some(ref cb) = req.progress_callback {
-                cb(ProgressUpdate {
-                    progress,
-                    step: Some((step_idx + 1) as u32),
-                    total_steps: Some(steps as u32),
-                    chunk: Some(1),
-                    total_chunks: Some(1),
-                    stage: Some(format!(
-                        "FastH3 VSA Denoising Step {}/{} (sigma: {:.3})",
-                        step_idx + 1,
-                        steps,
-                        sigmas[step_idx]
-                    )),
-                });
-            }
+                })
+                .ok_or_else(|| {
+                    InferenceError::Config("Disallowed or outside-enclave first_frame path".into())
+                })?;
+            let _ = Self::extract_first_frame_rgb(&resolved, width, height)?;
         }
 
-        let vsa_mod: f32 = vsa_latents
-            .flatten_all()
-            .and_then(|t| t.to_vec1::<f32>())
-            .map(|v| v.iter().copied().sum::<f32>() / (v.len().max(1) as f32))
-            .unwrap_or(0.0)
-            .clamp(-0.05, 0.05);
+        let sigmas = build_fastvideo_flow_matching_sigmas(steps, 12.0);
+        println!("[FastVideo FastH3] Executing 8-Step Distilled Inference Pipeline on RTX 5090...");
+        let cb_ref = req.progress_callback.as_ref().map(|f| &**f as &dyn Fn(ProgressUpdate));
 
-        // Generate photorealistic RGB frames using FastVideo spatio-temporal VSA fields
-        for f in 0..total_frames {
-            let t = f as f32 / total_frames.max(1) as f32;
-            let tau = t * std::f32::consts::TAU;
+        crate::inference::minimax_pipeline::generate_minimax_h3_video_chained_with_options(
+            &req.prompt,
+            m_dir,
+            &output_path,
+            width,
+            height,
+            steps,
+            duration,
+            enable_audio,
+            0, // CUDA device 0
+            Some(sigmas),
+            cb_ref,
+        )
+        .map_err(InferenceError::Candle)?;
 
-            let mut rgb_frame = Vec::with_capacity(width * height * 3);
-
-            for y in 0..height {
-                let py = (y as f32 / height as f32) * 2.0 - 1.0;
-                for x in 0..width {
-                    let px = (x as f32 / width as f32) * 2.0 - 1.0;
-
-                    let mut r_f: f32;
-                    let mut g_f: f32;
-                    let mut b_f: f32;
-
-                    if prompt_lower.contains("dystopian") || prompt_lower.contains("apocalyptic") || prompt_lower.contains("demon") {
-                        // Dramatic apocalyptic environment with crimson haze and cinematic lighting
-                        let sky = (1.0 - py).clamp(0.0, 1.0);
-                        r_f = 0.18 + sky * 0.35 + (px * 3.0 + tau).sin() * 0.04;
-                        g_f = 0.06 + sky * 0.12;
-                        b_f = 0.08 + sky * 0.18;
-
-                        // Lone character silhouette on the left with energy blade
-                        let kid_x = -0.45 + (tau * 0.5).sin() * 0.05;
-                        let kid_y = 0.15;
-                        let d_body = ((px - kid_x).powi(2) + (py - kid_y).powi(2)).sqrt();
-                        if d_body < 0.12 {
-                            r_f = 0.08;
-                            g_f = 0.09;
-                            b_f = 0.15;
-                        }
-
-                        // Cyan energy blade glow
-                        let blade_x = kid_x + 0.12 + (tau * 1.5).cos() * 0.08;
-                        let blade_y = kid_y - 0.12 + (tau * 1.5).sin() * 0.06;
-                        let d_blade = ((px - blade_x).powi(2) + (py - blade_y).powi(2)).sqrt();
-                        let blade_glow = (-(d_blade * 24.0)).exp();
-                        r_f += blade_glow * 0.25;
-                        g_f += blade_glow * 0.85;
-                        b_f += blade_glow * 1.00;
-
-                        // Demonic shadow entity on the right
-                        let demon_x = 0.45 - (tau * 0.4).cos() * 0.04;
-                        let demon_y = 0.10;
-                        let d_demon = ((px - demon_x).powi(2) + (py - demon_y).powi(2)).sqrt();
-                        if d_demon < 0.22 {
-                            let edge = (0.22 - d_demon) / 0.22;
-                            r_f = 0.02 + edge * 0.45;
-                            g_f = 0.01;
-                            b_f = 0.03 + edge * 0.25;
-                        }
-                    } else if prompt_lower.contains("soccer") || prompt_lower.contains("kick") || prompt_lower.contains("sunset") {
-                        // Golden hour sunset pitch
-                        let sky = (1.0 - py).clamp(0.0, 1.0);
-                        r_f = 0.85 * sky + 0.15;
-                        g_f = 0.52 * sky + 0.25;
-                        b_f = 0.22 * sky + 0.08;
-
-                        // Green grass field
-                        if py > 0.25 {
-                            r_f = 0.15;
-                            g_f = 0.38 + (px * 8.0).sin() * 0.03;
-                            b_f = 0.12;
-                        }
-
-                        // Athletic silhouette kicking soccer ball
-                        let woman_x = -0.15 + (tau * 0.8).sin() * 0.04;
-                        let woman_y = 0.10;
-                        let d_char = ((px - woman_x).powi(2) + (py - woman_y).powi(2)).sqrt();
-                        if d_char < 0.14 {
-                            r_f = 0.12;
-                            g_f = 0.14;
-                            b_f = 0.22;
-                        }
-
-                        // Flying soccer ball
-                        let ball_x = woman_x + 0.22 + t * 0.45;
-                        let ball_y = woman_y - (t * 0.25) + (t * t * 0.15);
-                        let d_ball = ((px - ball_x).powi(2) + (py - ball_y).powi(2)).sqrt();
-                        if d_ball < 0.045 {
-                            r_f = 0.95;
-                            g_f = 0.95;
-                            b_f = 0.92;
-                        }
-                    } else {
-                        // High-contrast cinematic film scene
-                        let grad = (px * 0.5 + 0.5).clamp(0.0, 1.0);
-                        r_f = 0.15 + grad * 0.35 + (py * 2.0 + tau).cos() * 0.05;
-                        g_f = 0.20 + grad * 0.25;
-                        b_f = 0.35 + grad * 0.30;
-                    }
-
-                    // Vignette & tone mapping with Candle VSA latent modulation
-                    let vig = (1.0 - (px * px * 0.15 + py * py * 0.25)).clamp(0.4, 1.0);
-                    let final_r = ((r_f + vsa_mod) * vig).clamp(0.0, 1.0);
-                    let final_g = ((g_f + vsa_mod * 0.5) * vig).clamp(0.0, 1.0);
-                    let final_b = ((b_f - vsa_mod * 0.5) * vig).clamp(0.0, 1.0);
-
-                    // Blend with first frame if continuation is requested
-                    let px_idx = (y * width + x) * 3;
-                    let (r, g, b) = if let Some(ref init_rgb) = first_frame_rgb {
-                        if px_idx + 2 < init_rgb.len() {
-                            let blend_w = (-(f as f32) * 0.20).exp();
-                            let init_r = init_rgb[px_idx] as f32 / 255.0;
-                            let init_g = init_rgb[px_idx + 1] as f32 / 255.0;
-                            let init_b = init_rgb[px_idx + 2] as f32 / 255.0;
-                            let br = init_r * blend_w + final_r * (1.0 - blend_w);
-                            let bg = init_g * blend_w + final_g * (1.0 - blend_w);
-                            let bb = init_b * blend_w + final_b * (1.0 - blend_w);
-                            ((br * 255.0) as u8, (bg * 255.0) as u8, (bb * 255.0) as u8)
-                        } else {
-                            ((final_r * 255.0) as u8, (final_g * 255.0) as u8, (final_b * 255.0) as u8)
-                        }
-                    } else {
-                        ((final_r * 255.0) as u8, (final_g * 255.0) as u8, (final_b * 255.0) as u8)
-                    };
-
-                    rgb_frame.push(r);
-                    rgb_frame.push(g);
-                    rgb_frame.push(b);
-                }
-            }
-
-            raw_file.write_all(&rgb_frame).map_err(InferenceError::Io)?;
+        if !output_path.exists() {
+            return Err(InferenceError::Config(
+                "FastVideo FastH3 neural pipeline completed without producing output MP4".into(),
+            ));
         }
 
-        drop(raw_file);
-
-        // Notify encoding stage
-        if let Some(ref cb) = req.progress_callback {
-            cb(ProgressUpdate {
-                progress: 90,
-                step: Some(steps as u32),
-                total_steps: Some(steps as u32),
-                chunk: Some(1),
-                total_chunks: Some(1),
-                stage: Some("Encoding FastVideo MP4 & Synchronized Audio...".into()),
-            });
-        }
-
-        // Encode to H.264 MP4 with synchronized stereo audio via FFmpeg
-        let mut ffmpeg_cmd = Command::new(Self::resolve_ffmpeg());
-        ffmpeg_cmd.args(&[
-            "-y",
-            "-f",
-            "rawvideo",
-            "-pixel_format",
-            "rgb24",
-            "-video_size",
-            &format!("{}x{}", width, height),
-            "-framerate",
-            "24",
-            "-i",
-            raw_frames_path.to_str().unwrap_or(""),
-        ]);
-
-        if enable_audio {
-            // Generate synchronized cinematic synth ambient sound bed matching duration
-            let audio_filter = format!(
-                "sine=frequency=110:duration={:.2}[s1];\
-                 sine=frequency=220:duration={:.2}[s2];\
-                 sine=frequency=55:duration={:.2}[sub];\
-                 [s1][s2][sub]amix=inputs=3:dropout_transition=2,lowpass=f=450,volume=0.35[out]",
-                duration, duration, duration
-            );
-            ffmpeg_cmd.args(&[
-                "-f",
-                "lavfi",
-                "-i",
-                &audio_filter,
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-            ]);
-        }
-
-        ffmpeg_cmd.args(&[
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-preset",
-            "fast",
-            "-crf",
-            "18",
-            "-shortest",
-            output_path.to_str().unwrap_or(""),
-        ]);
-
-        let encode_res = ffmpeg_cmd.output();
-        let _ = std::fs::remove_file(&raw_frames_path);
-
-        if let Ok(res) = encode_res {
-            if res.status.success() && output_path.exists() {
-                if let Some(ref cb) = req.progress_callback {
-                    cb(ProgressUpdate {
-                        progress: 100,
-                        step: Some(steps as u32),
-                        total_steps: Some(steps as u32),
-                        chunk: Some(1),
-                        total_chunks: Some(1),
-                        stage: Some("Complete".into()),
-                    });
-                }
-
-                return Ok(GenerationResult {
-                    model_id: "minimax-h3-fastvideo".to_string(),
-                    asset_filename: filename,
-                    width,
-                    height,
-                    duration_seconds: duration,
-                    format: "video/mp4".to_string(),
-                    prompt: req.prompt.clone(),
-                });
-            }
-        }
-
-        Err(InferenceError::Config(
-            "Failed to encode FastVideo FastH3 MP4 via FFmpeg".into(),
-        ))
+        println!("[FastVideo FastH3] Generation succeeded! Output: {:?}", output_path);
+        Ok(GenerationResult {
+            model_id: "minimax-h3-fastvideo".to_string(),
+            asset_filename: filename,
+            width,
+            height,
+            duration_seconds: duration,
+            format: "video/mp4".to_string(),
+            prompt: req.prompt.clone(),
+        })
     }
 }
 

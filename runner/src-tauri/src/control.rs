@@ -290,6 +290,44 @@ pub async fn process_job(
 
         let mut gen_handle = tokio::task::spawn_blocking(move || {
             match model_id_owned.as_str() {
+                m if m.starts_with("ming-3.0-tts") || m.contains("ming") || m == "ming-tts" => {
+                    if let Ok(pipeline) = crate::inference::ming_tts::Ming3TtsPipeline::new_with_lock(
+                        crate::inference::ming_tts::Ming3TtsConfig::default(),
+                        manifest,
+                        candle_core::Device::Cpu,
+                        false,
+                    ) {
+                        let audio_req = crate::inference::AudioGenerationRequest {
+                            prompt: req_clone.prompt.clone(),
+                            duration_seconds: req_clone.duration,
+                            sample_rate: Some(44100),
+                            seed: req_clone.seed,
+                            voice_id: None,
+                            voice_description: None,
+                            reference_audio: req_clone.first_frame.clone(),
+                            speed: None,
+                            pitch: None,
+                            emotion: None,
+                            progress_callback: req_clone.progress_callback.clone(),
+                        };
+                        match pipeline.generate_to_file(&audio_req, &enclave_clone) {
+                            Ok(res) => Ok(crate::inference::GenerationResult {
+                                model_id: res.model_id,
+                                asset_filename: res.asset_filename,
+                                width: 0,
+                                height: 0,
+                                duration_seconds: res.duration_seconds,
+                                format: res.format,
+                                prompt: req_clone.prompt.clone(),
+                            }),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        Err(crate::inference::InferenceError::Config(
+                            "Failed to initialize Ming 3.0 TTS pipeline".into(),
+                        ))
+                    }
+                }
                 m if m.starts_with("minimax-h3-fastvideo") || m.contains("fastvideo") => {
                     if let Ok(pipeline) = crate::inference::minimax_fastvideo::MiniMaxFastVideoPipeline::new_with_lock(
                         crate::inference::minimax_fastvideo::MiniMaxFastVideoConfig::default(),

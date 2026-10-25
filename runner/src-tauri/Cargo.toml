@@ -15,7 +15,7 @@ path = "src/main.rs"
 required-features = ["desktop"]
 
 [features]
-default = ["desktop"]
+default = ["desktop", "cuda"]
 desktop = ["dep:tauri"]
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
 

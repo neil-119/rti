@@ -78,7 +78,7 @@ fn test_soccer_generation_fastvideo() {
         steps: Some(8), // 8-step DMD2 distilled sampling
         guidance_scale: Some(6.0),
         audio: Some(true), // Synchronized audio
-        duration: Some(1.0),
+        duration: Some(0.7), // 1 chunk (17 frames @ 24fps) for rapid 8-step test verification
         ..Default::default()
     };
 

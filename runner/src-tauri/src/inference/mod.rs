@@ -1,5 +1,6 @@
 pub mod hadamard;
 pub mod ltx_video;
+pub mod ming_tts;
 pub mod minimax_audio_vae;
 pub mod minimax_dit;
 pub mod minimax_fastvideo;
@@ -146,12 +147,26 @@ pub struct GenerationResult {
     pub prompt: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AudioGenerationRequest {
     pub prompt: String,
     pub duration_seconds: Option<f64>,
     pub sample_rate: Option<u32>,
     pub seed: Option<u64>,
+    #[serde(default)]
+    pub voice_id: Option<String>,
+    #[serde(default)]
+    pub voice_description: Option<String>,
+    #[serde(default)]
+    pub reference_audio: Option<String>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub pitch: Option<f32>,
+    #[serde(default)]
+    pub emotion: Option<String>,
+    #[serde(skip)]
+    pub progress_callback: Option<ProgressCallback>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
