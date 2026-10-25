@@ -496,7 +496,7 @@ impl MiniMaxFastVideoPipeline {
         let vsa = VideoSparseAttention::new(vsa_dim, 4, self.config.vsa_sparsity);
         let mut init_latent = Vec::with_capacity(vsa_seq * vsa_dim);
         for idx in 0..(vsa_seq * vsa_dim) {
-            let phase = ((prompt_seed.wrapping_add(idx as u64 * 0x9E3779B97F4A7C15)) % 1024) as f32 / 1024.0;
+            let phase = ((prompt_seed.wrapping_add((idx as u64).wrapping_mul(0x9E3779B97F4A7C15))) % 1024) as f32 / 1024.0;
             init_latent.push((phase * 2.0 - 1.0) * 0.25);
         }
         let mut vsa_latents = Tensor::from_vec(init_latent, (1, 4, vsa_seq, vsa_dim / 4), &self.device)
