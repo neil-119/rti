@@ -690,7 +690,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         quants: whisper_quants,
     };
 
-    // Ming 3.0 TTS 0.5B (inclusionAI/Ming-3.0-tts-0.5B) - Pure Audio TTS
+    // Ming 3.0 TTS 0.5B (inclusionAI/Ming-3.0-tts-0.5B + spaces/neilrao42/rti-models) - Pure Audio TTS
     let ming_quants = vec![
         ModelQuant {
             quant_id: "ming_3_0_tts_0_5b_bf16".to_string(),
@@ -706,6 +706,20 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             download_progress: if check_model_downloaded("ming-3.0-tts-0.5b", "model.safetensors", &_models_dir) { Some(1.0) } else { None },
             recommended_for: Some("tts".to_string()),
         },
+        ModelQuant {
+            quant_id: "ming_3_0_tts_campplus_safetensors".to_string(),
+            filename: "campplus.safetensors".to_string(),
+            huggingface_repo: "spaces/neilrao42/rti-models".to_string(),
+            huggingface_path: "ming-3.0-tts-0.5b/campplus.safetensors".to_string(),
+            download_url: "https://huggingface.co/spaces/neilrao42/rti-models/resolve/main/ming-3.0-tts-0.5b/campplus.safetensors".to_string(),
+            precision: "FP32 CAM++ Speaker Embedding (Converted SafeTensors)".to_string(),
+            size_gb: 0.03,
+            min_vram_gb: 1.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("ming-3.0-tts-0.5b", "campplus.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("ming-3.0-tts-0.5b", "campplus.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
     ];
 
     let ming_tts_model = ModelDescriptor {
@@ -713,7 +727,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         name: "Ming 3.0 TTS 0.5B (Audio)".to_string(),
         modality: "Audio".to_string(),
         author: "inclusionAI / HuggingFace".to_string(),
-        description: "Zero-shot multilingual TTS with paralinguistic tag control ([laughter], [sigh], [breath]) and natural-language voice design.".to_string(),
+        description: "Zero-shot multilingual TTS with paralinguistic tag control ([laughter], [sigh], [breath]), reference voice cloning (campplus.safetensors + AudioVAE), and natural-language voice design.".to_string(),
         quants: ming_quants,
     };
 
@@ -964,8 +978,14 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
             .ok_or_else(|| "Ming 3.0 TTS model definition not found".to_string())?;
 
         let quant = ming.quants[0].clone();
+        let companions: Vec<ModelQuant> = ming
+            .quants
+            .iter()
+            .filter(|q| q.recommended_for.as_deref() == Some("companion"))
+            .cloned()
+            .collect();
         let explanation = format!(
-            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected Ming 3.0 TTS 0.5B ({:.2} GB) for zero-shot 44.1 kHz speech synthesis.",
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected Ming 3.0 TTS 0.5B ({:.2} GB) + converted CAM++ speaker extractor (campplus.safetensors from spaces/neilrao42/rti-models) for zero-shot 44.1 kHz speech synthesis and reference voice cloning.",
             specs.gpu_name, specs.gpu_vram_gb, quant.size_gb
         );
 
@@ -973,7 +993,7 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
             family: "ming-3.0-tts-0.5b".to_string(),
             fast_prototyping_quant: quant.clone(),
             studio_quality_quant: quant,
-            companion_files: vec![],
+            companion_files: companions,
             explanation,
         })
     } else if lower_family.contains("ltx") {
