@@ -103,6 +103,7 @@ export interface Take {
   voice_id?: string;
   voice_description?: string;
   reference_audio?: string;
+  lip_sync?: boolean;
   progress?: number;
   step?: number;
   total_steps?: number;

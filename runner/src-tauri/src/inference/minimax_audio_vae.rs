@@ -372,3 +372,376 @@ impl BigVGANAudioDecoder {
         Ok(stereo)
     }
 }
+
+/// Snake activation module: x + (1 / alpha) * sin^2(alpha * x)
+pub fn snake_act(x: &Tensor, alpha: &Tensor) -> CandleResult<Tensor> {
+    let c = alpha.dim(1)?;
+    let alpha_reshaped = alpha.reshape((1, c, 1))?;
+    let ax = x.broadcast_mul(&alpha_reshaped)?;
+    let sin_sq = ax.sin()?.sqr()?;
+    let inv_alpha = (alpha_reshaped + 1e-9)?.recip()?;
+    x + sin_sq.broadcast_mul(&inv_alpha)?
+}
+
+/// LayerNorm 1D over channel dimension C for tensor [B, C, T]
+pub fn layer_norm_1d(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> CandleResult<Tensor> {
+    let x_btc = x.permute((0, 2, 1))?.contiguous()?; // [B, T, C]
+    let mean = x_btc.mean_keepdim(candle_core::D::Minus1)?;
+    let variance = x_btc.broadcast_sub(&mean)?.sqr()?.mean_keepdim(candle_core::D::Minus1)?;
+    let x_norm = x_btc.broadcast_sub(&mean)?.broadcast_div(&(variance + eps)?.sqrt()?)?;
+    let c = weight.dim(0)?;
+    let w = weight.reshape((1, 1, c))?;
+    let b = bias.reshape((1, 1, c))?;
+    let out_btc = x_norm.broadcast_mul(&w)?.broadcast_add(&b)?;
+    out_btc.permute((0, 2, 1))?.contiguous()
+}
+
+/// Residual unit in the DAC-lineage waveform encoder
+pub struct EncoderResidualUnit {
+    pub act1_alpha: Tensor,
+    pub conv1_w: Tensor,
+    pub conv1_b: Tensor,
+    pub act2_alpha: Tensor,
+    pub conv2_w: Tensor,
+    pub conv2_b: Tensor,
+}
+
+impl EncoderResidualUnit {
+    pub fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
+        let mut xt = snake_act(x, &self.act1_alpha)?;
+        xt = conv1d_bias(&xt, &self.conv1_w, Some(&self.conv1_b), 3, 1, 1)?;
+        xt = snake_act(&xt, &self.act2_alpha)?;
+        xt = conv1d_bias(&xt, &self.conv2_w, Some(&self.conv2_b), 0, 1, 1)?;
+        x + xt
+    }
+}
+
+/// Downsampling stage in the DAC-lineage waveform encoder
+pub struct EncoderBlock {
+    pub units: Vec<EncoderResidualUnit>,
+    pub act_down_alpha: Tensor,
+    pub down_conv_w: Tensor,
+    pub down_conv_b: Tensor,
+    pub stride: usize,
+    pub padding: usize,
+}
+
+impl EncoderBlock {
+    pub fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
+        let mut cur = x.clone();
+        for unit in &self.units {
+            cur = unit.forward(&cur)?;
+        }
+        cur = snake_act(&cur, &self.act_down_alpha)?;
+        conv1d_bias(
+            &cur,
+            &self.down_conv_w,
+            Some(&self.down_conv_b),
+            self.padding,
+            self.stride,
+            1,
+        )
+    }
+}
+
+/// Pre-block with residual causal self-attention and SwiGLU MLP projection
+pub struct PreBlock {
+    pub norm1_w: Tensor,
+    pub norm1_b: Tensor,
+    pub qkv_w: Tensor,
+    pub qkv_bias: Tensor,
+    pub norm3_w: Tensor,
+    pub norm3_b: Tensor,
+    pub proj_w: Tensor,
+    pub proj_b: Tensor,
+    pub norm2_w: Tensor,
+    pub norm2_b: Tensor,
+    pub attn_proj_w: Tensor,
+    pub attn_proj_b: Tensor,
+    pub mlp_norm_w: Tensor,
+    pub mlp_norm_b: Tensor,
+    pub mlp_w0_w: Tensor,
+    pub mlp_w0_b: Tensor,
+    pub mlp_w1_w: Tensor,
+    pub mlp_w1_b: Tensor,
+    pub mlp_w2_w: Tensor,
+    pub mlp_w2_b: Tensor,
+}
+
+impl PreBlock {
+    pub fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
+        // x is [B, 2048, T]
+        let x_norm1 = layer_norm_1d(x, &self.norm1_w, &self.norm1_b, 1e-5)?;
+        let x_btc = x_norm1.permute((0, 2, 1))?.contiguous()?; // [B, T, 2048]
+        let (b_sz, t_len, _hidden) = (x_btc.dim(0)?, x_btc.dim(1)?, x_btc.dim(2)?);
+
+        let qkv = x_btc
+            .matmul(&self.qkv_w.t()?.contiguous()?)?
+            .broadcast_add(&self.qkv_bias.reshape((1, 1, 6144))?)?;
+
+        let q = qkv.narrow(2, 0, 2048)?;
+        let k = qkv.narrow(2, 2048, 2048)?;
+        let v = qkv.narrow(2, 4096, 2048)?;
+
+        // Multi-head attention (32 heads, head_dim = 64)
+        let num_heads = 32;
+        let head_dim = 64;
+        let q = q.reshape((b_sz, t_len, num_heads, head_dim))?.permute((0, 2, 1, 3))?.contiguous()?;
+        let k = k.reshape((b_sz, t_len, num_heads, head_dim))?.permute((0, 2, 1, 3))?.contiguous()?;
+        let v = v.reshape((b_sz, t_len, num_heads, head_dim))?.permute((0, 2, 1, 3))?.contiguous()?;
+
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        let att = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
+        let att = candle_nn::ops::softmax(&att, candle_core::D::Minus1)?;
+        let out = att.matmul(&v)?; // [B, heads, T, head_dim]
+        let out = out.permute((0, 2, 1, 3))?.contiguous()?.reshape((b_sz, t_len, 2048))?;
+        let out_bct = out.permute((0, 2, 1))?.contiguous()?; // [B, 2048, T]
+        let h = (x + out_bct)?;
+
+        let h_norm = layer_norm_1d(&h, &self.norm3_w, &self.norm3_b, 1e-5)?;
+        let h32 = conv1d_bias(&h_norm, &self.proj_w.reshape((32, 2048, 1))?, Some(&self.proj_b), 0, 1, 1)?;
+
+        let h32_norm = layer_norm_1d(&h32, &self.norm2_w, &self.norm2_b, 1e-5)?;
+        let attn_proj = conv1d_bias(&h32_norm, &self.attn_proj_w.reshape((32, 32, 1))?, Some(&self.attn_proj_b), 0, 1, 1)?;
+        let h32 = (h32 + attn_proj)?;
+
+        let mlp_in = layer_norm_1d(&h32, &self.mlp_norm_w, &self.mlp_norm_b, 1e-5)?;
+        let w0 = conv1d_bias(&mlp_in, &self.mlp_w0_w.reshape((64, 32, 1))?, Some(&self.mlp_w0_b), 0, 1, 1)?;
+        let w1 = conv1d_bias(&mlp_in, &self.mlp_w1_w.reshape((64, 32, 1))?, Some(&self.mlp_w1_b), 0, 1, 1)?;
+        let swiglu = (candle_nn::ops::silu(&w0)? * w1)?;
+        let mlp_out = conv1d_bias(&swiglu, &self.mlp_w2_w.reshape((32, 64, 1))?, Some(&self.mlp_w2_b), 0, 1, 1)?;
+        h32 + mlp_out
+    }
+}
+
+/// Complete Pure Rust BigVGAN v2 Audio VAE Encoder for MiniMax H3
+pub struct BigVGANAudioEncoder {
+    pub conv_in_w: Tensor,
+    pub conv_in_b: Tensor,
+    pub blocks: Vec<EncoderBlock>,
+    pub act_final_alpha: Tensor,
+    pub conv_final_w: Tensor,
+    pub conv_final_b: Tensor,
+    pub pre_block: PreBlock,
+    pub mean_proj_w: Tensor,
+    pub mean_proj_b: Tensor,
+    pub latents_mean: Tensor,
+    pub latents_std: Tensor,
+}
+
+impl BigVGANAudioEncoder {
+    /// Loads BigVGAN Audio VAE Encoder weights from SafeTensors onto target device in FP32
+    pub fn load(path: &Path, device: &Device) -> CandleResult<Self> {
+        let t0 = Instant::now();
+        println!("[RTI Audio VAE Encoder] Loading SafeTensors weights from {:?} onto {:?}...", path, device);
+
+        let sf = SafeTensorsFile::open(path)?;
+
+        let latents_mean = sf.load_tensor("latents_mean", device, DType::F32)?;
+        let latents_std = sf.load_tensor("latents_std", device, DType::F32)?;
+
+        let conv_in_w = sf.load_tensor("encoder.block.0.weight", device, DType::F32)?;
+        let conv_in_b = sf.load_tensor("encoder.block.0.bias", device, DType::F32)?;
+
+        let strides = [2, 4, 4, 5, 5];
+        let paddings = [1, 2, 2, 3, 3];
+        let mut blocks = Vec::with_capacity(5);
+
+        for s in 1..=5 {
+            let mut units = Vec::with_capacity(3);
+            for u in 0..3 {
+                units.push(EncoderResidualUnit {
+                    act1_alpha: sf.load_tensor(
+                        &format!("encoder.block.{}.block.{}.block.0.alpha", s, u),
+                        device,
+                        DType::F32,
+                    )?,
+                    conv1_w: sf.load_tensor(
+                        &format!("encoder.block.{}.block.{}.block.1.weight", s, u),
+                        device,
+                        DType::F32,
+                    )?,
+                    conv1_b: sf.load_tensor(
+                        &format!("encoder.block.{}.block.{}.block.1.bias", s, u),
+                        device,
+                        DType::F32,
+                    )?,
+                    act2_alpha: sf.load_tensor(
+                        &format!("encoder.block.{}.block.{}.block.2.alpha", s, u),
+                        device,
+                        DType::F32,
+                    )?,
+                    conv2_w: sf.load_tensor(
+                        &format!("encoder.block.{}.block.{}.block.3.weight", s, u),
+                        device,
+                        DType::F32,
+                    )?,
+                    conv2_b: sf.load_tensor(
+                        &format!("encoder.block.{}.block.{}.block.3.bias", s, u),
+                        device,
+                        DType::F32,
+                    )?,
+                });
+            }
+
+            let act_down_alpha = sf.load_tensor(&format!("encoder.block.{}.block.3.alpha", s), device, DType::F32)?;
+            let down_conv_w = sf.load_tensor(&format!("encoder.block.{}.block.4.weight", s), device, DType::F32)?;
+            let down_conv_b = sf.load_tensor(&format!("encoder.block.{}.block.4.bias", s), device, DType::F32)?;
+
+            blocks.push(EncoderBlock {
+                units,
+                act_down_alpha,
+                down_conv_w,
+                down_conv_b,
+                stride: strides[s - 1],
+                padding: paddings[s - 1],
+            });
+        }
+
+        let act_final_alpha = sf.load_tensor("encoder.block.6.alpha", device, DType::F32)?;
+        let conv_final_w = sf.load_tensor("encoder.block.7.weight", device, DType::F32)?;
+        let conv_final_b = sf.load_tensor("encoder.block.7.bias", device, DType::F32)?;
+
+        let q_bias = sf.load_tensor("pre_block.attn.q_bias", device, DType::F32)?;
+        let k_bias = sf.load_tensor("pre_block.attn.zero_k_bias", device, DType::F32)?;
+        let v_bias = sf.load_tensor("pre_block.attn.v_bias", device, DType::F32)?;
+        let qkv_bias = Tensor::cat(&[&q_bias, &k_bias, &v_bias], 0)?;
+
+        let pre_block = PreBlock {
+            norm1_w: sf.load_tensor("pre_block.norm1.weight", device, DType::F32)?,
+            norm1_b: sf.load_tensor("pre_block.norm1.bias", device, DType::F32)?,
+            qkv_w: sf.load_tensor("pre_block.attn.qkv.weight", device, DType::F32)?,
+            qkv_bias,
+            norm3_w: sf.load_tensor("pre_block.norm3.weight", device, DType::F32)?,
+            norm3_b: sf.load_tensor("pre_block.norm3.bias", device, DType::F32)?,
+            proj_w: sf.load_tensor("pre_block.proj.weight", device, DType::F32)?,
+            proj_b: sf.load_tensor("pre_block.proj.bias", device, DType::F32)?,
+            norm2_w: sf.load_tensor("pre_block.norm2.weight", device, DType::F32)?,
+            norm2_b: sf.load_tensor("pre_block.norm2.bias", device, DType::F32)?,
+            attn_proj_w: sf.load_tensor("pre_block.attn.proj.weight", device, DType::F32)?,
+            attn_proj_b: sf.load_tensor("pre_block.attn.proj.bias", device, DType::F32)?,
+            mlp_norm_w: sf.load_tensor("pre_block.mlp.norm.weight", device, DType::F32)?,
+            mlp_norm_b: sf.load_tensor("pre_block.mlp.norm.bias", device, DType::F32)?,
+            mlp_w0_w: sf.load_tensor("pre_block.mlp.w0.weight", device, DType::F32)?,
+            mlp_w0_b: sf.load_tensor("pre_block.mlp.w0.bias", device, DType::F32)?,
+            mlp_w1_w: sf.load_tensor("pre_block.mlp.w1.weight", device, DType::F32)?,
+            mlp_w1_b: sf.load_tensor("pre_block.mlp.w1.bias", device, DType::F32)?,
+            mlp_w2_w: sf.load_tensor("pre_block.mlp.w2.weight", device, DType::F32)?,
+            mlp_w2_b: sf.load_tensor("pre_block.mlp.w2.bias", device, DType::F32)?,
+        };
+
+        let mean_proj_w = sf.load_tensor("mean_proj.weight", device, DType::F32)?;
+        let mean_proj_b = sf.load_tensor("mean_proj.bias", device, DType::F32)?;
+
+        println!("[RTI Audio VAE Encoder] Loaded all encoder weights in {:.2?}!", t0.elapsed());
+
+        Ok(Self {
+            conv_in_w,
+            conv_in_b,
+            blocks,
+            act_final_alpha,
+            conv_final_w,
+            conv_final_b,
+            pre_block,
+            mean_proj_w,
+            mean_proj_b,
+            latents_mean,
+            latents_std,
+        })
+    }
+
+    /// Encodes 32 kHz PCM audio samples into MiniMax H3 32-channel continuous audio latents [1, 32, 2, T_audio]
+    pub fn encode(&self, pcm_32k: &[f32], channels: usize, device: &Device) -> CandleResult<Tensor> {
+        let t0 = Instant::now();
+        let num_samples = pcm_32k.len();
+        if num_samples == 0 {
+            return Tensor::zeros((1, 32, 2, 1), DType::F32, device);
+        }
+
+        // De-interleave or replicate mono into left and right channel vectors
+        let (left_vec, right_vec): (Vec<f32>, Vec<f32>) = if channels >= 2 {
+            let half = num_samples / 2;
+            let mut l = Vec::with_capacity(half);
+            let mut r = Vec::with_capacity(half);
+            for i in 0..half {
+                l.push(pcm_32k[2 * i]);
+                r.push(pcm_32k[2 * i + 1]);
+            }
+            (l, r)
+        } else {
+            (pcm_32k.to_vec(), pcm_32k.to_vec())
+        };
+
+        let samples_per_ch = left_vec.len();
+        let left_t = Tensor::from_vec(left_vec, (1, 1, samples_per_ch), device)?;
+        let right_t = Tensor::from_vec(right_vec, (1, 1, samples_per_ch), device)?;
+        let stereo_in = Tensor::cat(&[&left_t, &right_t], 0)?; // [2, 1, samples_per_ch]
+
+        // 1. Initial 1D convolution: 1 -> 64, kernel 7, padding 3
+        let mut x = conv1d_bias(&stereo_in, &self.conv_in_w, Some(&self.conv_in_b), 3, 1, 1)?;
+
+        // 2. 5 Downsampling stages (2 * 4 * 4 * 5 * 5 = 800x temporal downsampling)
+        for block in &self.blocks {
+            x = block.forward(&x)?;
+        }
+
+        // 3. Final activation and convolution: 2048 -> 2048, kernel 3, padding 1
+        x = snake_act(&x, &self.act_final_alpha)?;
+        x = conv1d_bias(&x, &self.conv_final_w, Some(&self.conv_final_b), 1, 1, 1)?;
+
+        // 4. PreBlock residual attention and SwiGLU MLP: 2048 -> 32
+        let h32 = self.pre_block.forward(&x)?;
+
+        // 5. Mean projection: 32 -> 32
+        let mean = conv1d_bias(&h32, &self.mean_proj_w, Some(&self.mean_proj_b), 0, 1, 1)?; // [2, 32, T_audio]
+
+        // 6. Latents normalization via pre-calculated dataset mean and std
+        let lat_mean = self.latents_mean.reshape((1, 32, 1))?;
+        let lat_std = self.latents_std.reshape((1, 32, 1))?;
+        let norm_lat = mean.broadcast_sub(&lat_mean)?.broadcast_div(&lat_std)?; // [2, 32, T_audio]
+
+        // 7. Format into DiT omni-modal audio latent shape [1, 32, 2, T_audio]
+        let left_lat = norm_lat.get(0)?.unsqueeze(1)?;  // [32, 1, T_audio]
+        let right_lat = norm_lat.get(1)?.unsqueeze(1)?; // [32, 1, T_audio]
+        let stereo_lat = Tensor::cat(&[&left_lat, &right_lat], 1)?.unsqueeze(0)?; // [1, 32, 2, T_audio]
+
+        let t_audio = stereo_lat.dim(3)?;
+        println!(
+            "[RTI Audio VAE Encoder] Encoded {} samples ({:.2}s at 32 kHz) -> {} audio latent frames [1, 32, 2, {}] in {:.2?}!",
+            samples_per_ch,
+            samples_per_ch as f64 / 32000.0,
+            t_audio,
+            t_audio,
+            t0.elapsed()
+        );
+
+        Ok(stereo_lat)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_snake_act_computation() {
+        let dev = Device::Cpu;
+        let x = Tensor::from_slice(&[0.0f32, 1.0, 2.0], (1, 3, 1), &dev).unwrap();
+        let alpha = Tensor::from_slice(&[1.0f32, 2.0, 3.0], (1, 3, 1), &dev).unwrap();
+        let out = snake_act(&x, &alpha).unwrap();
+        assert_eq!(out.dims(), &[1, 3, 1]);
+        let vals = out.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        // At x = 0, sin(0) = 0 so out = 0
+        assert!((vals[0] - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_layer_norm_1d() {
+        let dev = Device::Cpu;
+        let x = Tensor::randn(0.0f32, 1.0f32, (1, 32, 10), &dev).unwrap();
+        let w = Tensor::ones(32, DType::F32, &dev).unwrap();
+        let b = Tensor::zeros(32, DType::F32, &dev).unwrap();
+        let out = layer_norm_1d(&x, &w, &b, 1e-5).unwrap();
+        assert_eq!(out.dims(), &[1, 32, 10]);
+    }
+}

@@ -174,6 +174,7 @@ pub fn generate_minimax_h3_video_chained_with_progress(
         cuda_device_id,
         None,
         on_progress,
+        None,
     )
 }
 
@@ -191,6 +192,7 @@ pub fn generate_minimax_h3_video_chained_with_options(
     cuda_device_id: usize,
     custom_sigmas: Option<Vec<f64>>,
     on_progress: Option<&dyn Fn(ProgressUpdate)>,
+    reference_audio_path: Option<&Path>,
 ) -> CandleResult<PathBuf> {
     let num_chunks = if duration_secs <= 0.75 {
         1usize
@@ -276,6 +278,53 @@ pub fn generate_minimax_h3_video_chained_with_options(
                 .unwrap_or(primary)
         }
     };
+    // Optional Reference Speech Audio Latents for Native Frame-Accurate Lip-Sync
+    let ref_audio_latents_cpu: Option<Tensor> = if let Some(ref_path) = reference_audio_path {
+        if ref_path.exists() {
+            let audio_vae_path = models_dir.join("minimax_h3_audio_vae_fp32.safetensors");
+            if audio_vae_path.exists() {
+                println!("[MiniMax Lip-Sync] Loading reference speech from {:?}...", ref_path);
+                match crate::inference::ming_tts::read_wav_mono(ref_path) {
+                    Ok((wav_samples, sr)) => {
+                        let wav_32k = crate::inference::ming_tts::resample_linear(&wav_samples, sr, 32000);
+                        let dev_enc = Device::new_cuda(cuda_device_id)?;
+                        match crate::inference::minimax_audio_vae::BigVGANAudioEncoder::load(&audio_vae_path, &dev_enc) {
+                            Ok(encoder) => {
+                                match encoder.encode(&wav_32k, 1, &dev_enc) {
+                                    Ok(latents) => {
+                                        println!(
+                                            "[MiniMax Lip-Sync] Successfully encoded reference speech into audio latents {:?}",
+                                            latents.dims()
+                                        );
+                                        latents.to_device(&Device::Cpu).ok()
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[MiniMax Lip-Sync] Failed to encode audio latents: {}", e);
+                                        None
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[MiniMax Lip-Sync] Failed to load BigVGANAudioEncoder: {}", e);
+                                None
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[MiniMax Lip-Sync] Failed to read reference WAV: {}", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let (all_video_latents_cpu, all_audio_latents_cpu) = {
         let dev2 = Device::new_cuda(cuda_device_id)?;
         let qwen_embed_cuda = qwen_embed_cpu.to_device(&dev2)?;
@@ -307,19 +356,41 @@ pub fn generate_minimax_h3_video_chained_with_options(
             let t_chunk = Instant::now();
             let time_offset = chunk_idx as f64 * 28.0;
 
+            let ref_chunk_latents = if let Some(ref ref_all) = ref_audio_latents_cpu {
+                let total_ref_t = ref_all.dim(3)?;
+                let start_t = chunk_idx * audio_t;
+                if start_t < total_ref_t {
+                    let slice_len = audio_t.min(total_ref_t - start_t);
+                    let slice = ref_all.narrow(3, start_t, slice_len)?;
+                    let full_slice = if slice_len < audio_t {
+                        let pad = Tensor::zeros((1, 32, 2, audio_t - slice_len), DType::F32, &Device::Cpu)?;
+                        Tensor::cat(&[&slice, &pad], 3)?
+                    } else {
+                        slice
+                    };
+                    Some(full_slice.to_device(&dev2)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             println!(
-                "[RTI Pure Rust Pipeline] Denoising Chunk {}/{} (t_offset: {:.1}, target: {:.2}s..{:.2}s)...",
+                "[RTI Pure Rust Pipeline] Denoising Chunk {}/{} (t_offset: {:.1}, target: {:.2}s..{:.2}s, lip_sync={})...",
                 chunk_idx + 1,
                 num_chunks,
                 time_offset,
                 chunk_idx as f64 * 0.708,
-                (chunk_idx + 1) as f64 * 0.708
+                (chunk_idx + 1) as f64 * 0.708,
+                ref_chunk_latents.is_some()
             );
 
             // Keep master ODE states in FP32
             let init_noise_video = Tensor::randn(0.0f32, 1.0f32, (1, 24, lat_t, lat_h, lat_w), &dev2)?;
             let mut video_latents_f32 = init_noise_video.clone();
-            let mut audio_latents_f32 = Tensor::randn(0.0f32, 1.0f32, (1, 32, 2, audio_t), &dev2)?;
+            let init_noise_audio = Tensor::randn(0.0f32, 1.0f32, (1, 32, 2, audio_t), &dev2)?;
+            let mut audio_latents_f32 = init_noise_audio.clone();
 
             for i in 0..total_steps {
                 let s_cur = sigmas[i];
@@ -335,6 +406,13 @@ pub fn generate_minimax_h3_video_chained_with_options(
                     let anchor_t0 = ((prev_token * (1.0 - s_cur))? + &(init_noise_video.narrow(2, 0, 1)? * s_cur)?)?;
                     let rest_tokens = video_latents_f32.narrow(2, 1, lat_t - 1)?;
                     video_latents_f32 = Tensor::cat(&[&anchor_t0, &rest_tokens], 2)?;
+                }
+
+                // Audio Lock / Lip Sync: inject reference speech latents at timestep sa_cur
+                if let Some(ref ref_aud) = ref_chunk_latents {
+                    let scaled_noise = (&init_noise_audio * sa_cur)?;
+                    let scaled_ref = (ref_aud * (1.0 - sa_cur))?;
+                    audio_latents_f32 = (&scaled_ref + &scaled_noise)?;
                 }
 
                 let video_latents_bf16 = video_latents_f32.to_dtype(dtype)?;

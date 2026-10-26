@@ -856,6 +856,7 @@ pub async fn create_take(
             voice_id: take.voice_id.as_deref(),
             voice_description: take.voice_description.as_deref(),
             reference_audio: take.reference_audio.as_deref(),
+            lip_sync: take.lip_sync,
             owner_uid: &claims.uid,
         },
     )

@@ -524,7 +524,32 @@ impl MiniMaxH3Pipeline {
             let target_w = req.width.unwrap_or(960).clamp(640, 1920);
             let target_h = req.height.unwrap_or(544).clamp(360, 1080);
             let cb_ref = req.progress_callback.as_ref().map(|f| &**f as &dyn Fn(crate::inference::ProgressUpdate));
-            match crate::inference::minimax_pipeline::generate_minimax_h3_video_chained_with_progress(
+            let mut resolved_ref_audio: Option<std::path::PathBuf> = None;
+            if let Some(ref ref_path_str) = req.reference_audio {
+                let cleaned = ref_path_str
+                    .trim()
+                    .strip_prefix("/assets/")
+                    .unwrap_or(ref_path_str.trim());
+                let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
+                let safe_ref = crate::enclave::resolve_safe_path(output_dir, cleaned)
+                    .or_else(|_| crate::enclave::resolve_safe_path(&enclave_root, cleaned))
+                    .ok()
+                    .or_else(|| {
+                        let direct = std::path::PathBuf::from(ref_path_str);
+                        if direct.is_file() {
+                            Some(direct)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(path) = safe_ref {
+                    if path.is_file() {
+                        resolved_ref_audio = Some(path);
+                    }
+                }
+            }
+
+            match crate::inference::minimax_pipeline::generate_minimax_h3_video_chained_with_options(
                 &req.prompt,
                 m_dir,
                 &output_path,
@@ -534,7 +559,9 @@ impl MiniMaxH3Pipeline {
                 target_duration,
                 enable_audio,
                 0,
+                None,
                 cb_ref,
+                resolved_ref_audio.as_deref(),
             ) {
                 Ok(_) if output_path.exists() => {
                     return Ok(GenerationResult {

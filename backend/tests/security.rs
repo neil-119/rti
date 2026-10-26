@@ -111,6 +111,7 @@ async fn queue_take_job(
             voice_id: None,
             voice_description: None,
             reference_audio: None,
+            lip_sync: None,
         },
     )
     .await
@@ -359,6 +360,7 @@ async fn ack_marks_job_received_not_completed() {
             voice_id: None,
             voice_description: None,
             reference_audio: None,
+            lip_sync: None,
             progress: None,
             step: None,
             total_steps: None,

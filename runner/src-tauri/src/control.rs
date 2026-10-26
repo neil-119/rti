@@ -294,6 +294,7 @@ pub async fn process_job(
         let emotion = job.payload.get("emotion").and_then(|v| v.as_str()).map(|s| s.to_string());
         let tts_seed = job.payload.get("seed").and_then(|v| v.as_u64());
         let reference_audio = job.payload.get("reference_audio").and_then(|v| v.as_str()).and_then(resolve_enclave_asset);
+        let lip_sync = job.payload.get("lip_sync").and_then(|v| v.as_bool()).unwrap_or(true);
 
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<crate::inference::ProgressUpdate>(32);
         let last_reported_pct = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
@@ -326,10 +327,12 @@ pub async fn process_job(
             audio: Some(video_ambient_audio),
             audio_duration,
             duration,
+            reference_audio: reference_audio.clone(),
+            lip_sync: Some(lip_sync),
             progress_callback: Some(progress_callback),
         };
 
-        let req_clone = req.clone();
+        let mut req_clone = req.clone();
         let enclave_clone = enclave_dir.clone();
         let model_id_owned = model_id.to_string();
 
@@ -390,6 +393,57 @@ pub async fn process_job(
                     prompt: speech_text,
                 });
             }
+
+            // If dual modality (Video + Speech), synthesize speech first so it can condition video lip sync
+            let synthesized_speech: Option<crate::inference::AudioGenerationResult> = if (enable_speech || speech_prompt.is_some())
+                && !model_id_owned.contains("ming")
+                && !model_id_owned.contains("tts")
+            {
+                let speech_text = speech_prompt
+                    .as_deref()
+                    .unwrap_or(req_clone.prompt.as_str())
+                    .to_string();
+
+                let audio_req = crate::inference::AudioGenerationRequest {
+                    prompt: speech_text,
+                    duration_seconds: req_clone.duration,
+                    sample_rate: Some(44100),
+                    seed: tts_seed.or(req_clone.seed),
+                    voice_id: voice_id.clone(),
+                    voice_description: voice_description.clone(),
+                    reference_audio: reference_audio.clone().or_else(|| req_clone.first_frame.clone()),
+                    speed,
+                    pitch,
+                    emotion: emotion.clone(),
+                    progress_callback: req_clone.progress_callback.clone(),
+                };
+
+                if let Ok(tts_pipeline) = crate::inference::ming_tts::Ming3TtsPipeline::new_with_lock(
+                    crate::inference::ming_tts::Ming3TtsConfig::default(),
+                    ming_manifest,
+                    dev.clone(),
+                    false,
+                ) {
+                    match tts_pipeline.generate_to_file(&audio_req, &enclave_clone) {
+                        Ok(res) => {
+                            if lip_sync {
+                                let speech_wav_path = enclave_clone.join(&res.asset_filename);
+                                req_clone.reference_audio = Some(speech_wav_path.to_string_lossy().to_string());
+                                println!("[Lip-Sync Pipeline] Conditioned video on synthesized speech WAV: {:?}", speech_wav_path);
+                            }
+                            Some(res)
+                        }
+                        Err(e) => {
+                            eprintln!("[Control] Pre-synthesis of speech dialogue failed: {}", e);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             // Case 2: Video Take (or Video + Speech Overlay)
             let video_res = match model_id_owned.as_str() {
@@ -493,88 +547,37 @@ pub async fn process_job(
 
             let mut final_video = video_res?;
 
-            // If speech was also selected, synthesize dialogue and mix/mux with video
-            if (enable_speech || speech_prompt.is_some())
-                && !model_id_owned.contains("ming")
-                && !model_id_owned.contains("tts")
-            {
-                let speech_text = speech_prompt
-                    .as_deref()
-                    .unwrap_or(req_clone.prompt.as_str())
-                    .to_string();
+            // If speech was synthesized, mix/mux with generated video
+            if let Some(speech_res) = synthesized_speech {
+                let raw_video_path = enclave_clone.join(&final_video.asset_filename);
+                let speech_wav_path = enclave_clone.join(&speech_res.asset_filename);
+                let muxed_filename = format!("take_mixed_{}.mp4", uuid::Uuid::new_v4());
+                let muxed_path = enclave_clone.join(&muxed_filename);
 
-                let audio_req = crate::inference::AudioGenerationRequest {
-                    prompt: speech_text,
-                    duration_seconds: Some(final_video.duration_seconds),
-                    sample_rate: Some(44100),
-                    seed: tts_seed.or(req_clone.seed),
-                    voice_id,
-                    voice_description,
-                    reference_audio: reference_audio.or_else(|| req_clone.first_frame.clone()),
-                    speed,
-                    pitch,
-                    emotion,
-                    progress_callback: req_clone.progress_callback.clone(),
-                };
+                let mux_ok = if video_ambient_audio {
+                    // Try mixing ambient audio with speech dialogue
+                    let mix_out = std::process::Command::new(resolve_ffmpeg())
+                        .args([
+                            "-nostdin",
+                            "-y",
+                            "-i", raw_video_path.to_str().unwrap_or(""),
+                            "-i", speech_wav_path.to_str().unwrap_or(""),
+                            "-filter_complex", "[0:a]volume=0.35[amb];[1:a]volume=1.0[vox];[amb][vox]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+                            "-map", "0:v:0",
+                            "-map", "[aout]",
+                            "-c:v", "copy",
+                            "-c:a", "aac",
+                            "-b:a", "192k",
+                            "-shortest",
+                            muxed_path.to_str().unwrap_or(""),
+                        ])
+                        .output();
 
-                if let Ok(tts_pipeline) = crate::inference::ming_tts::Ming3TtsPipeline::new_with_lock(
-                    crate::inference::ming_tts::Ming3TtsConfig::default(),
-                    ming_manifest,
-                    dev,
-                    false,
-                ) {
-                    if let Ok(speech_res) = tts_pipeline.generate_to_file(&audio_req, &enclave_clone) {
-                        let raw_video_path = enclave_clone.join(&final_video.asset_filename);
-                        let speech_wav_path = enclave_clone.join(&speech_res.asset_filename);
-                        let muxed_filename = format!("take_mixed_{}.mp4", uuid::Uuid::new_v4());
-                        let muxed_path = enclave_clone.join(&muxed_filename);
-
-                        let mux_ok = if video_ambient_audio {
-                            // Try mixing ambient audio with speech dialogue
-                            let mix_out = std::process::Command::new(resolve_ffmpeg())
-                                .args([
-                                    "-nostdin",
-                                    "-y",
-                                    "-i", raw_video_path.to_str().unwrap_or(""),
-                                    "-i", speech_wav_path.to_str().unwrap_or(""),
-                                    "-filter_complex", "[0:a]volume=0.35[amb];[1:a]volume=1.0[vox];[amb][vox]amix=inputs=2:duration=first:dropout_transition=2[aout]",
-                                    "-map", "0:v:0",
-                                    "-map", "[aout]",
-                                    "-c:v", "copy",
-                                    "-c:a", "aac",
-                                    "-b:a", "192k",
-                                    "-shortest",
-                                    muxed_path.to_str().unwrap_or(""),
-                                ])
-                                .output();
-
-                            if let Ok(ref out) = mix_out {
-                                if out.status.success() && muxed_path.exists() {
-                                    true
-                                } else {
-                                    // Fallback: raw video might have no audio stream; attach speech directly
-                                    let direct_out = std::process::Command::new(resolve_ffmpeg())
-                                        .args([
-                                            "-nostdin",
-                                            "-y",
-                                            "-i", raw_video_path.to_str().unwrap_or(""),
-                                            "-i", speech_wav_path.to_str().unwrap_or(""),
-                                            "-map", "0:v:0",
-                                            "-map", "1:a:0",
-                                            "-c:v", "copy",
-                                            "-c:a", "aac",
-                                            "-b:a", "192k",
-                                            "-shortest",
-                                            muxed_path.to_str().unwrap_or(""),
-                                        ])
-                                        .output();
-                                    direct_out.map(|o| o.status.success() && muxed_path.exists()).unwrap_or(false)
-                                }
-                            } else {
-                                false
-                            }
+                    if let Ok(ref out) = mix_out {
+                        if out.status.success() && muxed_path.exists() {
+                            true
                         } else {
-                            // Video ambient muted: overlay speech as exclusive audio track
+                            // Fallback: raw video might have no audio stream; attach speech directly
                             let direct_out = std::process::Command::new(resolve_ffmpeg())
                                 .args([
                                     "-nostdin",
@@ -591,13 +594,33 @@ pub async fn process_job(
                                 ])
                                 .output();
                             direct_out.map(|o| o.status.success() && muxed_path.exists()).unwrap_or(false)
-                        };
-
-                        if mux_ok {
-                            let _ = std::fs::remove_file(&raw_video_path);
-                            final_video.asset_filename = muxed_filename;
                         }
+                    } else {
+                        false
                     }
+                } else {
+                    // Video ambient muted: overlay speech as exclusive audio track
+                    let direct_out = std::process::Command::new(resolve_ffmpeg())
+                        .args([
+                            "-nostdin",
+                            "-y",
+                            "-i", raw_video_path.to_str().unwrap_or(""),
+                            "-i", speech_wav_path.to_str().unwrap_or(""),
+                            "-map", "0:v:0",
+                            "-map", "1:a:0",
+                            "-c:v", "copy",
+                            "-c:a", "aac",
+                            "-b:a", "192k",
+                            "-shortest",
+                            muxed_path.to_str().unwrap_or(""),
+                        ])
+                        .output();
+                    direct_out.map(|o| o.status.success() && muxed_path.exists()).unwrap_or(false)
+                };
+
+                if mux_ok {
+                    let _ = std::fs::remove_file(&raw_video_path);
+                    final_video.asset_filename = muxed_filename;
                 }
             }
 

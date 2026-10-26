@@ -88,6 +88,12 @@ pub struct GenerationRequest {
     /// Target duration in seconds (parsed or explicitly provided)
     #[serde(default)]
     pub duration: Option<f64>,
+    /// Optional reference audio path for audio-conditioned video generation / lip-sync
+    #[serde(default)]
+    pub reference_audio: Option<String>,
+    /// Whether lip-sync visual conditioning is enabled
+    #[serde(default)]
+    pub lip_sync: Option<bool>,
     /// Optional progress callback (reporting progress %, current step, chunk, and stage)
     #[serde(skip)]
     pub progress_callback: Option<ProgressCallback>,

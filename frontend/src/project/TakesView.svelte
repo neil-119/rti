@@ -21,6 +21,7 @@
     setTakeEnableVideo,
     setTakeEnableSpeech,
     setTakeVideoAmbientAudio,
+    setTakeLipSync,
     setTakeSpeechPrompt,
     setTakeVoiceMode,
     setTakeVoiceId,
@@ -591,6 +592,19 @@
                 <Icon name="audio" size={13} />
                 <span>{projectState.takeGenSettings.videoAmbientAudio ? "Ambient On" : "Ambient Muted"}</span>
               </button>
+
+              <!-- Lip Sync Toggle Button (when both Video and Speech are enabled) -->
+              {#if projectState.takeGenSettings.enableSpeech}
+                <button
+                  type="button"
+                  class="toolbar-toggle-btn {projectState.takeGenSettings.lipSync ? 'active' : ''}"
+                  onclick={() => setTakeLipSync(!projectState.takeGenSettings.lipSync)}
+                  title={projectState.takeGenSettings.lipSync ? "Lip Sync Enabled: Character mouth movements will be conditioned on spoken dialogue phonemes" : "Lip Sync Disabled: Standard video generation with speech overlay"}
+                >
+                  <span class="btn-emoji">👄</span>
+                  <span>{projectState.takeGenSettings.lipSync ? "Lip Sync On" : "Lip Sync Off"}</span>
+                </button>
+              {/if}
             </div>
           </div>
         </div>

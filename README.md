@@ -52,6 +52,15 @@ The speech prompt supports inline paralinguistic emotion and non-verbal expressi
 - **Ambient On**: Background environmental sounds from video models (e.g. BigVGAN v2 in MiniMax FastVideo) are mixed under spoken dialogue with automatic volume ducking (`amix` filter).
 - **Ambient Muted**: Ambient track is suppressed; Ming 3.0 speech dialogue is applied as the sole exclusive audio track.
 
+### 5. Native Audio-Conditioned Lip Sync (MiniMax H3 & FastVideo FastH3)
+- When both Video and Speech are enabled, creators can toggle **`👄 Lip Sync On`** or **`👄 Lip Sync Off`**.
+- **Lip Sync On (Native Audio-Lock Conditioning)**:
+  - Speech dialogue is synthesized first via `Ming3TtsPipeline`, producing studio-quality 44.1 kHz audio.
+  - The waveform is resampled to 32 kHz and encoded into MiniMax's 32-channel continuous audio latent space (`[1, 32, 2, T]`) using the pure-Rust `BigVGANAudioEncoder` (weights inside `minimax_h3_audio_vae_fp32.safetensors`).
+  - During the flow-matching denoising process, video latents attend directly to the speech audio tokens across the Omni-Modal DiT's cross-attention layers.
+  - Mouth geometry, jaw movement, and facial visemes in the generated video are frame-accurately aligned with the spoken phonemes.
+- **Lip Sync Off**: Video is generated normally with speech dialogue overlaid/mixed post-generation.
+
 ---
 
 ## Model Weight Policy

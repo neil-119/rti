@@ -156,6 +156,9 @@
       {#if take.reference_audio}
         <span class="modality-tag clone" title="Cloned from reference audio">🗣️ Cloned</span>
       {/if}
+      {#if take.lip_sync && take.enable_video !== false && (take.enable_speech || take.speech_prompt)}
+        <span class="modality-tag lipsync" title="Frame-accurate speech lip sync enabled">👄 Lip-Sync</span>
+      {/if}
       <span>{take.created_at ? new Date(take.created_at).toLocaleTimeString() : ''}</span>
     </div>
   </div>
@@ -325,6 +328,11 @@
     color: #f59e0b;
     background: rgba(245, 158, 11, 0.12);
     border: 1px solid rgba(245, 158, 11, 0.25);
+  }
+  .modality-tag.lipsync {
+    color: #f472b6;
+    background: rgba(236, 72, 153, 0.12);
+    border: 1px solid rgba(236, 72, 153, 0.25);
   }
   .prioritized-badge {
     color: #f59e0b;

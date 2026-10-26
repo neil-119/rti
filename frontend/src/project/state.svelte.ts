@@ -30,6 +30,7 @@ export const state = $state({
     enableVideo: false,
     enableSpeech: false,
     videoAmbientAudio: true,
+    lipSync: true,
     duration: '0:05',
     res: '720p',
     quality: 'production' as 'preview' | 'production',
@@ -162,6 +163,10 @@ export function setTakeVideoAmbientAudio(a: boolean): void {
   state.takeGenSettings.videoAmbientAudio = a;
 }
 
+export function setTakeLipSync(ls: boolean): void {
+  state.takeGenSettings.lipSync = ls;
+}
+
 export function setTakeSpeechPrompt(sp: string): void {
   state.takeGenSettings.speechPrompt = sp;
 }
@@ -257,6 +262,7 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
       voice_id: enableSpeech ? (voiceId || undefined) : undefined,
       voice_description: enableSpeech && state.takeGenSettings.voiceMode === 'design' ? (voiceDescription || undefined) : undefined,
       reference_audio: enableSpeech && state.takeGenSettings.voiceMode === 'clone' ? (referenceAudio || undefined) : undefined,
+      lip_sync: enableVideo && enableSpeech ? state.takeGenSettings.lipSync : undefined,
       first_frame: firstFrame || undefined,
       references: references.length > 0 ? references : undefined,
       continuation: intentMode === 'continuation',

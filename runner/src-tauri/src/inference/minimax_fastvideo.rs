@@ -276,7 +276,7 @@ impl MiniMaxFastVideoPipeline {
             model_id: "minimax-h3-fastvideo".to_string(),
             display_name: "MiniMax H3 FastVideo (8-Step Distilled)".to_string(),
             supports_first_frame: true,
-            supports_references: false,
+            supports_references: true,
             default_quant: "int8".to_string(),
             available_quants: vec!["int8".into(), "bf16".into(), "fp8".into()],
             default_resolution: "720p".to_string(),
@@ -433,6 +433,33 @@ impl MiniMaxFastVideoPipeline {
             let _ = Self::extract_first_frame_rgb(&resolved, width, height)?;
         }
 
+        // Validate and resolve reference audio for native frame-accurate lip sync
+        let mut resolved_ref_audio: Option<std::path::PathBuf> = None;
+        if let Some(ref ref_path_str) = req.reference_audio {
+            let cleaned = ref_path_str
+                .trim()
+                .strip_prefix("/assets/")
+                .unwrap_or(ref_path_str.trim());
+            let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
+            let safe_ref = crate::enclave::resolve_safe_path(output_dir, cleaned)
+                .or_else(|_| crate::enclave::resolve_safe_path(&enclave_root, cleaned))
+                .ok()
+                .or_else(|| {
+                    let direct = std::path::PathBuf::from(ref_path_str);
+                    if direct.is_file() {
+                        Some(direct)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(path) = safe_ref {
+                if path.is_file() {
+                    println!("[FastVideo FastH3] Resolved reference speech audio for lip sync: {:?}", path);
+                    resolved_ref_audio = Some(path);
+                }
+            }
+        }
+
         let sigmas = build_fastvideo_flow_matching_sigmas(steps, 12.0);
         println!("[FastVideo FastH3] Executing 8-Step Distilled Inference Pipeline on RTX 5090...");
         let cb_ref = req.progress_callback.as_ref().map(|f| &**f as &dyn Fn(ProgressUpdate));
@@ -449,6 +476,7 @@ impl MiniMaxFastVideoPipeline {
             0, // CUDA device 0
             Some(sigmas),
             cb_ref,
+            resolved_ref_audio.as_deref(),
         )
         .map_err(InferenceError::Candle)?;
 
