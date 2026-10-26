@@ -173,9 +173,14 @@ pub async fn process_job(
             }
             discovered
         } else {
+            let filename = if safe_model_id.contains("ming") || safe_model_id.contains("tts") {
+                "model.safetensors"
+            } else {
+                "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+            };
             let model_file = std::path::PathBuf::from(format!(
-                r"C:\repos\rti\models\{}\minimax_h3_fl2va_pruned_int8_convrot.safetensors",
-                safe_model_id
+                r"C:\repos\rti\models\{}\{}",
+                safe_model_id, filename
             ));
             let safetensor_files = if model_file.exists() {
                 vec![model_file]
@@ -250,6 +255,14 @@ pub async fn process_job(
             .get("duration")
             .and_then(|v| v.as_f64());
 
+        let voice_id = job.payload.get("voice_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let voice_description = job.payload.get("voice_description").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let speed = job.payload.get("speed").and_then(|v| v.as_f64()).map(|f| f as f32);
+        let pitch = job.payload.get("pitch").and_then(|v| v.as_f64()).map(|f| f as f32);
+        let emotion = job.payload.get("emotion").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let tts_seed = job.payload.get("seed").and_then(|v| v.as_u64());
+        let reference_audio = job.payload.get("reference_audio").and_then(|v| v.as_str()).and_then(resolve_enclave_asset);
+
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<crate::inference::ProgressUpdate>(32);
         let last_reported_pct = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
 
@@ -290,42 +303,44 @@ pub async fn process_job(
 
         let mut gen_handle = tokio::task::spawn_blocking(move || {
             match model_id_owned.as_str() {
-                m if m.starts_with("ming-3.0-tts") || m.contains("ming") || m == "ming-tts" => {
-                    if let Ok(pipeline) = crate::inference::ming_tts::Ming3TtsPipeline::new_with_lock(
+                m if m == "ming-3.0-tts-0.5b" || m.starts_with("ming-3.0-tts") || m == "ming-tts" => {
+                    let audio_req = crate::inference::AudioGenerationRequest {
+                        prompt: req_clone.prompt.clone(),
+                        duration_seconds: req_clone.duration,
+                        sample_rate: Some(44100),
+                        seed: tts_seed.or(req_clone.seed),
+                        voice_id,
+                        voice_description,
+                        reference_audio: reference_audio.or_else(|| req_clone.first_frame.clone()),
+                        speed,
+                        pitch,
+                        emotion,
+                        progress_callback: req_clone.progress_callback.clone(),
+                    };
+                    match crate::inference::ming_tts::Ming3TtsPipeline::new_with_lock(
                         crate::inference::ming_tts::Ming3TtsConfig::default(),
                         manifest,
                         candle_core::Device::Cpu,
                         false,
                     ) {
-                        let audio_req = crate::inference::AudioGenerationRequest {
-                            prompt: req_clone.prompt.clone(),
-                            duration_seconds: req_clone.duration,
-                            sample_rate: Some(44100),
-                            seed: req_clone.seed,
-                            voice_id: None,
-                            voice_description: None,
-                            reference_audio: req_clone.first_frame.clone(),
-                            speed: None,
-                            pitch: None,
-                            emotion: None,
-                            progress_callback: req_clone.progress_callback.clone(),
-                        };
-                        match pipeline.generate_to_file(&audio_req, &enclave_clone) {
-                            Ok(res) => Ok(crate::inference::GenerationResult {
-                                model_id: res.model_id,
-                                asset_filename: res.asset_filename,
-                                width: 0,
-                                height: 0,
-                                duration_seconds: res.duration_seconds,
-                                format: res.format,
-                                prompt: req_clone.prompt.clone(),
-                            }),
-                            Err(e) => Err(e),
+                        Ok(pipeline) => {
+                            match pipeline.generate_to_file(&audio_req, &enclave_clone) {
+                                Ok(res) => Ok(crate::inference::GenerationResult {
+                                    model_id: res.model_id,
+                                    asset_filename: res.asset_filename,
+                                    width: 0,
+                                    height: 0,
+                                    duration_seconds: res.duration_seconds,
+                                    format: res.format,
+                                    prompt: req_clone.prompt.clone(),
+                                }),
+                                Err(e) => Err(e),
+                            }
                         }
-                    } else {
-                        Err(crate::inference::InferenceError::Config(
-                            "Failed to initialize Ming 3.0 TTS pipeline".into(),
-                        ))
+                        Err(e) => Err(crate::inference::InferenceError::Config(format!(
+                            "Failed to initialize Ming 3.0 TTS pipeline: {}",
+                            e
+                        ))),
                     }
                 }
                 m if m.starts_with("minimax-h3-fastvideo") || m.contains("fastvideo") => {

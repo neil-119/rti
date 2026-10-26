@@ -263,10 +263,6 @@ impl MiniMaxFastVideoPipeline {
         self.execution_locked
     }
 
-    pub fn device(&self) -> &Device {
-        &self.device
-    }
-
     pub fn manifest(&self) -> &ModelManifest {
         &self.manifest
     }
