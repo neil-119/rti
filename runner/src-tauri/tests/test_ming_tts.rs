@@ -93,6 +93,27 @@ fn test_ming_tts_speech_synthesis_44khz() {
     let canonical_file = out_dir.join("ming_tts_sample.wav");
     std::fs::copy(&generated_file, &canonical_file).expect("copy ming_tts_sample.wav");
 
+    // 5b. Generate speech for user requested prompt with [laugh] tag
+    let user_prompt = "hello world! The weather is mighty cloudy today! [laugh] But hey, at least there's no rain!".to_string();
+    let req_user = AudioGenerationRequest {
+        prompt: user_prompt.clone(),
+        duration_seconds: Some(4.0),
+        sample_rate: Some(44100),
+        seed: Some(1337),
+        voice_id: Some("weather_reporter".into()),
+        voice_description: Some("Lively conversational narrator with cheerful inflection".into()),
+        reference_audio: None,
+        speed: Some(1.0),
+        pitch: Some(1.0),
+        emotion: Some("cheerful".into()),
+        progress_callback: None,
+    };
+    let res_user = pipe_locked.generate_to_file(&req_user, &out_dir).expect("User weather prompt TTS generation");
+    let user_generated_file = out_dir.join(&res_user.asset_filename);
+    assert!(user_generated_file.exists());
+    let canonical_user_file = out_dir.join("ming_tts_weather_sample.wav");
+    std::fs::copy(&user_generated_file, &canonical_user_file).expect("copy ming_tts_weather_sample.wav");
+
     // 6. Inspect WAV header to ensure exact 44.1 kHz PCM standard
     let wav_bytes = std::fs::read(&canonical_file).expect("Read canonical WAV");
     assert!(wav_bytes.len() > 44, "WAV must have data beyond header");
@@ -133,6 +154,25 @@ fn test_ming_tts_speech_synthesis_44khz() {
 
     println!("  [Ming 3.0 TTS] Audio generated: {}", canonical_file.display());
     println!("  [Ming 3.0 TTS] Size: {} bytes ({:.2}s @ 44.1 kHz)", wav_bytes.len(), res.duration_seconds);
+
+    let user_wav_bytes = std::fs::read(&canonical_user_file).expect("Read canonical user WAV");
+    println!("  [Ming 3.0 TTS Weather Prompt] Audio generated: {}", canonical_user_file.display());
+    println!("  [Ming 3.0 TTS Weather Prompt] Size: {} bytes ({:.2}s @ 44.1 kHz)", user_wav_bytes.len(), res_user.duration_seconds);
+
+    if let Ok(output) = Command::new(ffprobe_bin)
+        .args([
+            "-v", "error",
+            "-show_entries", "stream=codec_name,sample_rate,channels",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            canonical_user_file.to_str().unwrap(),
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let info = String::from_utf8_lossy(&output.stdout);
+            println!("  [ffprobe weather verification]: {}", info.trim().replace('\n', ", "));
+        }
+    }
 
     // 8. Clean up test fixture
     let _ = std::fs::remove_dir_all(&test_dir);

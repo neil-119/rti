@@ -182,6 +182,7 @@ pub struct ParalinguisticProcessor;
 impl ParalinguisticProcessor {
     pub const SUPPORTED_TAGS: &'static [&'static str] = &[
         "[laughter]",
+        "[laugh]",
         "[sigh]",
         "[breath]",
         "[cough]",
@@ -1028,6 +1029,13 @@ mod tests {
         assert_eq!(tags2[1].0, 1);
         assert_eq!(tags2[1].1, "[laughter]");
         assert_eq!(clean2, "  ");
+
+        // Verify [laugh] alias
+        let input3 = "hello world! The weather is mighty cloudy today! [laugh] But hey, at least there's no rain!";
+        let (clean3, tags3) = ParalinguisticProcessor::parse_controls(input3);
+        assert!(!clean3.contains("[laugh]"));
+        assert_eq!(tags3.len(), 1);
+        assert_eq!(tags3[0].1, "[laugh]");
     }
 
     #[test]
