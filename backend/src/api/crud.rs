@@ -849,6 +849,13 @@ pub async fn create_take(
             continuation: dto.continuation,
             audio: take.audio,
             audio_duration: take.audio_duration.as_deref(),
+            enable_video: take.enable_video,
+            enable_speech: take.enable_speech,
+            video_ambient_audio: take.video_ambient_audio,
+            speech_prompt: take.speech_prompt.as_deref(),
+            voice_id: take.voice_id.as_deref(),
+            voice_description: take.voice_description.as_deref(),
+            reference_audio: take.reference_audio.as_deref(),
             owner_uid: &claims.uid,
         },
     )

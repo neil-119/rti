@@ -27,12 +27,20 @@ export const state = $state({
   error: null as string | null,
   project: null as Project | null,
   takeGenSettings: {
+    enableVideo: false,
+    enableSpeech: false,
+    videoAmbientAudio: true,
     duration: '0:05',
     res: '720p',
     quality: 'production' as 'preview' | 'production',
     modelId: 'wan-2.1',
     quant: 'fp16',
     prompt: '',
+    speechPrompt: '',
+    voiceMode: 'preset' as 'preset' | 'design' | 'clone',
+    voiceId: 'US_Stella',
+    voiceDescription: '',
+    referenceAudio: null as string | null,
     intentMode: 't2v' as 't2v' | 'continuation' | 'reference',
     selectedReferenceAssetId: null as string | null,
     firstFrame: null as string | null,
@@ -47,6 +55,7 @@ export const state = $state({
 
 export interface CreateTakeOptions {
   customPrompt?: string;
+  customSpeechPrompt?: string;
   duration?: string;
   res?: string;
   quality?: 'preview' | 'production';
@@ -57,6 +66,12 @@ export interface CreateTakeOptions {
   references?: string[];
   audio?: boolean;
   audioDuration?: string;
+  enableVideo?: boolean;
+  enableSpeech?: boolean;
+  videoAmbientAudio?: boolean;
+  voiceId?: string;
+  voiceDescription?: string;
+  referenceAudio?: string | null;
 }
 
 export function getPreviousScene(): Scene | null {
@@ -135,6 +150,38 @@ export function setTakePrompt(p: string): void {
   state.takeGenSettings.prompt = p;
 }
 
+export function setTakeEnableVideo(v: boolean): void {
+  state.takeGenSettings.enableVideo = v;
+}
+
+export function setTakeEnableSpeech(s: boolean): void {
+  state.takeGenSettings.enableSpeech = s;
+}
+
+export function setTakeVideoAmbientAudio(a: boolean): void {
+  state.takeGenSettings.videoAmbientAudio = a;
+}
+
+export function setTakeSpeechPrompt(sp: string): void {
+  state.takeGenSettings.speechPrompt = sp;
+}
+
+export function setTakeVoiceMode(vm: 'preset' | 'design' | 'clone'): void {
+  state.takeGenSettings.voiceMode = vm;
+}
+
+export function setTakeVoiceId(vid: string): void {
+  state.takeGenSettings.voiceId = vid;
+}
+
+export function setTakeVoiceDescription(vd: string): void {
+  state.takeGenSettings.voiceDescription = vd;
+}
+
+export function setTakeReferenceAudio(ra: string | null): void {
+  state.takeGenSettings.referenceAudio = ra;
+}
+
 export function setTakeAudio(a: boolean): void {
   state.takeGenSettings.audio = a;
 }
@@ -149,9 +196,26 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
     const sceneId = state.selectedSceneId ?? state.scenes[0]?.id;
     if (!sceneId) throw new Error('No scene');
     const api = createRtiApiClient();
-    const modelId = options.modelId || state.takeGenSettings.modelId || state.modelState.takes || 'wan-2.1';
+
+    const enableVideo = options.enableVideo !== undefined ? options.enableVideo : state.takeGenSettings.enableVideo;
+    const enableSpeech = options.enableSpeech !== undefined ? options.enableSpeech : state.takeGenSettings.enableSpeech;
+
+    if (!enableVideo && !enableSpeech) {
+      throw new Error('Please select at least one modality (Video or Speech) to generate a take.');
+    }
+
+    const videoAmbientAudio = options.videoAmbientAudio !== undefined ? options.videoAmbientAudio : state.takeGenSettings.videoAmbientAudio;
+    const targetModelId = enableVideo
+      ? (options.modelId || state.takeGenSettings.modelId || state.modelState.takes || 'wan-2.1')
+      : 'ming-3.0-tts-0.5b';
+
     const currentScene = state.scenes.find((s) => s.id === sceneId);
-    const prompt = options.customPrompt || state.takeGenSettings.prompt || currentScene?.description || 'Cinematic shot';
+    const prompt = options.customPrompt !== undefined ? options.customPrompt : (state.takeGenSettings.prompt || currentScene?.description || 'Cinematic shot');
+    const speechPrompt = options.customSpeechPrompt !== undefined ? options.customSpeechPrompt : state.takeGenSettings.speechPrompt;
+    const voiceId = options.voiceId || state.takeGenSettings.voiceId;
+    const voiceDescription = options.voiceDescription || state.takeGenSettings.voiceDescription;
+    const referenceAudio = options.referenceAudio !== undefined ? options.referenceAudio : state.takeGenSettings.referenceAudio;
+
     const duration = options.duration || state.takeGenSettings.duration || '0:05';
     const res = options.res || state.takeGenSettings.res || '720p';
     const quality = options.quality || state.takeGenSettings.quality || 'production';
@@ -172,20 +236,27 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
       }
     }
 
-    const audio = options.audio !== undefined ? options.audio : state.takeGenSettings.audio;
+    const audio = videoAmbientAudio;
     const audioDuration = options.audioDuration || state.takeGenSettings.audioDuration || 'match';
 
     const newTake = await api.createTake({
       scene_id: sceneId,
       take_number: state.takes.length + 1,
-      model_id: modelId,
-      prompt,
+      model_id: targetModelId,
+      prompt: enableVideo ? prompt : undefined,
       duration,
       res,
       quality,
       quant,
       audio,
       audio_duration: audioDuration !== 'match' ? audioDuration : undefined,
+      enable_video: enableVideo,
+      enable_speech: enableSpeech,
+      video_ambient_audio: videoAmbientAudio,
+      speech_prompt: enableSpeech ? (speechPrompt || undefined) : undefined,
+      voice_id: enableSpeech ? (voiceId || undefined) : undefined,
+      voice_description: enableSpeech && state.takeGenSettings.voiceMode === 'design' ? (voiceDescription || undefined) : undefined,
+      reference_audio: enableSpeech && state.takeGenSettings.voiceMode === 'clone' ? (referenceAudio || undefined) : undefined,
       first_frame: firstFrame || undefined,
       references: references.length > 0 ? references : undefined,
       continuation: intentMode === 'continuation',
@@ -193,11 +264,14 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
     });
     state.takes = [...state.takes, newTake];
     const qualityBadge = quality === 'preview' ? '⚡ PREVIEW' : '🎬 PRODUCTION';
-    const audioBadge = audio ? (audioDuration !== 'match' ? ` · 🎵 Audio (${audioDuration})` : ' · 🎵 Audio') : ' · 🔇 Video Only';
-    const modeBadge = intentMode === 'continuation' ? ' · 🔄 Continuation' : intentMode === 'reference' ? ' · 🎨 Reference' : '';
+    const modalityBadge = enableVideo && enableSpeech
+      ? ' · 🎬 Video + 🎙️ Speech'
+      : enableVideo
+        ? ' · 🎬 Video Only'
+        : ' · 🎙️ Speech Only';
     showProjectToast(
-      `${qualityBadge} Generation Started`,
-      `Queued Take ${newTake.take_number} (${duration}, ${res}, ${quant.toUpperCase()}${audioBadge}${modeBadge}) with ${modelId.toUpperCase()}.`,
+      `${qualityBadge} Take Queued`,
+      `Queued Take ${newTake.take_number} (${duration}, ${res}${modalityBadge}) with ${targetModelId.toUpperCase()}.`,
     );
 
     // Poll for completion

@@ -96,6 +96,13 @@ export interface Take {
   prompt?: string;
   audio?: boolean;
   audio_duration?: string;
+  enable_video?: boolean;
+  enable_speech?: boolean;
+  video_ambient_audio?: boolean;
+  speech_prompt?: string;
+  voice_id?: string;
+  voice_description?: string;
+  reference_audio?: string;
   progress?: number;
   step?: number;
   total_steps?: number;

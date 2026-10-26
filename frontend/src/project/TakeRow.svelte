@@ -115,7 +115,13 @@
     }
   }}
 >
-  <div class="take-thumb" style:background-image={sanitizeCssUrl(take.image)} style:background-position={sanitizeCssPos(take.pos)}></div>
+  {#if take.enable_video === false}
+    <div class="take-thumb audio-take-thumb" title="Speech Audio Take (44.1 kHz WAV)">
+      <Icon name="audio" size={20} />
+    </div>
+  {:else}
+    <div class="take-thumb" style:background-image={sanitizeCssUrl(take.image)} style:background-position={sanitizeCssPos(take.pos)}></div>
+  {/if}
   <div class="take-copy">
     <h3>
       Take {take.take_number ?? take.id}
@@ -133,11 +139,22 @@
       {:else}
         <span class="quality-badge prod">🎬 PROD</span>
       {/if}
-      <span class="model-tag">{take.model_id || 'minimax-h3'}</span>
+      <span class="model-tag">{take.model_id || 'wan-2.1'}</span>
       <span>{take.duration || '0:05'}</span>
       <span>{take.res || '720p'}</span>
-      {#if take.audio !== false}
-        <span class="audio-badge" title="Includes synchronized audio">🎵 Audio</span>
+      {#if take.enable_video !== false}
+        <span class="modality-tag video">🎬 Video</span>
+      {/if}
+      {#if take.enable_speech || take.speech_prompt}
+        <span class="modality-tag speech">🎙️ Speech</span>
+      {/if}
+      {#if take.video_ambient_audio === false}
+        <span class="modality-tag muted" title="Ambient audio muted">🔇 Muted Amb</span>
+      {:else if take.audio !== false}
+        <span class="audio-badge" title="Includes ambient / synchronized audio">🎵 Audio</span>
+      {/if}
+      {#if take.reference_audio}
+        <span class="modality-tag clone" title="Cloned from reference audio">🗣️ Cloned</span>
       {/if}
       <span>{take.created_at ? new Date(take.created_at).toLocaleTimeString() : ''}</span>
     </div>
@@ -274,6 +291,40 @@
     border-radius: 4px;
     font-size: 9.5px;
     border: 1px solid rgba(52, 211, 153, 0.25);
+  }
+  .audio-take-thumb {
+    background: rgba(14, 20, 36, 0.85);
+    border: 1px dashed rgba(56, 189, 248, 0.4);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #38bdf8;
+  }
+  .modality-tag {
+    font-size: 9px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .modality-tag.video {
+    color: #c084fc;
+    background: rgba(168, 85, 247, 0.12);
+    border: 1px solid rgba(168, 85, 247, 0.25);
+  }
+  .modality-tag.speech {
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+  }
+  .modality-tag.muted {
+    color: #94a3b8;
+    background: rgba(148, 163, 184, 0.12);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+  }
+  .modality-tag.clone {
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.25);
   }
   .prioritized-badge {
     color: #f59e0b;

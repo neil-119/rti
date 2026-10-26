@@ -103,6 +103,13 @@ pub struct TakeJobParams<'a> {
     pub continuation: Option<bool>,
     pub audio: Option<bool>,
     pub audio_duration: Option<&'a str>,
+    pub enable_video: Option<bool>,
+    pub enable_speech: Option<bool>,
+    pub video_ambient_audio: Option<bool>,
+    pub speech_prompt: Option<&'a str>,
+    pub voice_id: Option<&'a str>,
+    pub voice_description: Option<&'a str>,
+    pub reference_audio: Option<&'a str>,
     pub owner_uid: &'a str,
 }
 
@@ -232,14 +239,42 @@ pub async fn queue_take_job(
         if let Some(audio_dur) = p.audio_duration {
             payload["audio_duration"] = serde_json::json!(audio_dur);
         }
+        if let Some(ev) = p.enable_video {
+            payload["enable_video"] = serde_json::json!(ev);
+        }
+        if let Some(es) = p.enable_speech {
+            payload["enable_speech"] = serde_json::json!(es);
+        }
+        if let Some(vaa) = p.video_ambient_audio {
+            payload["video_ambient_audio"] = serde_json::json!(vaa);
+        }
+        if let Some(sp) = p.speech_prompt {
+            payload["speech_prompt"] = serde_json::json!(sp);
+        }
+        if let Some(vid) = p.voice_id {
+            payload["voice_id"] = serde_json::json!(vid);
+        }
+        if let Some(vd) = p.voice_description {
+            payload["voice_description"] = serde_json::json!(vd);
+        }
+        if let Some(ra) = p.reference_audio {
+            payload["reference_audio"] = serde_json::json!(ra);
+        }
 
         let user_metadata = serde_json::json!({
             "prompt": p.prompt.unwrap_or(""),
+            "speech_prompt": p.speech_prompt,
             "quant": p.quant,
             "first_frame": p.first_frame,
             "references": p.references,
             "audio": p.audio,
             "audio_duration": p.audio_duration,
+            "enable_video": p.enable_video,
+            "enable_speech": p.enable_speech,
+            "video_ambient_audio": p.video_ambient_audio,
+            "voice_id": p.voice_id,
+            "voice_description": p.voice_description,
+            "reference_audio": p.reference_audio,
         });
         crate::signal::validate_control_payload(&user_metadata, crate::signal::MAX_METADATA_BYTES)?;
 

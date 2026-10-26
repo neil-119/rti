@@ -18,6 +18,14 @@
     setTakeReference,
     setTakeAudio,
     setTakeAudioDuration,
+    setTakeEnableVideo,
+    setTakeEnableSpeech,
+    setTakeVideoAmbientAudio,
+    setTakeSpeechPrompt,
+    setTakeVoiceMode,
+    setTakeVoiceId,
+    setTakeVoiceDescription,
+    setTakeReferenceAudio,
     getPreviousScene,
     updateSceneName,
   } from './state.svelte.ts';
@@ -202,6 +210,55 @@
   const previousScene = $derived(getPreviousScene());
 
   let customPrompt = $state('');
+  let customSpeechPrompt = $state('');
+  let localAudioPreviewUrl = $state<string | null>(null);
+
+  const speechExamples = [
+    {
+      label: 'Weather & Laugh',
+      text: "Hello world! [laugh] The weather is mighty cloudy today, but at least there's no rain!",
+    },
+    {
+      label: 'Whisper & Gasp',
+      text: "Wait... [whisper] did you hear that? [gasp] Look out behind you!",
+    },
+    {
+      label: 'Sigh & Hesitation',
+      text: "[sigh] Another long day in the digital city. [hesitation] Maybe tomorrow will be better.",
+    },
+    {
+      label: 'Cheering & Welcome',
+      text: "Ladies and gentlemen! [cheering] Welcome to RTI Studio!",
+    },
+  ];
+
+  const PRESET_VOICES = [
+    { id: 'US_Stella', label: 'Stella (Natural Female · US)' },
+    { id: 'US_Eric', label: 'Eric (Natural Male · US)' },
+    { id: 'studio_narrator', label: 'Studio Narrator (Warm Baritone)' },
+    { id: 'cheerful_host', label: 'Cheerful Host (Upbeat & Expressive)' },
+    { id: 'cinematic_deep', label: 'Cinematic Deep (Dramatic Voiceover)' },
+  ];
+
+  function insertSpeechExample(exampleText: string) {
+    if (customSpeechPrompt) {
+      customSpeechPrompt += ` ${exampleText}`;
+    } else {
+      customSpeechPrompt = exampleText;
+    }
+    setTakeSpeechPrompt(customSpeechPrompt);
+  }
+
+  function handleAudioFileUpload(e: Event) {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    setTakeReferenceAudio(file.name);
+    if (localAudioPreviewUrl) {
+      URL.revokeObjectURL(localAudioPreviewUrl);
+    }
+    localAudioPreviewUrl = URL.createObjectURL(file);
+  }
 
   let isEditingSceneName = $state(false);
   let isSavingSceneName = $state(false);
@@ -250,6 +307,10 @@
       modelId: projectState.takeGenSettings.modelId,
       quant: projectState.takeGenSettings.quant,
       customPrompt: customPrompt || currentScene?.description,
+      customSpeechPrompt: customSpeechPrompt,
+      enableVideo: projectState.takeGenSettings.enableVideo,
+      enableSpeech: projectState.takeGenSettings.enableSpeech,
+      videoAmbientAudio: projectState.takeGenSettings.videoAmbientAudio,
     });
   }
 
@@ -261,6 +322,10 @@
       modelId: projectState.takeGenSettings.modelId,
       quant: projectState.takeGenSettings.quant,
       customPrompt: customPrompt || currentScene?.description,
+      customSpeechPrompt: customSpeechPrompt,
+      enableVideo: projectState.takeGenSettings.enableVideo,
+      enableSpeech: projectState.takeGenSettings.enableSpeech,
+      videoAmbientAudio: projectState.takeGenSettings.videoAmbientAudio,
     });
   }
 </script>
@@ -332,191 +397,408 @@
       </div>
     {/if}
 
-    <!-- ChatGPT / Claude style unified prompt card -->
+    <!-- Unified Multi-Modality Prompt Card (Video & Speech) -->
     <div class="prompt-chat-card">
-      <textarea
-        class="prompt-chat-input"
-        rows="3"
-        placeholder="Describe camera action, character motion, lighting, and scene atmosphere..."
-        bind:value={customPrompt}
-      ></textarea>
+      <!-- Modality Selector Header -->
+      <div class="modality-selector-bar">
+        <button
+          type="button"
+          class="modality-pill {projectState.takeGenSettings.enableVideo ? 'active video-active' : ''}"
+          onclick={() => setTakeEnableVideo(!projectState.takeGenSettings.enableVideo)}
+        >
+          <Icon name="clapper" size={14} />
+          <span>🎬 Video Scene</span>
+          {#if projectState.takeGenSettings.enableVideo}
+            <span class="pill-check">✓</span>
+          {/if}
+        </button>
 
-      {#if projectState.takeGenSettings.intentMode === "continuation"}
-        <div class="chat-intent-chip">
-          <Icon name="clapper" size={12} />
-          <span>Continuing from Scene {previousScene ? previousScene.number : 1}: {previousScene ? previousScene.name : "Sequence Start"} (Frame 0 anchor)</span>
-        </div>
-      {:else if projectState.takeGenSettings.intentMode === "reference" && projectState.takeGenSettings.selectedReferenceAssetId}
-        <div class="chat-intent-chip">
-          <Icon name="image" size={12} />
-          <span>Reference guidance attached: {projectState.takeGenSettings.selectedReferenceAssetId}</span>
+        <button
+          type="button"
+          class="modality-pill {projectState.takeGenSettings.enableSpeech ? 'active speech-active' : ''}"
+          onclick={() => setTakeEnableSpeech(!projectState.takeGenSettings.enableSpeech)}
+        >
+          <Icon name="audio" size={14} />
+          <span>🎙️ Speech & Dialogue (Ming 3.0)</span>
+          {#if projectState.takeGenSettings.enableSpeech}
+            <span class="pill-check">✓</span>
+          {/if}
+        </button>
+      </div>
+
+      <!-- State: Neither modality selected -->
+      {#if !projectState.takeGenSettings.enableVideo && !projectState.takeGenSettings.enableSpeech}
+        <div class="empty-modality-prompt">
+          <div class="empty-icon-ring">
+            <Icon name="magic" size={20} />
+          </div>
+          <p class="empty-title">Select Modality to Begin</p>
+          <p class="empty-subtitle">Toggle <strong>Video Scene</strong> and/or <strong>Speech & Dialogue</strong> above to compose your take.</p>
         </div>
       {/if}
 
-      <!-- Bottom controls toolbar -->
-      <div class="prompt-chat-toolbar">
-        <div class="toolbar-left">
-          <!-- Creative Intent Selector -->
-          <div class="toolbar-dropdown-wrap">
-            <select
-              class="toolbar-select"
-              value={projectState.takeGenSettings.intentMode}
-              onchange={(e) => setTakeIntent((e.currentTarget as HTMLSelectElement).value as any)}
-              title="Creative Intent"
-            >
-              <option value="t2v">⚡ Fresh Scene (T2V)</option>
-              <option value="continuation">🔄 Continue Previous (I2V)</option>
-              <option value="reference">🎨 Reference Guided</option>
-            </select>
+      <!-- Video Section -->
+      {#if projectState.takeGenSettings.enableVideo}
+        <div class="section-container video-section">
+          <div class="section-label">
+            <Icon name="clapper" size={12} />
+            <span>Visual Scene Prompt</span>
           </div>
+          <textarea
+            class="prompt-chat-input"
+            rows="3"
+            placeholder="Describe camera action, character motion, lighting, and scene atmosphere..."
+            bind:value={customPrompt}
+          ></textarea>
 
-          <!-- Scene Transition Selector with Icon -->
-          <div class="toolbar-dropdown-wrap toolbar-icon-dropdown" title="Scene Transition">
-            <Icon name="sequence" size={13} className="toolbar-icon-prefix" />
-            <select
-              class="toolbar-select with-icon"
-              value={projectState.transition}
-              onchange={(e) => setTransition((e.currentTarget as HTMLSelectElement).value)}
-              title="Scene Transition"
-            >
-              {#each transitions as t (t)}
-                <option value={t}>{t}</option>
-              {/each}
-            </select>
-          </div>
-
-          <!-- Model Selector -->
-          <div class="toolbar-dropdown-wrap">
-            <select
-              class="toolbar-select"
-              disabled={!hasInstalledModels}
-              value={projectState.takeGenSettings.modelId}
-              onchange={(e) => setTakeModel((e.currentTarget as HTMLSelectElement).value)}
-              title="Model"
-            >
-              {#if !hasInstalledModels}
-                <option value="">No models installed</option>
-              {:else}
-                {#each installedModels as m (m.id)}
-                  <option value={m.id}>{m.name}</option>
-                {/each}
-              {/if}
-            </select>
-          </div>
-
-          <!-- Quantization Selector -->
-          <div class="toolbar-dropdown-wrap">
-            <select
-              class="toolbar-select"
-              disabled={!hasInstalledModels || availableQuants.length === 0}
-              value={projectState.takeGenSettings.quant}
-              onchange={(e) => setTakeQuant((e.currentTarget as HTMLSelectElement).value)}
-              title="Quantization"
-            >
-              {#if availableQuants.length === 0}
-                <option value="">No quants</option>
-              {:else}
-                {#each availableQuants as q (q.id)}
-                  <option value={q.id}>{q.label.replace(" Quant", "")}</option>
-                {/each}
-              {/if}
-            </select>
-          </div>
-
-          <!-- Quality Toggle (Preview vs Studio) -->
-          <div class="quality-toggle-pill">
-            <button
-              type="button"
-              class="pill-btn {projectState.takeGenSettings.quality === 'preview' ? 'active' : ''}"
-              onclick={() => setTakeQuality("preview")}
-              title="Preview (Fast 4-step draft)"
-            >
-              ⚡ Preview
-            </button>
-            <button
-              type="button"
-              class="pill-btn {projectState.takeGenSettings.quality === 'production' ? 'active' : ''}"
-              onclick={() => setTakeQuality("production")}
-              title="Studio Quality (16-step full precision)"
-            >
-              🎬 Studio
-            </button>
-          </div>
-
-          <!-- Resolution Selector -->
-          <div class="toolbar-dropdown-wrap">
-            <select
-              class="toolbar-select"
-              value={projectState.takeGenSettings.res}
-              onchange={(e) => setTakeRes((e.currentTarget as HTMLSelectElement).value)}
-              title="Resolution"
-            >
-              {#each resolutions as r (r.value)}
-                <option value={r.value}>{r.value}</option>
-              {/each}
-            </select>
-          </div>
-
-          <!-- Duration Selector -->
-          <div class="toolbar-dropdown-wrap">
-            <select
-              class="toolbar-select"
-              value={projectState.takeGenSettings.duration}
-              onchange={(e) => setTakeDuration((e.currentTarget as HTMLSelectElement).value)}
-              title="Duration"
-            >
-              {#each durations as d (d.value)}
-                <option value={d.value}>{d.label.split(" ")[0]}</option>
-              {/each}
-            </select>
-          </div>
-
-          <!-- Audio Toggle Button -->
-          <button
-            type="button"
-            class="toolbar-toggle-btn {projectState.takeGenSettings.audio ? 'active' : ''}"
-            onclick={() => setTakeAudio(!projectState.takeGenSettings.audio)}
-            title={projectState.takeGenSettings.audio ? "Audio enabled (BigVGAN v2)" : "Audio disabled (Video only)"}
-          >
-            <Icon name="audio" size={13} />
-            <span>{projectState.takeGenSettings.audio ? "Audio On" : "Muted"}</span>
-          </button>
-
-          {#if projectState.takeGenSettings.audio}
-            <div class="toolbar-dropdown-wrap">
-              <select
-                class="toolbar-select"
-                value={projectState.takeGenSettings.audioDuration}
-                onchange={(e) => setTakeAudioDuration((e.currentTarget as HTMLSelectElement).value)}
-                title="Audio length"
-              >
-                {#each audioDurations as ad (ad.value)}
-                  <option value={ad.value}>{ad.label}</option>
-                {/each}
-              </select>
+          {#if projectState.takeGenSettings.intentMode === "continuation"}
+            <div class="chat-intent-chip">
+              <Icon name="clapper" size={12} />
+              <span>Continuing from Scene {previousScene ? previousScene.number : 1}: {previousScene ? previousScene.name : "Sequence Start"} (Frame 0 anchor)</span>
             </div>
+          {:else if projectState.takeGenSettings.intentMode === "reference" && projectState.takeGenSettings.selectedReferenceAssetId}
+            <div class="chat-intent-chip">
+              <Icon name="image" size={12} />
+              <span>Reference guidance attached: {projectState.takeGenSettings.selectedReferenceAssetId}</span>
+            </div>
+          {/if}
+
+          <!-- Video Controls Toolbar -->
+          <div class="prompt-chat-toolbar video-toolbar">
+            <div class="toolbar-left">
+              <!-- Creative Intent Selector -->
+              <div class="toolbar-dropdown-wrap">
+                <select
+                  class="toolbar-select"
+                  value={projectState.takeGenSettings.intentMode}
+                  onchange={(e) => setTakeIntent((e.currentTarget as HTMLSelectElement).value as any)}
+                  title="Creative Intent"
+                >
+                  <option value="t2v">⚡ Fresh Scene (T2V)</option>
+                  <option value="continuation">🔄 Continue Previous (I2V)</option>
+                  <option value="reference">🎨 Reference Guided</option>
+                </select>
+              </div>
+
+              <!-- Scene Transition Selector with Icon -->
+              <div class="toolbar-dropdown-wrap toolbar-icon-dropdown" title="Scene Transition">
+                <Icon name="sequence" size={13} className="toolbar-icon-prefix" />
+                <select
+                  class="toolbar-select with-icon"
+                  value={projectState.transition}
+                  onchange={(e) => setTransition((e.currentTarget as HTMLSelectElement).value)}
+                  title="Scene Transition"
+                >
+                  {#each transitions as t (t)}
+                    <option value={t}>{t}</option>
+                  {/each}
+                </select>
+              </div>
+
+              <!-- Model Selector -->
+              <div class="toolbar-dropdown-wrap">
+                <select
+                  class="toolbar-select"
+                  disabled={!hasInstalledModels}
+                  value={projectState.takeGenSettings.modelId}
+                  onchange={(e) => setTakeModel((e.currentTarget as HTMLSelectElement).value)}
+                  title="Video Model"
+                >
+                  {#if !hasInstalledModels}
+                    <option value="">No models installed</option>
+                  {:else}
+                    {#each installedModels as m (m.id)}
+                      <option value={m.id}>{m.name}</option>
+                    {/each}
+                  {/if}
+                </select>
+              </div>
+
+              <!-- Quantization Selector -->
+              <div class="toolbar-dropdown-wrap">
+                <select
+                  class="toolbar-select"
+                  disabled={!hasInstalledModels || availableQuants.length === 0}
+                  value={projectState.takeGenSettings.quant}
+                  onchange={(e) => setTakeQuant((e.currentTarget as HTMLSelectElement).value)}
+                  title="Quantization"
+                >
+                  {#if availableQuants.length === 0}
+                    <option value="">No quants</option>
+                  {:else}
+                    {#each availableQuants as q (q.id)}
+                      <option value={q.id}>{q.label.replace(" Quant", "")}</option>
+                    {/each}
+                  {/if}
+                </select>
+              </div>
+
+              <!-- Quality Toggle (Preview vs Studio) -->
+              <div class="quality-toggle-pill">
+                <button
+                  type="button"
+                  class="pill-btn {projectState.takeGenSettings.quality === 'preview' ? 'active' : ''}"
+                  onclick={() => setTakeQuality("preview")}
+                  title="Preview (Fast 4-step draft)"
+                >
+                  ⚡ Preview
+                </button>
+                <button
+                  type="button"
+                  class="pill-btn {projectState.takeGenSettings.quality === 'production' ? 'active' : ''}"
+                  onclick={() => setTakeQuality("production")}
+                  title="Studio Quality (16-step full precision)"
+                >
+                  🎬 Studio
+                </button>
+              </div>
+
+              <!-- Resolution Selector -->
+              <div class="toolbar-dropdown-wrap">
+                <select
+                  class="toolbar-select"
+                  value={projectState.takeGenSettings.res}
+                  onchange={(e) => setTakeRes((e.currentTarget as HTMLSelectElement).value)}
+                  title="Resolution"
+                >
+                  {#each resolutions as r (r.value)}
+                    <option value={r.value}>{r.value}</option>
+                  {/each}
+                </select>
+              </div>
+
+              <!-- Duration Selector -->
+              <div class="toolbar-dropdown-wrap">
+                <select
+                  class="toolbar-select"
+                  value={projectState.takeGenSettings.duration}
+                  onchange={(e) => setTakeDuration((e.currentTarget as HTMLSelectElement).value)}
+                  title="Duration"
+                >
+                  {#each durations as d (d.value)}
+                    <option value={d.value}>{d.label.split(" ")[0]}</option>
+                  {/each}
+                </select>
+              </div>
+
+              <!-- Ambient Audio Toggle Button -->
+              <button
+                type="button"
+                class="toolbar-toggle-btn {projectState.takeGenSettings.videoAmbientAudio ? 'active' : ''}"
+                onclick={() => setTakeVideoAmbientAudio(!projectState.takeGenSettings.videoAmbientAudio)}
+                title={projectState.takeGenSettings.videoAmbientAudio ? "Video ambient sound enabled (will be mixed under dialogue)" : "Video ambient sound muted (dialogue will be sole audio)"}
+              >
+                <Icon name="audio" size={13} />
+                <span>{projectState.takeGenSettings.videoAmbientAudio ? "Ambient On" : "Ambient Muted"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      {/if}
+
+      <!-- Speech Section -->
+      {#if projectState.takeGenSettings.enableSpeech}
+        <div class="section-container speech-section">
+          <div class="section-label speech-label">
+            <Icon name="audio" size={12} />
+            <span>Speech & Dialogue Prompt (Ming 3.0 TTS 0.5B · 44.1 kHz)</span>
+          </div>
+          <textarea
+            class="prompt-chat-input speech-input"
+            rows="2"
+            placeholder="Enter spoken dialogue, narration, or character lines (use [laugh], [sigh], [whisper], [gasp] for emotion)..."
+            bind:value={customSpeechPrompt}
+            oninput={() => setTakeSpeechPrompt(customSpeechPrompt)}
+          ></textarea>
+
+          <!-- Quick Examples Chips -->
+          <div class="speech-chips-row">
+            <span class="chips-label">Quick Examples:</span>
+            {#each speechExamples as ex}
+              <button
+                type="button"
+                class="speech-example-chip"
+                onclick={() => insertSpeechExample(ex.text)}
+                title="Click to insert example"
+              >
+                {ex.label}
+              </button>
+            {/each}
+          </div>
+
+          <!-- Voice Controls Toolbar -->
+          <div class="speech-voice-toolbar">
+            <div class="voice-mode-tabs">
+              <button
+                type="button"
+                class="voice-tab-btn {projectState.takeGenSettings.voiceMode === 'preset' ? 'active' : ''}"
+                onclick={() => setTakeVoiceMode('preset')}
+              >
+                👤 Preset Voice
+              </button>
+              <button
+                type="button"
+                class="voice-tab-btn {projectState.takeGenSettings.voiceMode === 'design' ? 'active' : ''}"
+                onclick={() => setTakeVoiceMode('design')}
+              >
+                🎨 Voice Design
+              </button>
+              <button
+                type="button"
+                class="voice-tab-btn {projectState.takeGenSettings.voiceMode === 'clone' ? 'active' : ''}"
+                onclick={() => setTakeVoiceMode('clone')}
+              >
+                🧬 Clone Voice
+              </button>
+            </div>
+
+            {#if projectState.takeGenSettings.voiceMode === 'preset'}
+              <div class="toolbar-dropdown-wrap">
+                <select
+                  class="toolbar-select voice-select"
+                  value={projectState.takeGenSettings.voiceId}
+                  onchange={(e) => setTakeVoiceId((e.currentTarget as HTMLSelectElement).value)}
+                  title="Preset Speaker"
+                >
+                  {#each PRESET_VOICES as pv (pv.id)}
+                    <option value={pv.id}>{pv.label}</option>
+                  {/each}
+                </select>
+              </div>
+            {:else if projectState.takeGenSettings.voiceMode === 'design'}
+              <input
+                type="text"
+                class="voice-design-input"
+                placeholder="Describe voice characteristics, e.g. 'Warm baritone narrator with steady cadence'..."
+                value={projectState.takeGenSettings.voiceDescription}
+                oninput={(e) => setTakeVoiceDescription((e.currentTarget as HTMLInputElement).value)}
+              />
+            {:else if projectState.takeGenSettings.voiceMode === 'clone'}
+              <div class="voice-clone-controls">
+                <label class="button secondary small clone-upload-btn">
+                  <Icon name="upload" size={13} />
+                  <span>Upload Audio File</span>
+                  <input
+                    type="file"
+                    accept="audio/*"
+                    style="display: none;"
+                    onchange={handleAudioFileUpload}
+                  />
+                </label>
+
+                {#if localAssets.length > 0}
+                  <div class="toolbar-dropdown-wrap">
+                    <select
+                      class="toolbar-select"
+                      value={projectState.takeGenSettings.referenceAudio || ''}
+                      onchange={(e) => setTakeReferenceAudio((e.currentTarget as HTMLSelectElement).value || null)}
+                      title="Select project audio asset"
+                    >
+                      <option value="">Or select project asset...</option>
+                      {#each localAssets as asset}
+                        <option value={asset.id}>{asset.name}</option>
+                      {/each}
+                    </select>
+                  </div>
+                {/if}
+
+                {#if projectState.takeGenSettings.referenceAudio}
+                  <span class="clone-selected-badge">
+                    ✓ {projectState.takeGenSettings.referenceAudio}
+                  </span>
+                  <button
+                    type="button"
+                    class="clone-clear-btn"
+                    onclick={() => { setTakeReferenceAudio(null); localAudioPreviewUrl = null; }}
+                    title="Clear reference audio"
+                  >
+                    ✕
+                  </button>
+                {/if}
+              </div>
+
+              {#if localAudioPreviewUrl}
+                <div class="audio-preview-wrap">
+                  <!-- svelte-ignore a11y_media_has_caption -->
+                  <audio controls src={localAudioPreviewUrl} class="mini-audio-player"></audio>
+                </div>
+              {/if}
+
+              <div class="voice-clone-disclaimer">
+                <Icon name="alert" size={13} />
+                <span><strong>Responsible Voice Cloning Notice:</strong> Voice cloning technology must be used ethically and strictly with the explicit consent of the original speaker or rights holder. Unauthorized voice cloning or impersonation without permission is prohibited.</span>
+              </div>
+            {/if}
+          </div>
+        </div>
+      {/if}
+
+      <!-- Bottom Summary & Action Bar -->
+      <div class="prompt-chat-footer">
+        <div class="footer-info">
+          {#if projectState.takeGenSettings.enableVideo && projectState.takeGenSettings.enableSpeech}
+            <span class="mode-indicator dual">🎬 Video + 🎙️ Speech Dialogue</span>
+          {:else if projectState.takeGenSettings.enableVideo}
+            <span class="mode-indicator video">🎬 Video Only Take</span>
+          {:else if projectState.takeGenSettings.enableSpeech}
+            <span class="mode-indicator speech">🎙️ Speech Only Audio Take (44.1 kHz WAV)</span>
+          {:else}
+            <span class="mode-indicator none">⚠️ Select Video or Speech above</span>
           {/if}
         </div>
 
-        <div class="toolbar-right">
-          <button
-            type="button"
-            class="button secondary small"
-            disabled={!hasInstalledModels}
-            onclick={handleQuickPreview}
-            title={hasInstalledModels ? "Quick draft preview" : "Install a model in the runner app first"}
-          >
-            ⚡ Preview
-          </button>
-          <button
-            type="button"
-            class="button primary small"
-            disabled={!hasInstalledModels}
-            onclick={handleFullProduction}
-            title={hasInstalledModels ? "Queue take with selected settings" : "Install a model in the runner app first"}
-          >
-            <Icon name="magic" size={14} /> Generate Take
-          </button>
+        <div class="footer-actions">
+          {#if projectState.takeGenSettings.enableVideo}
+            <button
+              type="button"
+              class="button secondary small"
+              disabled={!hasInstalledModels}
+              onclick={handleQuickPreview}
+              title={hasInstalledModels ? "Quick draft preview" : "Install a model in the runner app first"}
+            >
+              ⚡ Preview
+            </button>
+          {/if}
+
+          {#if !projectState.takeGenSettings.enableVideo && !projectState.takeGenSettings.enableSpeech}
+            <button
+              type="button"
+              class="button primary small"
+              disabled
+              title="Please select Video Scene or Speech & Dialogue above"
+            >
+              Select Video or Speech
+            </button>
+          {:else if projectState.takeGenSettings.enableVideo && projectState.takeGenSettings.enableSpeech}
+            <button
+              type="button"
+              class="button primary small"
+              disabled={!hasInstalledModels}
+              onclick={handleFullProduction}
+              title={hasInstalledModels ? "Queue take with synchronized video and speech dialogue" : "Install a model in the runner app first"}
+            >
+              <Icon name="magic" size={14} /> Generate Video & Dialogue
+            </button>
+          {:else if projectState.takeGenSettings.enableVideo}
+            <button
+              type="button"
+              class="button primary small"
+              disabled={!hasInstalledModels}
+              onclick={handleFullProduction}
+              title={hasInstalledModels ? "Queue video take" : "Install a model in the runner app first"}
+            >
+              <Icon name="magic" size={14} /> Generate Video Take
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="button primary small"
+              onclick={handleFullProduction}
+              title="Queue speech audio take"
+            >
+              <Icon name="audio" size={14} /> Synthesize Speech Take
+            </button>
+          {/if}
         </div>
       </div>
     </div>
@@ -735,5 +1017,300 @@
   }
   .icon-btn-pill.cancel:hover {
     background: rgba(239, 68, 68, 0.25);
+  }
+
+  /* Modality Selector Bar */
+  .modality-selector-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(15, 23, 42, 0.55);
+    border-top-left-radius: 13px;
+    border-top-right-radius: 13px;
+  }
+  .modality-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 14px;
+    border-radius: 20px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #94a3b8;
+    transition: all 0.18s ease;
+  }
+  .modality-pill:hover {
+    background: rgba(255, 255, 255, 0.09);
+    color: #f1f5f9;
+  }
+  .modality-pill.active.video-active {
+    background: rgba(168, 85, 247, 0.18);
+    border-color: #a855f7;
+    color: #e9d5ff;
+    box-shadow: 0 0 12px rgba(168, 85, 247, 0.2);
+  }
+  .modality-pill.active.speech-active {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: #38bdf8;
+    color: #bae6fd;
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.2);
+  }
+  .pill-check {
+    font-size: 11px;
+    font-weight: 800;
+  }
+
+  /* Empty Modality State */
+  .empty-modality-prompt {
+    padding: 34px 20px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    color: #94a3b8;
+  }
+  .empty-icon-ring {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px dashed rgba(255, 255, 255, 0.15);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 6px;
+    color: #cbd5e1;
+  }
+  .empty-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #f1f5f9;
+    margin: 0;
+  }
+  .empty-subtitle {
+    font-size: 11.5px;
+    color: #64748b;
+    margin: 0;
+    max-width: 380px;
+  }
+
+  /* Section Containers */
+  .section-container {
+    position: relative;
+  }
+  .video-section {
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .speech-section {
+    background: rgba(14, 20, 36, 0.4);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    padding-bottom: 8px;
+  }
+  .section-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 18px 0;
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: #a855f7;
+  }
+  .section-label.speech-label {
+    color: #38bdf8;
+    padding-top: 12px;
+  }
+
+  /* Speech Input & Chips */
+  .speech-input {
+    min-height: 58px;
+    padding-top: 8px;
+  }
+  .speech-chips-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 16px 10px;
+    flex-wrap: wrap;
+  }
+  .chips-label {
+    font-size: 10px;
+    color: #64748b;
+    font-weight: 600;
+  }
+  .speech-example-chip {
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    color: #7dd3fc;
+    font-size: 10px;
+    font-weight: 500;
+    border-radius: 12px;
+    padding: 2px 9px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .speech-example-chip:hover {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: #38bdf8;
+    color: #e0f2fe;
+    transform: translateY(-1px);
+  }
+
+  /* Speech Voice Controls Toolbar */
+  .speech-voice-toolbar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 14px;
+    background: rgba(8, 12, 22, 0.4);
+    border-top: 1px solid rgba(255, 255, 255, 0.04);
+  }
+  .voice-mode-tabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .voice-tab-btn {
+    background: transparent;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 6px;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: #94a3b8;
+    padding: 3px 8px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .voice-tab-btn:hover {
+    color: #f1f5f9;
+    background: rgba(255, 255, 255, 0.05);
+  }
+  .voice-tab-btn.active {
+    background: rgba(56, 189, 248, 0.15);
+    border-color: rgba(56, 189, 248, 0.4);
+    color: #38bdf8;
+    font-weight: 600;
+  }
+  .voice-select {
+    min-width: 220px;
+  }
+  .voice-design-input {
+    width: 100%;
+    background: rgba(22, 29, 49, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: #f1f5f9;
+    font-size: 11px;
+    outline: none;
+    box-sizing: border-box;
+  }
+  .voice-design-input:focus {
+    border-color: #38bdf8;
+  }
+  .voice-clone-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .clone-upload-btn {
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .clone-selected-badge {
+    font-size: 10.5px;
+    color: #34d399;
+    background: rgba(52, 211, 153, 0.12);
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid rgba(52, 211, 153, 0.25);
+  }
+  .clone-clear-btn {
+    background: transparent;
+    border: none;
+    color: #f87171;
+    font-size: 11px;
+    cursor: pointer;
+    padding: 0 4px;
+  }
+  .audio-preview-wrap {
+    padding: 4px 0;
+  }
+  .mini-audio-player {
+    width: 100%;
+    max-width: 320px;
+    height: 30px;
+  }
+  .voice-clone-disclaimer {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: rgba(234, 179, 8, 0.08);
+    border: 1px solid rgba(234, 179, 8, 0.25);
+    color: #fef08a;
+    font-size: 10px;
+    line-height: 1.45;
+  }
+
+  /* Bottom Summary & Footer */
+  .prompt-chat-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    background: rgba(9, 13, 24, 0.65);
+    border-bottom-left-radius: 13px;
+    border-bottom-right-radius: 13px;
+    flex-wrap: wrap;
+  }
+  .footer-info {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .mode-indicator {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 6px;
+  }
+  .mode-indicator.dual {
+    background: rgba(168, 85, 247, 0.15);
+    color: #d8b4fe;
+    border: 1px solid rgba(168, 85, 247, 0.3);
+  }
+  .mode-indicator.video {
+    background: rgba(168, 85, 247, 0.12);
+    color: #c084fc;
+    border: 1px solid rgba(168, 85, 247, 0.2);
+  }
+  .mode-indicator.speech {
+    background: rgba(56, 189, 248, 0.12);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.2);
+  }
+  .mode-indicator.none {
+    color: #64748b;
+    font-style: italic;
+  }
+  .footer-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
   }
 </style>

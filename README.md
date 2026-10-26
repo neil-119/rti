@@ -25,6 +25,35 @@ RTI Studio is a distributed platform for organizing, generating, and streaming g
 
 ---
 
+## Multi-Modality Scene Takes: Video Generation & Speech Synthesis (Ming 3.0)
+
+RTI Studio supports unified multi-modal scene take composition directly inside the Take generation workspace:
+
+### 1. Modality Selection
+- **Default State**: Neither modality is enabled initially. Creators explicitly toggle **🎬 Video Scene** and/or **🎙️ Speech & Dialogue (Ming 3.0)**.
+- **Dual Take (Video + Speech)**: Generates video via the chosen visual pipeline (Wan 2.1, MiniMax FastVideo, LTX-Video) and synthesizes 44.1 kHz speech dialogue via `inclusionAI/Ming-3.0-tts-0.5B`, automatically muxing or mixing the audio onto the video container.
+- **Video Only**: Standard video generation with optional ambient soundtrack.
+- **Speech Only**: Pure audio take producing a studio-quality 44.1 kHz 16-bit PCM WAV asset.
+
+### 2. Speech & Paralinguistic Controls
+The speech prompt supports inline paralinguistic emotion and non-verbal expression tags parsed at exact character offsets:
+- Supported tags: `[laugh]`, `[laughter]`, `[sigh]`, `[breath]`, `[whisper]`, `[gasp]`, `[snicker]`, `[hesitation]`, `[throat-clearing]`, `[applause]`, `[cheering]`, `[pause]`, `[emphasis]`, `[singing]`.
+- Example: `"Hello world! [laugh] The weather is mighty cloudy today, but at least there's no rain!"`
+
+### 3. Voice Modes & Zero-Shot Voice Cloning
+- **Preset Voices**: Built-in character voices (`US_Stella`, `US_Eric`, `studio_narrator`, `cheerful_host`, `cinematic_deep`).
+- **Voice Design**: Natural-language speaker description (e.g. *"Warm baritone narrator with steady cinematic cadence"*).
+- **Voice Cloning**: Zero-shot speaker cloning from a reference audio file (`.wav`, `.mp3`, `.flac`) uploaded locally or selected from project assets, powered by the pure-Rust CAM++ speaker extractor (`campplus.safetensors`).
+  > [!IMPORTANT]
+  > **Responsible Voice Cloning Notice**: Voice cloning must be used ethically and strictly with the explicit consent of the original speaker or rights holder. Unauthorized impersonation without permission is prohibited.
+
+### 4. Audio Mixing & Ambient Muting
+- When both Video and Speech are enabled, creators can toggle **`🎵 Ambient On`** or **`🔇 Ambient Muted`** in the Video section.
+- **Ambient On**: Background environmental sounds from video models (e.g. BigVGAN v2 in MiniMax FastVideo) are mixed under spoken dialogue with automatic volume ducking (`amix` filter).
+- **Ambient Muted**: Ambient track is suppressed; Ming 3.0 speech dialogue is applied as the sole exclusive audio track.
+
+---
+
 ## Model Weight Policy
 
 > [!IMPORTANT]

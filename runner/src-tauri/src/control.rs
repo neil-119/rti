@@ -8,6 +8,14 @@ use tokio::io::AsyncWriteExt;
 use crate::gateway::{ControlError, ControlPlane};
 use crate::model::{AckRequest, RunnerMessageRequest, RunnerMessageResponse};
 
+fn resolve_ffmpeg() -> &'static str {
+    if std::path::Path::new(r"C:\bin\ffmpeg.exe").exists() {
+        r"C:\bin\ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
@@ -244,6 +252,30 @@ pub async fn process_job(
             .get("audio")
             .and_then(|v| v.as_bool());
 
+        let enable_video = job
+            .payload
+            .get("enable_video")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let enable_speech = job
+            .payload
+            .get("enable_speech")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let video_ambient_audio = job
+            .payload
+            .get("video_ambient_audio")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| audio.unwrap_or(true));
+
+        let speech_prompt = job
+            .payload
+            .get("speech_prompt")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
         let audio_duration = job
             .payload
             .get("audio_duration")
@@ -291,7 +323,7 @@ pub async fn process_job(
             continuation,
             model_id: Some(model_id.to_string()),
             model_variant,
-            audio,
+            audio: Some(video_ambient_audio),
             audio_duration,
             duration,
             progress_callback: Some(progress_callback),
@@ -301,26 +333,84 @@ pub async fn process_job(
         let enclave_clone = enclave_dir.clone();
         let model_id_owned = model_id.to_string();
 
+        let ming_manifest = store.inspect_model("ming-3.0-tts-0.5b").unwrap_or_else(|_| {
+            let model_file = std::path::PathBuf::from(r"C:\repos\rti\models\ming-3.0-tts-0.5b\model.safetensors");
+            let safetensor_files = if model_file.exists() {
+                vec![model_file]
+            } else {
+                vec![]
+            };
+            crate::model_store::ModelManifest {
+                model_id: "ming-3.0-tts-0.5b".to_string(),
+                directory: std::path::PathBuf::from(r"C:\repos\rti\models\ming-3.0-tts-0.5b"),
+                safetensor_files,
+                total_bytes: 0,
+                available_quants: vec![],
+                active_quant: Some("bf16".into()),
+                is_valid: true,
+            }
+        });
+
         let mut gen_handle = tokio::task::spawn_blocking(move || {
-            match model_id_owned.as_str() {
+            let dev = candle_core::Device::new_cuda(0).unwrap_or(candle_core::Device::Cpu);
+
+            // Case 1: Pure Speech Take (Audio Only)
+            if !enable_video && enable_speech {
+                let speech_text = speech_prompt
+                    .as_deref()
+                    .unwrap_or(req_clone.prompt.as_str())
+                    .to_string();
+                let audio_req = crate::inference::AudioGenerationRequest {
+                    prompt: speech_text.clone(),
+                    duration_seconds: req_clone.duration,
+                    sample_rate: Some(44100),
+                    seed: tts_seed.or(req_clone.seed),
+                    voice_id,
+                    voice_description,
+                    reference_audio: reference_audio.or_else(|| req_clone.first_frame.clone()),
+                    speed,
+                    pitch,
+                    emotion,
+                    progress_callback: req_clone.progress_callback.clone(),
+                };
+                let pipeline = crate::inference::ming_tts::Ming3TtsPipeline::new_with_lock(
+                    crate::inference::ming_tts::Ming3TtsConfig::default(),
+                    ming_manifest,
+                    dev,
+                    false,
+                )?;
+                let res = pipeline.generate_to_file(&audio_req, &enclave_clone)?;
+                return Ok(crate::inference::GenerationResult {
+                    model_id: res.model_id,
+                    asset_filename: res.asset_filename,
+                    width: 0,
+                    height: 0,
+                    duration_seconds: res.duration_seconds,
+                    format: res.format,
+                    prompt: speech_text,
+                });
+            }
+
+            // Case 2: Video Take (or Video + Speech Overlay)
+            let video_res = match model_id_owned.as_str() {
                 m if m == "ming-3.0-tts-0.5b" || m.starts_with("ming-3.0-tts") || m == "ming-tts" => {
                     let audio_req = crate::inference::AudioGenerationRequest {
                         prompt: req_clone.prompt.clone(),
                         duration_seconds: req_clone.duration,
                         sample_rate: Some(44100),
                         seed: tts_seed.or(req_clone.seed),
-                        voice_id,
-                        voice_description,
-                        reference_audio: reference_audio.or_else(|| req_clone.first_frame.clone()),
+                        voice_id: voice_id.clone(),
+                        voice_description: voice_description.clone(),
+                        reference_audio: reference_audio.clone().or_else(|| req_clone.first_frame.clone()),
                         speed,
                         pitch,
-                        emotion,
+                        emotion: emotion.clone(),
                         progress_callback: req_clone.progress_callback.clone(),
                     };
                     match crate::inference::ming_tts::Ming3TtsPipeline::new_with_lock(
                         crate::inference::ming_tts::Ming3TtsConfig::default(),
                         manifest,
-                        candle_core::Device::Cpu,
+                        dev.clone(),
                         false,
                     ) {
                         Ok(pipeline) => {
@@ -347,7 +437,7 @@ pub async fn process_job(
                     if let Ok(pipeline) = crate::inference::minimax_fastvideo::MiniMaxFastVideoPipeline::new_with_lock(
                         crate::inference::minimax_fastvideo::MiniMaxFastVideoConfig::default(),
                         manifest,
-                        candle_core::Device::Cpu,
+                        dev.clone(),
                         false,
                     ) {
                         pipeline.generate_to_file(&req_clone, &enclave_clone)
@@ -361,7 +451,7 @@ pub async fn process_job(
                     if let Ok(pipeline) = crate::inference::wan2_1::Wan2_1Pipeline::new_with_lock(
                         crate::inference::wan2_1::Wan2_1Config::default(),
                         manifest,
-                        candle_core::Device::Cpu,
+                        dev.clone(),
                         false,
                     ) {
                         pipeline.generate_to_file(&req_clone, &enclave_clone)
@@ -375,7 +465,7 @@ pub async fn process_job(
                     if let Ok(pipeline) = crate::inference::ltx_video::LtxVideoPipeline::new_with_lock(
                         crate::inference::ltx_video::LtxVideoConfig::default(),
                         manifest,
-                        candle_core::Device::Cpu,
+                        dev.clone(),
                         false,
                     ) {
                         pipeline.generate_to_file(&req_clone, &enclave_clone)
@@ -389,7 +479,7 @@ pub async fn process_job(
                     if let Ok(pipeline) = crate::inference::minimax_h3::MiniMaxH3Pipeline::new_with_lock(
                         crate::inference::minimax_h3::MiniMaxH3Config::default(),
                         manifest,
-                        candle_core::Device::Cpu,
+                        dev.clone(),
                         false,
                     ) {
                         pipeline.generate_to_file(&req_clone, &enclave_clone)
@@ -399,7 +489,119 @@ pub async fn process_job(
                         ))
                     }
                 }
+            };
+
+            let mut final_video = video_res?;
+
+            // If speech was also selected, synthesize dialogue and mix/mux with video
+            if (enable_speech || speech_prompt.is_some())
+                && !model_id_owned.contains("ming")
+                && !model_id_owned.contains("tts")
+            {
+                let speech_text = speech_prompt
+                    .as_deref()
+                    .unwrap_or(req_clone.prompt.as_str())
+                    .to_string();
+
+                let audio_req = crate::inference::AudioGenerationRequest {
+                    prompt: speech_text,
+                    duration_seconds: Some(final_video.duration_seconds),
+                    sample_rate: Some(44100),
+                    seed: tts_seed.or(req_clone.seed),
+                    voice_id,
+                    voice_description,
+                    reference_audio: reference_audio.or_else(|| req_clone.first_frame.clone()),
+                    speed,
+                    pitch,
+                    emotion,
+                    progress_callback: req_clone.progress_callback.clone(),
+                };
+
+                if let Ok(tts_pipeline) = crate::inference::ming_tts::Ming3TtsPipeline::new_with_lock(
+                    crate::inference::ming_tts::Ming3TtsConfig::default(),
+                    ming_manifest,
+                    dev,
+                    false,
+                ) {
+                    if let Ok(speech_res) = tts_pipeline.generate_to_file(&audio_req, &enclave_clone) {
+                        let raw_video_path = enclave_clone.join(&final_video.asset_filename);
+                        let speech_wav_path = enclave_clone.join(&speech_res.asset_filename);
+                        let muxed_filename = format!("take_mixed_{}.mp4", uuid::Uuid::new_v4());
+                        let muxed_path = enclave_clone.join(&muxed_filename);
+
+                        let mux_ok = if video_ambient_audio {
+                            // Try mixing ambient audio with speech dialogue
+                            let mix_out = std::process::Command::new(resolve_ffmpeg())
+                                .args([
+                                    "-nostdin",
+                                    "-y",
+                                    "-i", raw_video_path.to_str().unwrap_or(""),
+                                    "-i", speech_wav_path.to_str().unwrap_or(""),
+                                    "-filter_complex", "[0:a]volume=0.35[amb];[1:a]volume=1.0[vox];[amb][vox]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+                                    "-map", "0:v:0",
+                                    "-map", "[aout]",
+                                    "-c:v", "copy",
+                                    "-c:a", "aac",
+                                    "-b:a", "192k",
+                                    "-shortest",
+                                    muxed_path.to_str().unwrap_or(""),
+                                ])
+                                .output();
+
+                            if let Ok(ref out) = mix_out {
+                                if out.status.success() && muxed_path.exists() {
+                                    true
+                                } else {
+                                    // Fallback: raw video might have no audio stream; attach speech directly
+                                    let direct_out = std::process::Command::new(resolve_ffmpeg())
+                                        .args([
+                                            "-nostdin",
+                                            "-y",
+                                            "-i", raw_video_path.to_str().unwrap_or(""),
+                                            "-i", speech_wav_path.to_str().unwrap_or(""),
+                                            "-map", "0:v:0",
+                                            "-map", "1:a:0",
+                                            "-c:v", "copy",
+                                            "-c:a", "aac",
+                                            "-b:a", "192k",
+                                            "-shortest",
+                                            muxed_path.to_str().unwrap_or(""),
+                                        ])
+                                        .output();
+                                    direct_out.map(|o| o.status.success() && muxed_path.exists()).unwrap_or(false)
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            // Video ambient muted: overlay speech as exclusive audio track
+                            let direct_out = std::process::Command::new(resolve_ffmpeg())
+                                .args([
+                                    "-nostdin",
+                                    "-y",
+                                    "-i", raw_video_path.to_str().unwrap_or(""),
+                                    "-i", speech_wav_path.to_str().unwrap_or(""),
+                                    "-map", "0:v:0",
+                                    "-map", "1:a:0",
+                                    "-c:v", "copy",
+                                    "-c:a", "aac",
+                                    "-b:a", "192k",
+                                    "-shortest",
+                                    muxed_path.to_str().unwrap_or(""),
+                                ])
+                                .output();
+                            direct_out.map(|o| o.status.success() && muxed_path.exists()).unwrap_or(false)
+                        };
+
+                        if mux_ok {
+                            let _ = std::fs::remove_file(&raw_video_path);
+                            final_video.asset_filename = muxed_filename;
+                        }
+                    }
+                }
             }
+
+            Ok(final_video)
         });
 
         let gen_result = loop {

@@ -330,6 +330,20 @@ pub struct Take {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_duration: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_video: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_speech: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_ambient_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_audio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<u32>,
@@ -375,6 +389,20 @@ pub struct TakeCreate {
     #[serde(default)]
     pub audio_duration: Option<String>,
     #[serde(default)]
+    pub enable_video: Option<bool>,
+    #[serde(default)]
+    pub enable_speech: Option<bool>,
+    #[serde(default)]
+    pub video_ambient_audio: Option<bool>,
+    #[serde(default)]
+    pub speech_prompt: Option<String>,
+    #[serde(default)]
+    pub voice_id: Option<String>,
+    #[serde(default)]
+    pub voice_description: Option<String>,
+    #[serde(default)]
+    pub reference_audio: Option<String>,
+    #[serde(default)]
     pub progress: Option<u8>,
     #[serde(default)]
     pub step: Option<u32>,
@@ -410,6 +438,13 @@ impl Take {
             prompt: dto.prompt.clone(),
             audio: dto.audio,
             audio_duration: dto.audio_duration.clone(),
+            enable_video: dto.enable_video,
+            enable_speech: dto.enable_speech,
+            video_ambient_audio: dto.video_ambient_audio,
+            speech_prompt: dto.speech_prompt.clone(),
+            voice_id: dto.voice_id.clone(),
+            voice_description: dto.voice_description.clone(),
+            reference_audio: dto.reference_audio.clone(),
             progress: dto.progress,
             step: dto.step,
             total_steps: dto.total_steps,
@@ -965,6 +1000,13 @@ pub struct TakeUpdate {
     pub priority: Option<u32>,
     pub audio: Option<bool>,
     pub audio_duration: Option<String>,
+    pub enable_video: Option<bool>,
+    pub enable_speech: Option<bool>,
+    pub video_ambient_audio: Option<bool>,
+    pub speech_prompt: Option<String>,
+    pub voice_id: Option<String>,
+    pub voice_description: Option<String>,
+    pub reference_audio: Option<String>,
     pub progress: Option<u8>,
     pub step: Option<u32>,
     pub total_steps: Option<u32>,
@@ -1007,6 +1049,27 @@ pub fn apply_take(mut t: Take, u: TakeUpdate) -> Take {
     }
     if let Some(v) = u.audio_duration {
         t.audio_duration = Some(v);
+    }
+    if let Some(v) = u.enable_video {
+        t.enable_video = Some(v);
+    }
+    if let Some(v) = u.enable_speech {
+        t.enable_speech = Some(v);
+    }
+    if let Some(v) = u.video_ambient_audio {
+        t.video_ambient_audio = Some(v);
+    }
+    if let Some(v) = u.speech_prompt {
+        t.speech_prompt = Some(v);
+    }
+    if let Some(v) = u.voice_id {
+        t.voice_id = Some(v);
+    }
+    if let Some(v) = u.voice_description {
+        t.voice_description = Some(v);
+    }
+    if let Some(v) = u.reference_audio {
+        t.reference_audio = Some(v);
     }
     if let Some(v) = u.progress {
         t.progress = Some(v);
