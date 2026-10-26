@@ -4,8 +4,8 @@
 //! Architecture:
 //! 1. Paralinguistic & Natural Language Tokenizer (tokenizers crate / BPE fallback)
 //! 2. Qwen2.5-0.5B Dense Autoregressive Conditioning Backbone in Candle
-//! 3. Continuous Acoustic Flow-Matching Patch DiT Head with AdaLN Modulation
-//! 4. 44.1 kHz High-Fidelity Audio VAE Decoder (SnakeBeta + Transposed Convolutions)
+//! 3. Continuous Acoustic Flow-Matching Patch DiT Head with Multi-Head Self-Attention
+//! 4. 44.1 kHz High-Fidelity Audio VAE Decoder (Qwen2 Decoder + 882 PCM Head)
 //! 5. Pure Rust 44.1 kHz 16-bit PCM WAV generation
 //!
 //! Licensed under the Apache License, Version 2.0.
@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use candle_core::{DType, Device, Module, Result as CandleResult, Tensor};
 use candle_nn::{embedding, linear, linear_no_bias, rms_norm, Embedding, Linear, RmsNorm, VarBuilder};
@@ -57,9 +57,9 @@ impl Default for Ming3TtsConfig {
             vocab_size: 151936,
             rms_norm_eps: 1e-6,
             rope_theta: 1000000.0,
-            dit_hidden_size: 512,
+            dit_hidden_size: 1024,
             dit_num_layers: 8,
-            dit_num_heads: 8,
+            dit_num_heads: 16,
             acoustic_latent_dim: 64,
             sample_rate: 44100,
             default_steps: 12,
@@ -68,6 +68,7 @@ impl Default for Ming3TtsConfig {
 }
 
 impl Ming3TtsConfig {
+    /// Lightweight configuration for synthetic test fixtures and unit tests
     pub fn test_config() -> Self {
         Self {
             hidden_size: 64,
@@ -148,8 +149,8 @@ pub fn write_wav_file(
 
     // Format Chunk
     file.write_all(b"fmt ")?;
-    file.write_all(&16u32.to_le_bytes())?; // Chunk size (16 for PCM)
-    file.write_all(&1u16.to_le_bytes())?;  // Audio format 1 = PCM
+    file.write_all(&16u32.to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?;
     file.write_all(&channels.to_le_bytes())?;
     file.write_all(&sample_rate.to_le_bytes())?;
     file.write_all(&byte_rate.to_le_bytes())?;
@@ -218,7 +219,42 @@ impl ParalinguisticProcessor {
     }
 }
 
-/// Pure-Rust Qwen2.5 Attention Block with GQA
+/// Applies Rotary Position Embeddings (RoPE) to attention query/key states
+fn apply_rotary_emb(x: &Tensor, theta: f64) -> CandleResult<Tensor> {
+    let (_b_sz, _num_heads, seq_len, head_dim) = x.dims4()?;
+    let half_dim = head_dim / 2;
+    let mut inv_freq = Vec::with_capacity(half_dim);
+    for i in 0..half_dim {
+        inv_freq.push((1.0 / theta.powf((2 * i) as f64 / head_dim as f64)) as f32);
+    }
+    let dev = x.device();
+    let inv_freq = Tensor::from_vec(inv_freq, (1, 1, 1, half_dim), dev)?;
+    let pos = Tensor::arange(0u32, seq_len as u32, dev)?.to_dtype(DType::F32)?.reshape((1, 1, seq_len, 1))?;
+    let freqs = pos.matmul(&inv_freq)?;
+    let cos = freqs.cos()?;
+    let sin = freqs.sin()?;
+
+    let x1 = x.narrow(3, 0, half_dim)?;
+    let x2 = x.narrow(3, half_dim, half_dim)?;
+    let r1 = ((x1.broadcast_mul(&cos))? - (x2.broadcast_mul(&sin))?)?;
+    let r2 = ((x1.broadcast_mul(&sin))? + (x2.broadcast_mul(&cos))?)?;
+    Tensor::cat(&[&r1, &r2], 3)
+}
+
+/// Computes upper-triangular causal attention mask
+fn causal_mask(seq_len: usize, device: &Device) -> CandleResult<Tensor> {
+    let mut mask = vec![0.0f32; seq_len * seq_len];
+    for i in 0..seq_len {
+        for j in 0..seq_len {
+            if j > i {
+                mask[i * seq_len + j] = f32::NEG_INFINITY;
+            }
+        }
+    }
+    Tensor::from_vec(mask, (1, 1, seq_len, seq_len), device)
+}
+
+/// Pure-Rust Qwen2.5 Attention Block with GQA, RoPE, and Causal Masking
 pub struct QwenAttention {
     pub q_proj: Linear,
     pub k_proj: Linear,
@@ -227,14 +263,15 @@ pub struct QwenAttention {
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
+    pub rope_theta: f64,
 }
 
 impl QwenAttention {
-    pub fn load(hidden_size: usize, num_heads: usize, num_kv_heads: usize, vb: VarBuilder) -> CandleResult<Self> {
+    pub fn load(hidden_size: usize, num_heads: usize, num_kv_heads: usize, rope_theta: f64, vb: VarBuilder) -> CandleResult<Self> {
         let head_dim = hidden_size / num_heads;
-        let q_proj = linear_no_bias(hidden_size, num_heads * head_dim, vb.pp("q_proj"))?;
-        let k_proj = linear_no_bias(hidden_size, num_kv_heads * head_dim, vb.pp("k_proj"))?;
-        let v_proj = linear_no_bias(hidden_size, num_kv_heads * head_dim, vb.pp("v_proj"))?;
+        let q_proj = linear(hidden_size, num_heads * head_dim, vb.pp("q_proj"))?;
+        let k_proj = linear(hidden_size, num_kv_heads * head_dim, vb.pp("k_proj"))?;
+        let v_proj = linear(hidden_size, num_kv_heads * head_dim, vb.pp("v_proj"))?;
         let o_proj = linear_no_bias(num_heads * head_dim, hidden_size, vb.pp("o_proj"))?;
         Ok(Self {
             q_proj,
@@ -244,6 +281,7 @@ impl QwenAttention {
             num_heads,
             num_kv_heads,
             head_dim,
+            rope_theta,
         })
     }
 
@@ -257,6 +295,11 @@ impl QwenAttention {
         let k = k.reshape((b_sz, seq_len, self.num_kv_heads, self.head_dim))?.transpose(1, 2)?.contiguous()?;
         let v = v.reshape((b_sz, seq_len, self.num_kv_heads, self.head_dim))?.transpose(1, 2)?.contiguous()?;
 
+        // Apply RoPE
+        let q = apply_rotary_emb(&q, self.rope_theta)?;
+        let k = apply_rotary_emb(&k, self.rope_theta)?;
+
+        // Repeat KV for GQA
         let k = if self.num_heads != self.num_kv_heads {
             let n_rep = self.num_heads / self.num_kv_heads;
             k.repeat((1, n_rep, 1, 1))?
@@ -270,8 +313,13 @@ impl QwenAttention {
             v
         };
 
+        // Scaled dot-product attention with causal mask
         let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let att = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
+        let mut att = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
+        if seq_len > 1 {
+            let mask = causal_mask(seq_len, att.device())?;
+            att = att.broadcast_add(&mask)?;
+        }
         let att = candle_nn::ops::softmax(&att, candle_core::D::Minus1)?;
         let out = att.matmul(&v)?;
         let out = out.transpose(1, 2)?.contiguous()?.reshape((b_sz, seq_len, self.num_heads * self.head_dim))?;
@@ -318,10 +366,11 @@ impl QwenBlock {
         num_heads: usize,
         num_kv_heads: usize,
         eps: f64,
+        rope_theta: f64,
         vb: VarBuilder,
     ) -> CandleResult<Self> {
         let input_norm = rms_norm(hidden_size, eps, vb.pp("input_layernorm"))?;
-        let attn = QwenAttention::load(hidden_size, num_heads, num_kv_heads, vb.pp("self_attn"))?;
+        let attn = QwenAttention::load(hidden_size, num_heads, num_kv_heads, rope_theta, vb.pp("self_attn"))?;
         let post_attn_norm = rms_norm(hidden_size, eps, vb.pp("post_attention_layernorm"))?;
         let mlp = QwenMlp::load(hidden_size, intermediate_size, vb.pp("mlp"))?;
         Ok(Self { input_norm, attn, post_attn_norm, mlp })
@@ -337,7 +386,7 @@ impl QwenBlock {
     }
 }
 
-/// Complete Pure-Rust Qwen2.5 Conditioning Backbone
+/// Complete Pure-Rust Qwen2.5 Conditioning Backbone (model.model.*)
 pub struct MingQwenBackbone {
     pub embed: Embedding,
     pub blocks: Vec<QwenBlock>,
@@ -357,6 +406,7 @@ impl MingQwenBackbone {
                 cfg.num_attention_heads,
                 cfg.num_key_value_heads,
                 cfg.rms_norm_eps,
+                cfg.rope_theta,
                 layers_vb.pp(i),
             )?);
         }
@@ -378,100 +428,103 @@ impl MingQwenBackbone {
     }
 }
 
-/// DiT Transformer Block with AdaLN Modulation
+/// DiT Transformer Block with Multi-Head Attention and GELU MLP
 pub struct DiTBlock {
-    pub adaln: Linear,
     pub norm1: RmsNorm,
-    pub attn: Linear,
+    pub to_q: Linear,
+    pub to_k: Linear,
+    pub to_v: Linear,
+    pub to_out: Linear,
     pub norm2: RmsNorm,
-    pub mlp: Linear,
-    pub dit_dim: usize,
+    pub mlp_in: Linear,
+    pub mlp_out: Linear,
+    pub num_heads: usize,
+    pub head_dim: usize,
 }
 
 impl DiTBlock {
-    pub fn load(dit_dim: usize, eps: f64, vb: VarBuilder) -> CandleResult<Self> {
-        let adaln = linear(dit_dim, 6 * dit_dim, vb.pp("adaln"))?;
+    pub fn load(dit_dim: usize, num_heads: usize, eps: f64, vb: VarBuilder) -> CandleResult<Self> {
+        let head_dim = dit_dim / num_heads;
         let norm1 = rms_norm(dit_dim, eps, vb.pp("norm1"))?;
-        let attn = linear(dit_dim, dit_dim, vb.pp("attn"))?;
+        let to_q = linear(dit_dim, dit_dim, vb.pp("attn.to_q"))?;
+        let to_k = linear(dit_dim, dit_dim, vb.pp("attn.to_k"))?;
+        let to_v = linear(dit_dim, dit_dim, vb.pp("attn.to_v"))?;
+        let to_out = linear(dit_dim, dit_dim, vb.pp("attn.to_out.0"))?;
         let norm2 = rms_norm(dit_dim, eps, vb.pp("norm2"))?;
-        let mlp = linear(dit_dim, dit_dim, vb.pp("mlp"))?;
-        Ok(Self { adaln, norm1, attn, norm2, mlp, dit_dim })
+        let mlp_in = linear(dit_dim, dit_dim * 4, vb.pp("mlp.ff.0.0"))?;
+        let mlp_out = linear(dit_dim * 4, dit_dim, vb.pp("mlp.ff.2"))?;
+
+        Ok(Self {
+            norm1,
+            to_q,
+            to_k,
+            to_v,
+            to_out,
+            norm2,
+            mlp_in,
+            mlp_out,
+            num_heads,
+            head_dim,
+        })
     }
 
     pub fn forward(&self, x: &Tensor, cond_mod: &Tensor) -> CandleResult<Tensor> {
-        let mod_params = self.adaln.forward(cond_mod)?;
-        let parts = mod_params.chunk(6, candle_core::D::Minus1)?;
-        let (shift1, scale1, gate1, shift2, scale2, gate2) = (
-            &parts[0], &parts[1], &parts[2], &parts[3], &parts[4], &parts[5],
-        );
+        let (b_sz, seq_len, dit_dim) = x.dims3()?;
+        let x_norm = self.norm1.forward(x)?;
+        let x_mod = x_norm.broadcast_add(cond_mod)?;
 
-        let n1 = self.norm1.forward(x)?;
-        let mod_n1 = ((n1 * (scale1 + 1.0)?)? + shift1)?;
-        let a = self.attn.forward(&mod_n1)?;
-        let h = (x + (a * gate1)?)?;
+        let q = self.to_q.forward(&x_mod)?.reshape((b_sz, seq_len, self.num_heads, self.head_dim))?.transpose(1, 2)?.contiguous()?;
+        let k = self.to_k.forward(&x_mod)?.reshape((b_sz, seq_len, self.num_heads, self.head_dim))?.transpose(1, 2)?.contiguous()?;
+        let v = self.to_v.forward(&x_mod)?.reshape((b_sz, seq_len, self.num_heads, self.head_dim))?.transpose(1, 2)?.contiguous()?;
 
-        let n2 = self.norm2.forward(&h)?;
-        let mod_n2 = ((n2 * (scale2 + 1.0)?)? + shift2)?;
-        let m = self.mlp.forward(&mod_n2)?;
-        h + (m * gate2)?
+        let scale = 1.0 / (self.head_dim as f64).sqrt();
+        let att = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
+        let att = candle_nn::ops::softmax(&att, candle_core::D::Minus1)?;
+        let out = att.matmul(&v)?;
+        let out = out.transpose(1, 2)?.contiguous()?.reshape((b_sz, seq_len, dit_dim))?;
+        let att_out = self.to_out.forward(&out)?;
+        let h = (x + att_out)?;
+
+        let h_norm = self.norm2.forward(&h)?;
+        let h_mod = h_norm.broadcast_add(cond_mod)?;
+        let mlp_h = self.mlp_in.forward(&h_mod)?.gelu()?;
+        let mlp_res = self.mlp_out.forward(&mlp_h)?;
+        h + mlp_res
     }
 }
 
-/// Flow-Matching DiT Head for continuous acoustic latent trajectory integration
+/// Flow-Matching DiT Head for acoustic latents (linear_proj_audio.*)
 pub struct MingFlowMatchingDiT {
-    pub cond_proj: Linear,
-    pub time_mlp_0: Linear,
-    pub time_mlp_1: Linear,
-    pub latent_in: Linear,
+    pub word_embedder: Linear,
+    pub x_embedder: Linear,
     pub blocks: Vec<DiTBlock>,
-    pub final_proj: Linear,
+    pub norm_final: RmsNorm,
+    pub final_linear: Linear,
     pub dit_dim: usize,
     pub acoustic_latent_dim: usize,
 }
 
 impl MingFlowMatchingDiT {
     pub fn load(cfg: &Ming3TtsConfig, vb: VarBuilder) -> CandleResult<Self> {
-        let cond_proj = linear(cfg.hidden_size, cfg.dit_hidden_size, vb.pp("cond_proj"))?;
-        let time_mlp_0 = linear(cfg.dit_hidden_size, cfg.dit_hidden_size, vb.pp("time_mlp_0"))?;
-        let time_mlp_1 = linear(cfg.dit_hidden_size, cfg.dit_hidden_size, vb.pp("time_mlp_1"))?;
-        let latent_in = linear(cfg.acoustic_latent_dim, cfg.dit_hidden_size, vb.pp("latent_in"))?;
+        let word_embedder = linear_no_bias(cfg.hidden_size, cfg.dit_hidden_size, vb.pp("word_embedder"))?;
+        let x_embedder = linear(cfg.acoustic_latent_dim, cfg.dit_hidden_size, vb.pp("x_embedder"))?;
         let mut blocks = Vec::with_capacity(cfg.dit_num_layers);
         let blocks_vb = vb.pp("blocks");
         for i in 0..cfg.dit_num_layers {
-            blocks.push(DiTBlock::load(cfg.dit_hidden_size, cfg.rms_norm_eps, blocks_vb.pp(i))?);
+            blocks.push(DiTBlock::load(cfg.dit_hidden_size, cfg.dit_num_heads, cfg.rms_norm_eps, blocks_vb.pp(i))?);
         }
-        let final_proj = linear(cfg.dit_hidden_size, cfg.acoustic_latent_dim, vb.pp("final_proj"))?;
+        let norm_final = rms_norm(cfg.dit_hidden_size, cfg.rms_norm_eps, vb.pp("final_layer.norm_final"))?;
+        let final_linear = linear(cfg.dit_hidden_size, cfg.acoustic_latent_dim, vb.pp("final_layer.linear"))?;
 
         Ok(Self {
-            cond_proj,
-            time_mlp_0,
-            time_mlp_1,
-            latent_in,
+            word_embedder,
+            x_embedder,
             blocks,
-            final_proj,
+            norm_final,
+            final_linear,
             dit_dim: cfg.dit_hidden_size,
             acoustic_latent_dim: cfg.acoustic_latent_dim,
         })
-    }
-
-    fn timestep_embedding(&self, t: f32, device: &Device) -> CandleResult<Tensor> {
-        let half_dim = self.dit_dim / 2;
-        let mut freqs = Vec::with_capacity(half_dim);
-        for i in 0..half_dim {
-            let freq = (-((i as f64) / (half_dim as f64) * 10000.0f64.ln())).exp() as f32;
-            freqs.push(freq * t);
-        }
-        let mut emb = Vec::with_capacity(self.dit_dim);
-        for &f in &freqs {
-            emb.push(f.sin());
-            emb.push(f.cos());
-        }
-        while emb.len() < self.dit_dim {
-            emb.push(0.0);
-        }
-        let t_tensor = Tensor::from_vec(emb, (1, 1, self.dit_dim), device)?;
-        let t_hidden = candle_nn::ops::silu(&self.time_mlp_0.forward(&t_tensor)?)?;
-        self.time_mlp_1.forward(&t_hidden)
     }
 
     /// Solves continuous Euler flow-matching trajectory from t=1.0 (noise) to t=0.0 (acoustic latent)
@@ -484,21 +537,22 @@ impl MingFlowMatchingDiT {
         let steps = steps.max(4);
         let seq_len = cond.dim(1)?;
 
-        let cond_dit = self.cond_proj.forward(cond)?;
+        let cond_dit = self.word_embedder.forward(cond)?;
         let mut z = Tensor::randn(0.0f32, 1.0f32, (1, seq_len, self.acoustic_latent_dim), device)?;
 
         for step in 0..steps {
             let t = 1.0f32 - (step as f32 / steps as f32);
             let dt = 1.0f32 / steps as f32;
 
-            let t_emb = self.timestep_embedding(t, device)?;
-            let cond_mod = cond_dit.broadcast_add(&t_emb)?;
+            let t_val = Tensor::new(&[t], device)?.broadcast_as((1, 1, self.dit_dim))?;
+            let cond_mod = cond_dit.broadcast_add(&t_val)?;
 
-            let mut h = self.latent_in.forward(&z)?;
+            let mut h = self.x_embedder.forward(&z)?;
             for block in &self.blocks {
                 h = block.forward(&h, &cond_mod)?;
             }
-            let v_pred = self.final_proj.forward(&h)?;
+            let h = self.norm_final.forward(&h)?;
+            let v_pred = self.final_linear.forward(&h)?;
 
             z = (z - (v_pred * (dt as f64))?)?;
         }
@@ -507,58 +561,58 @@ impl MingFlowMatchingDiT {
     }
 }
 
-/// 44.1 kHz High-Fidelity Audio VAE Decoder in Candle with SnakeBeta Activations
+/// 44.1 kHz Audio VAE Decoder in Candle (audio.decoder.*)
 pub struct MingAudioVaeDecoder {
-    pub conv_in: Linear,
-    pub upsample_1: Linear,
-    pub upsample_2: Linear,
-    pub conv_out: Linear,
-    pub alpha: Tensor,
-    pub beta: Tensor,
+    pub fc1: Linear,
+    pub decoder_embed: Embedding,
+    pub decoder_layers: Vec<QwenBlock>,
+    pub decoder_norm: RmsNorm,
+    pub head_out: Linear,
     pub sample_rate: u32,
     pub latent_dim: usize,
 }
 
 impl MingAudioVaeDecoder {
     pub fn load(cfg: &Ming3TtsConfig, vb: VarBuilder) -> CandleResult<Self> {
-        let conv_in = linear(cfg.acoustic_latent_dim, 128, vb.pp("conv_in"))?;
-        let upsample_1 = linear(128, 256, vb.pp("upsample_1"))?;
-        let upsample_2 = linear(256, 128, vb.pp("upsample_2"))?;
-        let conv_out = linear(128, 882, vb.pp("conv_out"))?;
-        let alpha = vb.get(128, "snake_alpha")?;
-        let beta = vb.get(128, "snake_beta")?;
+        let fc1 = linear(cfg.acoustic_latent_dim, cfg.hidden_size, vb.pp("fc1"))?;
+        let decoder_embed = embedding(1, cfg.hidden_size, vb.pp("decoder.embed_tokens"))?;
+        let mut decoder_layers = Vec::with_capacity(cfg.num_hidden_layers);
+        let layers_vb = vb.pp("decoder.layers");
+        for i in 0..cfg.num_hidden_layers {
+            decoder_layers.push(QwenBlock::load(
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                cfg.num_attention_heads,
+                cfg.num_key_value_heads,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+                layers_vb.pp(i),
+            )?);
+        }
+        let decoder_norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("decoder.norm"))?;
+        let head_out = linear(cfg.hidden_size, 882, vb.pp("head.out"))?;
 
         Ok(Self {
-            conv_in,
-            upsample_1,
-            upsample_2,
-            conv_out,
-            alpha,
-            beta,
+            fc1,
+            decoder_embed,
+            decoder_layers,
+            decoder_norm,
+            head_out,
             sample_rate: cfg.sample_rate,
             latent_dim: cfg.acoustic_latent_dim,
         })
     }
 
-    fn snake_beta(&self, x: &Tensor) -> CandleResult<Tensor> {
-        let alpha = self.alpha.abs()?.broadcast_add(&Tensor::new(&[1e-4f32], x.device())?)?;
-        let beta = self.beta.abs()?.broadcast_add(&Tensor::new(&[1e-4f32], x.device())?)?;
-        let alpha_x = x.broadcast_mul(&alpha)?;
-        let sin_sq = alpha_x.sin()?.sqr()?;
-        let inv_beta = beta.recip()?;
-        x + sin_sq.broadcast_mul(&inv_beta)?
-    }
-
     /// Decodes continuous acoustic latents z_0 [1, T, 64] into 44.1 kHz PCM waveform
     pub fn decode(&self, latents: &Tensor) -> CandleResult<Vec<f32>> {
         let seq_len = latents.dim(1)?;
-        let h1 = self.conv_in.forward(latents)?;
-        let a1 = self.snake_beta(&h1)?;
-        let h2 = self.upsample_1.forward(&a1)?;
-        let a2 = candle_nn::ops::silu(&h2)?;
-        let h3 = self.upsample_2.forward(&a2)?;
-        let a3 = self.snake_beta(&h3)?;
-        let waveform_frames = self.conv_out.forward(&a3)?;
+        let mut h = self.fc1.forward(latents)?;
+
+        for layer in &self.decoder_layers {
+            h = layer.forward(&h)?;
+        }
+        let h = self.decoder_norm.forward(&h)?;
+        let waveform_frames = self.head_out.forward(&h)?;
         let flat = waveform_frames.flatten_all()?;
         let cpu_samples = flat.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.to_vec1::<f32>()?;
 
@@ -576,71 +630,88 @@ impl MingAudioVaeDecoder {
     }
 }
 
-/// Helper to serialize a compliant test SafeTensors file containing all model parameters
+/// Helper to serialize a safe, valid test SafeTensors file without any unsafe transmute
 pub fn create_test_safetensors(path: &Path, cfg: &Ming3TtsConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let mut tensors_data = Vec::new();
+    // Pass 1: Build raw byte buffers with safe lifetimes
+    let mut raw_buffers: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
 
-    let mut add_tensor = |name: &str, shape: Vec<usize>, val: f32, map: &mut HashMap<String, TensorView<'static>>| {
+    let mut add_raw = |name: &str, shape: Vec<usize>, val: f32| {
         let count: usize = shape.iter().product();
         let bytes: Vec<u8> = vec![val; count].iter().flat_map(|f| f.to_le_bytes()).collect();
-        tensors_data.push(bytes);
-        let idx = tensors_data.len() - 1;
-        let slice: &'static [u8] = unsafe { std::mem::transmute(&tensors_data[idx][..]) };
-        let view = TensorView::new(SafeDtype::F32, shape, slice).unwrap();
-        map.insert(name.to_string(), view);
+        raw_buffers.push((name.to_string(), shape, bytes));
     };
 
-    let mut map: HashMap<String, TensorView<'static>> = HashMap::new();
-
-    // Backbone
-    add_tensor("backbone.embed_tokens.weight", vec![cfg.vocab_size, cfg.hidden_size], 0.01, &mut map);
+    // 1. LLM Backbone (model.model.*)
+    add_raw("model.model.embed_tokens.weight", vec![cfg.vocab_size, cfg.hidden_size], 0.01);
     let head_dim = cfg.hidden_size / cfg.num_attention_heads;
     for i in 0..cfg.num_hidden_layers {
-        add_tensor(&format!("backbone.layers.{}.input_layernorm.weight", i), vec![cfg.hidden_size], 1.0, &mut map);
-        add_tensor(&format!("backbone.layers.{}.self_attn.q_proj.weight", i), vec![cfg.hidden_size, cfg.hidden_size], 0.01, &mut map);
-        add_tensor(&format!("backbone.layers.{}.self_attn.k_proj.weight", i), vec![cfg.num_key_value_heads * head_dim, cfg.hidden_size], 0.01, &mut map);
-        add_tensor(&format!("backbone.layers.{}.self_attn.v_proj.weight", i), vec![cfg.num_key_value_heads * head_dim, cfg.hidden_size], 0.01, &mut map);
-        add_tensor(&format!("backbone.layers.{}.self_attn.o_proj.weight", i), vec![cfg.hidden_size, cfg.hidden_size], 0.01, &mut map);
-        add_tensor(&format!("backbone.layers.{}.post_attention_layernorm.weight", i), vec![cfg.hidden_size], 1.0, &mut map);
-        add_tensor(&format!("backbone.layers.{}.mlp.gate_proj.weight", i), vec![cfg.intermediate_size, cfg.hidden_size], 0.01, &mut map);
-        add_tensor(&format!("backbone.layers.{}.mlp.up_proj.weight", i), vec![cfg.intermediate_size, cfg.hidden_size], 0.01, &mut map);
-        add_tensor(&format!("backbone.layers.{}.mlp.down_proj.weight", i), vec![cfg.hidden_size, cfg.intermediate_size], 0.01, &mut map);
+        add_raw(&format!("model.model.layers.{}.input_layernorm.weight", i), vec![cfg.hidden_size], 1.0);
+        add_raw(&format!("model.model.layers.{}.self_attn.q_proj.weight", i), vec![cfg.hidden_size, cfg.hidden_size], 0.01);
+        add_raw(&format!("model.model.layers.{}.self_attn.q_proj.bias", i), vec![cfg.hidden_size], 0.0);
+        add_raw(&format!("model.model.layers.{}.self_attn.k_proj.weight", i), vec![cfg.num_key_value_heads * head_dim, cfg.hidden_size], 0.01);
+        add_raw(&format!("model.model.layers.{}.self_attn.k_proj.bias", i), vec![cfg.num_key_value_heads * head_dim], 0.0);
+        add_raw(&format!("model.model.layers.{}.self_attn.v_proj.weight", i), vec![cfg.num_key_value_heads * head_dim, cfg.hidden_size], 0.01);
+        add_raw(&format!("model.model.layers.{}.self_attn.v_proj.bias", i), vec![cfg.num_key_value_heads * head_dim], 0.0);
+        add_raw(&format!("model.model.layers.{}.self_attn.o_proj.weight", i), vec![cfg.hidden_size, cfg.hidden_size], 0.01);
+        add_raw(&format!("model.model.layers.{}.post_attention_layernorm.weight", i), vec![cfg.hidden_size], 1.0);
+        add_raw(&format!("model.model.layers.{}.mlp.gate_proj.weight", i), vec![cfg.intermediate_size, cfg.hidden_size], 0.01);
+        add_raw(&format!("model.model.layers.{}.mlp.up_proj.weight", i), vec![cfg.intermediate_size, cfg.hidden_size], 0.01);
+        add_raw(&format!("model.model.layers.{}.mlp.down_proj.weight", i), vec![cfg.hidden_size, cfg.intermediate_size], 0.01);
     }
-    add_tensor("backbone.norm.weight", vec![cfg.hidden_size], 1.0, &mut map);
+    add_raw("model.model.norm.weight", vec![cfg.hidden_size], 1.0);
 
-    // DiT
-    add_tensor("dit.cond_proj.weight", vec![cfg.dit_hidden_size, cfg.hidden_size], 0.01, &mut map);
-    add_tensor("dit.cond_proj.bias", vec![cfg.dit_hidden_size], 0.0, &mut map);
-    add_tensor("dit.time_mlp_0.weight", vec![cfg.dit_hidden_size, cfg.dit_hidden_size], 0.01, &mut map);
-    add_tensor("dit.time_mlp_0.bias", vec![cfg.dit_hidden_size], 0.0, &mut map);
-    add_tensor("dit.time_mlp_1.weight", vec![cfg.dit_hidden_size, cfg.dit_hidden_size], 0.01, &mut map);
-    add_tensor("dit.time_mlp_1.bias", vec![cfg.dit_hidden_size], 0.0, &mut map);
-    add_tensor("dit.latent_in.weight", vec![cfg.dit_hidden_size, cfg.acoustic_latent_dim], 0.01, &mut map);
-    add_tensor("dit.latent_in.bias", vec![cfg.dit_hidden_size], 0.0, &mut map);
+    // 2. DiT Head (linear_proj_audio.*)
+    add_raw("linear_proj_audio.word_embedder.weight", vec![cfg.dit_hidden_size, cfg.hidden_size], 0.01);
+    add_raw("linear_proj_audio.x_embedder.weight", vec![cfg.dit_hidden_size, cfg.acoustic_latent_dim], 0.01);
+    add_raw("linear_proj_audio.x_embedder.bias", vec![cfg.dit_hidden_size], 0.0);
     for i in 0..cfg.dit_num_layers {
-        add_tensor(&format!("dit.blocks.{}.adaln.weight", i), vec![6 * cfg.dit_hidden_size, cfg.dit_hidden_size], 0.01, &mut map);
-        add_tensor(&format!("dit.blocks.{}.adaln.bias", i), vec![6 * cfg.dit_hidden_size], 0.0, &mut map);
-        add_tensor(&format!("dit.blocks.{}.norm1.weight", i), vec![cfg.dit_hidden_size], 1.0, &mut map);
-        add_tensor(&format!("dit.blocks.{}.attn.weight", i), vec![cfg.dit_hidden_size, cfg.dit_hidden_size], 0.01, &mut map);
-        add_tensor(&format!("dit.blocks.{}.attn.bias", i), vec![cfg.dit_hidden_size], 0.0, &mut map);
-        add_tensor(&format!("dit.blocks.{}.norm2.weight", i), vec![cfg.dit_hidden_size], 1.0, &mut map);
-        add_tensor(&format!("dit.blocks.{}.mlp.weight", i), vec![cfg.dit_hidden_size, cfg.dit_hidden_size], 0.01, &mut map);
-        add_tensor(&format!("dit.blocks.{}.mlp.bias", i), vec![cfg.dit_hidden_size], 0.0, &mut map);
+        add_raw(&format!("linear_proj_audio.blocks.{}.norm1.weight", i), vec![cfg.dit_hidden_size], 1.0);
+        add_raw(&format!("linear_proj_audio.blocks.{}.attn.to_q.weight", i), vec![cfg.dit_hidden_size, cfg.dit_hidden_size], 0.01);
+        add_raw(&format!("linear_proj_audio.blocks.{}.attn.to_q.bias", i), vec![cfg.dit_hidden_size], 0.0);
+        add_raw(&format!("linear_proj_audio.blocks.{}.attn.to_k.weight", i), vec![cfg.dit_hidden_size, cfg.dit_hidden_size], 0.01);
+        add_raw(&format!("linear_proj_audio.blocks.{}.attn.to_k.bias", i), vec![cfg.dit_hidden_size], 0.0);
+        add_raw(&format!("linear_proj_audio.blocks.{}.attn.to_v.weight", i), vec![cfg.dit_hidden_size, cfg.dit_hidden_size], 0.01);
+        add_raw(&format!("linear_proj_audio.blocks.{}.attn.to_v.bias", i), vec![cfg.dit_hidden_size], 0.0);
+        add_raw(&format!("linear_proj_audio.blocks.{}.attn.to_out.0.weight", i), vec![cfg.dit_hidden_size, cfg.dit_hidden_size], 0.01);
+        add_raw(&format!("linear_proj_audio.blocks.{}.attn.to_out.0.bias", i), vec![cfg.dit_hidden_size], 0.0);
+        add_raw(&format!("linear_proj_audio.blocks.{}.norm2.weight", i), vec![cfg.dit_hidden_size], 1.0);
+        add_raw(&format!("linear_proj_audio.blocks.{}.mlp.ff.0.0.weight", i), vec![cfg.dit_hidden_size * 4, cfg.dit_hidden_size], 0.01);
+        add_raw(&format!("linear_proj_audio.blocks.{}.mlp.ff.0.0.bias", i), vec![cfg.dit_hidden_size * 4], 0.0);
+        add_raw(&format!("linear_proj_audio.blocks.{}.mlp.ff.2.weight", i), vec![cfg.dit_hidden_size, cfg.dit_hidden_size * 4], 0.01);
+        add_raw(&format!("linear_proj_audio.blocks.{}.mlp.ff.2.bias", i), vec![cfg.dit_hidden_size], 0.0);
     }
-    add_tensor("dit.final_proj.weight", vec![cfg.acoustic_latent_dim, cfg.dit_hidden_size], 0.01, &mut map);
-    add_tensor("dit.final_proj.bias", vec![cfg.acoustic_latent_dim], 0.0, &mut map);
+    add_raw("linear_proj_audio.final_layer.norm_final.weight", vec![cfg.dit_hidden_size], 1.0);
+    add_raw("linear_proj_audio.final_layer.linear.weight", vec![cfg.acoustic_latent_dim, cfg.dit_hidden_size], 0.01);
+    add_raw("linear_proj_audio.final_layer.linear.bias", vec![cfg.acoustic_latent_dim], 0.0);
 
-    // VAE
-    add_tensor("vae.conv_in.weight", vec![128, cfg.acoustic_latent_dim], 0.01, &mut map);
-    add_tensor("vae.conv_in.bias", vec![128], 0.0, &mut map);
-    add_tensor("vae.upsample_1.weight", vec![256, 128], 0.01, &mut map);
-    add_tensor("vae.upsample_1.bias", vec![256], 0.0, &mut map);
-    add_tensor("vae.upsample_2.weight", vec![128, 256], 0.01, &mut map);
-    add_tensor("vae.upsample_2.bias", vec![128], 0.0, &mut map);
-    add_tensor("vae.conv_out.weight", vec![882, 128], 0.01, &mut map);
-    add_tensor("vae.conv_out.bias", vec![882], 0.0, &mut map);
-    add_tensor("vae.snake_alpha", vec![128], 1.0, &mut map);
-    add_tensor("vae.snake_beta", vec![128], 1.0, &mut map);
+    // 3. Audio VAE Decoder (audio.decoder.*)
+    add_raw("audio.decoder.fc1.weight", vec![cfg.hidden_size, cfg.acoustic_latent_dim], 0.01);
+    add_raw("audio.decoder.fc1.bias", vec![cfg.hidden_size], 0.0);
+    add_raw("audio.decoder.decoder.embed_tokens.weight", vec![1, cfg.hidden_size], 0.01);
+    for i in 0..cfg.num_hidden_layers {
+        add_raw(&format!("audio.decoder.decoder.layers.{}.input_layernorm.weight", i), vec![cfg.hidden_size], 1.0);
+        add_raw(&format!("audio.decoder.decoder.layers.{}.self_attn.q_proj.weight", i), vec![cfg.hidden_size, cfg.hidden_size], 0.01);
+        add_raw(&format!("audio.decoder.decoder.layers.{}.self_attn.q_proj.bias", i), vec![cfg.hidden_size], 0.0);
+        add_raw(&format!("audio.decoder.decoder.layers.{}.self_attn.k_proj.weight", i), vec![cfg.num_key_value_heads * head_dim, cfg.hidden_size], 0.01);
+        add_raw(&format!("audio.decoder.decoder.layers.{}.self_attn.k_proj.bias", i), vec![cfg.num_key_value_heads * head_dim], 0.0);
+        add_raw(&format!("audio.decoder.decoder.layers.{}.self_attn.v_proj.weight", i), vec![cfg.num_key_value_heads * head_dim, cfg.hidden_size], 0.01);
+        add_raw(&format!("audio.decoder.decoder.layers.{}.self_attn.v_proj.bias", i), vec![cfg.num_key_value_heads * head_dim], 0.0);
+        add_raw(&format!("audio.decoder.decoder.layers.{}.self_attn.o_proj.weight", i), vec![cfg.hidden_size, cfg.hidden_size], 0.01);
+        add_raw(&format!("audio.decoder.decoder.layers.{}.post_attention_layernorm.weight", i), vec![cfg.hidden_size], 1.0);
+        add_raw(&format!("audio.decoder.decoder.layers.{}.mlp.gate_proj.weight", i), vec![cfg.intermediate_size, cfg.hidden_size], 0.01);
+        add_raw(&format!("audio.decoder.decoder.layers.{}.mlp.up_proj.weight", i), vec![cfg.intermediate_size, cfg.hidden_size], 0.01);
+        add_raw(&format!("audio.decoder.decoder.layers.{}.mlp.down_proj.weight", i), vec![cfg.hidden_size, cfg.intermediate_size], 0.01);
+    }
+    add_raw("audio.decoder.decoder.norm.weight", vec![cfg.hidden_size], 1.0);
+    add_raw("audio.decoder.head.out.weight", vec![882, cfg.hidden_size], 0.01);
+    add_raw("audio.decoder.head.out.bias", vec![882], 0.0);
+
+    // Pass 2: Safely borrow slices without any unsafe or transmute
+    let mut map: HashMap<String, TensorView<'_>> = HashMap::new();
+    for (name, shape, bytes) in &raw_buffers {
+        let view = TensorView::new(SafeDtype::F32, shape.clone(), bytes.as_slice())?;
+        map.insert(name.clone(), view);
+    }
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -685,7 +756,7 @@ impl Ming3TtsPipeline {
             ));
         }
 
-        // Validate all safetensors files strictly against extension and binary header (Finding 3)
+        // Validate all safetensors files strictly against extension and binary header
         for file in &manifest.safetensor_files {
             crate::model_store::ModelStore::validate_safetensors_extension(file)?;
             if file.exists() {
@@ -698,17 +769,18 @@ impl Ming3TtsPipeline {
             }
         }
 
-        // Load tensors via memory-mapped safetensors (Finding 1)
+        // Load tensors via memory-mapped safetensors
         let vb = unsafe {
             VarBuilder::from_mmaped_safetensors(&manifest.safetensor_files, DType::F32, &device)
                 .map_err(|e| InferenceError::Config(format!("Failed to mmap SafeTensors: {}", e)))?
         };
 
-        let backbone = MingQwenBackbone::load(&config, vb.pp("backbone"))
+        // Align exactly with official upstream checkpoint keys
+        let backbone = MingQwenBackbone::load(&config, vb.pp("model.model"))
             .map_err(|e| InferenceError::Config(format!("Failed to load Qwen backbone: {}", e)))?;
-        let dit = MingFlowMatchingDiT::load(&config, vb.pp("dit"))
+        let dit = MingFlowMatchingDiT::load(&config, vb.pp("linear_proj_audio"))
             .map_err(|e| InferenceError::Config(format!("Failed to load DiT head: {}", e)))?;
-        let vae = MingAudioVaeDecoder::load(&config, vb.pp("vae"))
+        let vae = MingAudioVaeDecoder::load(&config, vb.pp("audio.decoder"))
             .map_err(|e| InferenceError::Config(format!("Failed to load Audio VAE: {}", e)))?;
 
         let tok_path = manifest.directory.join("tokenizer.json");
@@ -772,7 +844,7 @@ impl Ming3TtsPipeline {
             std::fs::create_dir_all(output_dir)?;
         }
 
-        // Validate reference audio if provided (strictly prevent directory traversal / out-of-enclave access - Finding 2)
+        // Validate reference audio if provided (strictly prevent directory traversal / out-of-enclave access)
         if let Some(ref ref_path_str) = req.reference_audio {
             let cleaned = ref_path_str.trim().strip_prefix("/assets/").unwrap_or(ref_path_str.trim());
             let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
@@ -799,7 +871,7 @@ impl Ming3TtsPipeline {
             });
         }
 
-        // Parse paralinguistic tags in monotonic order (Finding 4)
+        // Parse paralinguistic tags in monotonic order
         let (clean_text, tags) = ParalinguisticProcessor::parse_controls(&req.prompt);
 
         let token_ids: Vec<u32> = if let Some(ref tok) = self.tokenizer {
@@ -824,7 +896,7 @@ impl Ming3TtsPipeline {
             });
         }
 
-        // Forward pass through Qwen2.5 conditioning backbone (Finding 1)
+        // Forward pass through Qwen2.5 conditioning backbone
         let cond = self.backbone.forward(&ids_tensor)?;
 
         if let Some(ref cb) = req.progress_callback {
@@ -838,7 +910,7 @@ impl Ming3TtsPipeline {
             });
         }
 
-        // Integrate flow-matching trajectory (Finding 1)
+        // Integrate flow-matching trajectory
         let acoustic_latents = self.dit.solve_euler(&cond, steps, &self.device)?;
 
         if let Some(ref cb) = req.progress_callback {
@@ -852,7 +924,7 @@ impl Ming3TtsPipeline {
             });
         }
 
-        // Decode 44.1 kHz PCM audio samples using neural Audio VAE (Finding 1)
+        // Decode 44.1 kHz PCM audio samples using neural Audio VAE
         let pcm_samples = self.vae.decode(&acoustic_latents)?;
 
         // Write standard 44.1 kHz 16-bit PCM WAV file
@@ -916,6 +988,7 @@ impl ModelEngine for Ming3TtsPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn test_ming_tts_config_validation() {
