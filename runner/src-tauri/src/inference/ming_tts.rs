@@ -1159,31 +1159,85 @@ impl MingAudioVaeDecoder {
     }
 }
 
-/// Trims trailing near-silent frames while keeping a 0.3s tail (`ming_tts.py:trim_trailing_silence`)
-pub fn trim_trailing_silence(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+/// Trims leading and trailing silence/wind artifacts and applies a smooth Hann envelope to eliminate discontinuities.
+pub fn clean_utterance_boundaries(samples: &[f32], sample_rate: u32) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
-    let frame = (sample_rate as usize) / 10; // 0.1s
-    let tail = ((sample_rate as usize) * 3) / 10; // 0.3s
-    if frame == 0 || samples.len() < frame {
+
+    let win_size = ((sample_rate as usize) / 50).max(1); // 20ms frames
+    let num_frames = samples.len() / win_size;
+    if num_frames < 3 {
         return samples.to_vec();
     }
-    let num_frames = samples.len() / frame;
+
+    // Voice activity energy thresholds (in normalized [-1, 1] range)
+    let vad_lead_threshold: f32 = 0.012;
+    let vad_trail_threshold: f32 = 0.005; // Lower threshold at tail to protect soft sibilants ('s', 'z', 'th') and breath releases
+    let preroll = (sample_rate as usize * 35) / 1000; // 35ms preroll to protect initial consonants
+    let postroll = (sample_rate as usize * 150) / 1000; // 150ms postroll to preserve complete phoneme decay
+
+    // 1. Detect first active speech frame
+    let mut first_active = None;
+    for f in 0..num_frames {
+        let slice = &samples[f * win_size..(f + 1) * win_size];
+        let mean_abs: f32 = slice.iter().map(|v| v.abs()).sum::<f32>() / (win_size as f32);
+        if mean_abs > vad_lead_threshold {
+            first_active = Some(f);
+            break;
+        }
+    }
+
+    // 2. Detect last active speech frame
     let mut last_active = None;
     for f in (0..num_frames).rev() {
-        let slice = &samples[f * frame..(f + 1) * frame];
-        let mean_abs: f32 = slice.iter().map(|v| v.abs()).sum::<f32>() / (frame as f32);
-        if mean_abs > 1e-3 {
+        let slice = &samples[f * win_size..(f + 1) * win_size];
+        let mean_abs: f32 = slice.iter().map(|v| v.abs()).sum::<f32>() / (win_size as f32);
+        if mean_abs > vad_trail_threshold {
             last_active = Some(f);
             break;
         }
     }
-    let keep_len = match last_active {
-        Some(idx) => ((idx + 1) * frame + tail).min(samples.len()),
-        None => tail.min(samples.len()),
+
+    let (start_idx, end_idx) = match (first_active, last_active) {
+        (Some(first), Some(last)) if first <= last => {
+            let s = (first * win_size).saturating_sub(preroll);
+            let e = ((last + 1) * win_size + postroll).min(samples.len());
+            (s, e)
+        }
+        _ => (0, samples.len()),
     };
-    samples[..keep_len].to_vec()
+
+    if start_idx >= end_idx {
+        return Vec::new();
+    }
+
+    let mut trimmed = samples[start_idx..end_idx].to_vec();
+
+    // 3. Apply smooth Hann fade-in (25ms) and gentle fade-out (50ms) to eliminate clicks and avoid abrupt cutoff
+    let fade_in_len = ((sample_rate as usize * 25) / 1000).min(trimmed.len() / 4);
+    let fade_out_len = ((sample_rate as usize * 50) / 1000).min(trimmed.len() / 4);
+    use std::f32::consts::PI;
+    if fade_in_len > 0 {
+        for i in 0..fade_in_len {
+            let factor = 0.5 * (1.0 - (PI * (i as f32) / (fade_in_len as f32)).cos());
+            trimmed[i] *= factor;
+        }
+    }
+    if fade_out_len > 0 {
+        for i in 0..fade_out_len {
+            let factor = 0.5 * (1.0 - (PI * (i as f32) / (fade_out_len as f32)).cos());
+            let end_i = trimmed.len() - 1 - i;
+            trimmed[end_i] *= factor;
+        }
+    }
+
+    trimmed
+}
+
+/// Backwards-compatible alias for cleaning speech boundaries
+pub fn trim_trailing_silence(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+    clean_utterance_boundaries(samples, sample_rate)
 }
 
 /// Pure-Rust RIFF/WAVE reader returning mono normalized `f32` samples in `[-1.0, 1.0]` and sample rate.
@@ -2209,10 +2263,10 @@ impl MingAudioVaeEncoder {
 
     /// Encodes 44.1 kHz mono samples into posterior mean latents `[1, N_patches, 64]`
     pub fn encode_latent(&self, samples_44k: &[f32], device: &Device) -> CandleResult<Tensor> {
-        // Limit reference prompt encoding to the last 6 seconds (264,600 samples) for fast, bounded attention
-        let max_samples = 44100 * 6;
+        // Support reference prompt encoding up to 20 seconds (882,000 samples) for full alignment
+        let max_samples = 44100 * 20;
         let slice_44k = if samples_44k.len() > max_samples {
-            &samples_44k[samples_44k.len() - max_samples..]
+            &samples_44k[..max_samples]
         } else {
             samples_44k
         };
@@ -2642,19 +2696,21 @@ impl Ming3TtsPipeline {
         }
     }
 
-    /// Builds the exact token sequence and speaker-pad slot index defined by `prompt_contract.py:build_input_ids`
+    /// Builds the exact token sequence and speaker-pad/latent slot indices defined by `prompt_contract.py:build_input_ids`
     fn build_prompt_contract_ids(
         &self,
         req: &AudioGenerationRequest,
         model_text: &str,
         has_reference_audio: bool,
-    ) -> Result<(Vec<u32>, Option<usize>), InferenceError> {
+        prompt_text: Option<&str>,
+        prompt_latent_steps: usize,
+    ) -> Result<(Vec<u32>, Option<usize>, Option<usize>), InferenceError> {
         let Some(ref tok) = self.tokenizer else {
             let ids: Vec<u32> = model_text
                 .chars()
                 .map(|c| (c as u32) % (self.config.vocab_size as u32))
                 .collect();
-            return Ok((if ids.is_empty() { vec![0] } else { ids }, None));
+            return Ok((if ids.is_empty() { vec![0] } else { ids }, None, None));
         };
 
         let encode_str = |s: &str| -> Result<Vec<u32>, InferenceError> {
@@ -2699,7 +2755,7 @@ impl Ming3TtsPipeline {
             default_instruction
         };
 
-        let mut input_ids = Vec::with_capacity(160);
+        let mut input_ids = Vec::with_capacity(256);
         // DENSE_SYSTEM_PREFIX: "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
         input_ids.push(TOKEN_IM_START);
         input_ids.extend(encode_str("system\nYou are a helpful assistant.")?);
@@ -2720,8 +2776,15 @@ impl Ming3TtsPipeline {
         input_ids.push(TOKEN_VISION_END);
         input_ids.extend(encode_str("\n")?);
 
-        // TEXT_INPUT_PREFIX + text
+        // TEXT_INPUT_PREFIX + prompt_text + text
         input_ids.extend(encode_str(" Text input:\n")?);
+        if let Some(ref_txt) = prompt_text {
+            let clean_ref = ref_txt.trim();
+            if !clean_ref.is_empty() && prompt_latent_steps > 0 {
+                input_ids.extend(encode_str(clean_ref)?);
+                input_ids.extend(encode_str(" ")?);
+            }
+        }
         input_ids.extend(encode_str(model_text)?);
 
         // DENSE_USER_SUFFIX + DENSE_ASSISTANT_PREFIX
@@ -2735,8 +2798,171 @@ impl Ming3TtsPipeline {
         input_ids.push(TOKEN_IM_END);
         input_ids.push(TOKEN_AUDIO_START);
 
-        Ok((input_ids, Some(speaker_pad_pos)))
+        let latent_position = if prompt_latent_steps > 0 && prompt_text.is_some() {
+            let start = input_ids.len();
+            for _ in 0..prompt_latent_steps {
+                input_ids.push(TOKEN_AUDIO_PATCH);
+            }
+            Some(start)
+        } else {
+            None
+        };
+
+        Ok((input_ids, Some(speaker_pad_pos), latent_position))
     }
+}
+
+/// An utterance with paragraph termination metadata for cadenced speech synthesis
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpokenUtterance {
+    pub text: String,
+    pub is_paragraph_end: bool,
+}
+
+/// Intelligently partitions a long text or script into spoken utterances for continuous long-form synthesis.
+/// Preserves paralinguistic tags (e.g. `[laugh]`), dialogue quotes, sentence boundaries, and natural breathing pauses.
+/// Marks whether each utterance ends a paragraph for natural cadenced pacing.
+pub fn split_into_utterances(text: &str) -> Vec<SpokenUtterance> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let mut raw_utterances: Vec<(String, bool)> = Vec::new();
+    let mut current = String::new();
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if !current.trim().is_empty() {
+                raw_utterances.push((current.trim().to_string(), true));
+                current.clear();
+            } else if let Some(last) = raw_utterances.last_mut() {
+                last.1 = true;
+            }
+            continue;
+        }
+
+        let chars: Vec<char> = line.chars().collect();
+        let mut idx = 0;
+        let mut in_tag = false;
+
+        while idx < chars.len() {
+            let ch = chars[idx];
+            if ch == '[' {
+                in_tag = true;
+            } else if ch == ']' {
+                in_tag = false;
+            }
+
+            current.push(ch);
+
+            // Check if boundary: punctuation followed by space/quote/end-of-line
+            if !in_tag && (ch == '.' || ch == '!' || ch == '?' || ch == ';') {
+                let next_is_boundary = idx + 1 >= chars.len()
+                    || chars[idx + 1].is_whitespace()
+                    || chars[idx + 1] == '"'
+                    || chars[idx + 1] == '\''
+                    || chars[idx + 1] == ')'
+                    || chars[idx + 1] == '”';
+                if next_is_boundary {
+                    // Consume closing quotes or brackets immediately after the terminal punctuation
+                    let mut lookahead = idx + 1;
+                    while lookahead < chars.len()
+                        && (chars[lookahead] == '"'
+                            || chars[lookahead] == '\''
+                            || chars[lookahead] == '”'
+                            || chars[lookahead] == ')')
+                    {
+                        current.push(chars[lookahead]);
+                        idx = lookahead;
+                        lookahead += 1;
+                    }
+
+                    let word_count = current.split_whitespace().count();
+                    if word_count >= 3 {
+                        raw_utterances.push((current.trim().to_string(), false));
+                        current.clear();
+                    }
+                }
+            }
+            idx += 1;
+        }
+
+        if !current.trim().is_empty() {
+            let word_count = current.split_whitespace().count();
+            if word_count >= 15 {
+                raw_utterances.push((current.trim().to_string(), false));
+                current.clear();
+            } else {
+                current.push(' ');
+            }
+        }
+    }
+
+    if !current.trim().is_empty() {
+        raw_utterances.push((current.trim().to_string(), true));
+    } else if let Some(last) = raw_utterances.last_mut() {
+        last.1 = true;
+    }
+
+    // Secondary pass: if any utterance is excessively long (> 35 words), split on commas, em-dashes, or semicolons
+    // to strictly prevent decoding steps exceeding model limits (180 steps = 14.4s).
+    let mut final_utterances = Vec::with_capacity(raw_utterances.len());
+    for (u, is_para_end) in raw_utterances {
+        let words: Vec<&str> = u.split_whitespace().collect();
+        if words.len() > 35 {
+            let mut sub = Vec::new();
+            let mut cur_sub = String::new();
+            for word in &words {
+                cur_sub.push_str(word);
+                cur_sub.push(' ');
+                let is_clause_boundary = word.ends_with(',')
+                    || word.ends_with(':')
+                    || word.ends_with("--")
+                    || word.ends_with('—');
+                if is_clause_boundary && cur_sub.split_whitespace().count() >= 10 {
+                    sub.push(cur_sub.trim().to_string());
+                    cur_sub.clear();
+                }
+            }
+            if !cur_sub.trim().is_empty() {
+                sub.push(cur_sub.trim().to_string());
+            }
+            if sub.len() > 1 {
+                let sub_count = sub.len();
+                for (s_idx, s_text) in sub.into_iter().enumerate() {
+                    let end_of_para = (s_idx == sub_count - 1) && is_para_end;
+                    final_utterances.push(SpokenUtterance {
+                        text: s_text,
+                        is_paragraph_end: end_of_para,
+                    });
+                }
+            } else {
+                final_utterances.push(SpokenUtterance {
+                    text: u,
+                    is_paragraph_end: is_para_end,
+                });
+            }
+        } else {
+            final_utterances.push(SpokenUtterance {
+                text: u,
+                is_paragraph_end: is_para_end,
+            });
+        }
+    }
+
+    if final_utterances.is_empty() && !text.is_empty() {
+        final_utterances.push(SpokenUtterance {
+            text: text.to_string(),
+            is_paragraph_end: true,
+        });
+    }
+
+    final_utterances
+}
+
+impl Ming3TtsPipeline {
 
     /// Primary audio generation method producing a standardized 44.1 kHz WAV file
     pub fn generate_to_file(
@@ -2779,20 +3005,11 @@ impl Ming3TtsPipeline {
         }
 
         let flow_steps = self.config.default_steps;
-        if let Some(ref cb) = req.progress_callback {
-            cb(ProgressUpdate {
-                progress: 10,
-                step: Some(1),
-                total_steps: Some(flow_steps as u32),
-                chunk: Some(1),
-                total_chunks: Some(1),
-                stage: Some("Parsing Paralinguistic Controls & Building Prompt Contract...".into()),
-            });
-        }
 
-        // Extract reference voice speaker embedding (`[1, 1, hidden_size]`) and acoustic prompt latent (`[1, 1, 64]`)
+        // Extract reference voice speaker embedding (`[1, 1, hidden_size]`) and acoustic prompt latents
         let mut ref_spk_embed_proj: Option<Tensor> = None;
-        let mut ref_prompt_last_latent: Option<Tensor> = None;
+        let mut ref_prompt_latents: Option<Tensor> = None;
+        let mut ref_projected_latents: Option<Vec<Tensor>> = None;
 
         if let Some(ref ref_wav_path) = resolved_ref_audio {
             let (wav_mono, wav_sr) = read_wav_mono(ref_wav_path)?;
@@ -2804,25 +3021,121 @@ impl Ming3TtsPipeline {
             }
             if let Some(ref vae_enc) = self.vae_encoder {
                 let wav_44k = resample_linear(&wav_mono, wav_sr, self.config.sample_rate);
-                let prompt_latents = vae_enc.encode_latent(&wav_44k, &self.device)?; // [1, N_patches, 64]
-                let n_patches = prompt_latents.dim(1)?;
-                if n_patches > 0 {
-                    ref_prompt_last_latent = Some(prompt_latents.narrow(1, n_patches - 1, 1)?);
+                let prompt_lat = vae_enc.encode_latent(&wav_44k, &self.device)?; // [1, N_patches, 64]
+                let n_patches = prompt_lat.dim(1)?;
+                if n_patches > 0 && req.reference_text.is_some() {
+                    let mut proj_vec = Vec::with_capacity(n_patches);
+                    for p in 0..n_patches {
+                        let patch = prompt_lat.narrow(1, p, 1)?;
+                        let proj = self.aggregator.forward(&patch)?; // [1, 1, hidden_size]
+                        proj_vec.push(proj);
+                    }
+                    ref_projected_latents = Some(proj_vec);
                 }
+                ref_prompt_latents = Some(prompt_lat);
             }
         }
 
-        let (_clean_text, tags) = ParalinguisticProcessor::parse_controls(&req.prompt);
-        let model_text = ParalinguisticProcessor::normalize_for_model(&req.prompt);
-        let (token_ids, speaker_pad_pos) =
-            self.build_prompt_contract_ids(req, &model_text, resolved_ref_audio.is_some())?;
+        let utterances = split_into_utterances(&req.prompt);
+        let total_chunks = utterances.len().max(1);
+        let mut rng = DeterministicRng::new(req.seed.unwrap_or(1895));
+        let mut all_pcm_samples: Vec<f32> = Vec::new();
+
+        for (idx, utterance) in utterances.iter().enumerate() {
+            let chunk_num = (idx + 1) as u32;
+            let preview: String = utterance.text.chars().take(35).collect();
+            if let Some(ref cb) = req.progress_callback {
+                let pct = (((idx as f32) / (total_chunks as f32)) * 90.0) as u8;
+                cb(ProgressUpdate {
+                    progress: pct.clamp(5, 95),
+                    step: Some(chunk_num),
+                    total_steps: Some(total_chunks as u32),
+                    chunk: Some(chunk_num),
+                    total_chunks: Some(total_chunks as u32),
+                    stage: Some(format!(
+                        "Synthesizing utterance {}/{}: \"{}...\"",
+                        chunk_num,
+                        total_chunks,
+                        preview
+                    )),
+                });
+            }
+
+            let utterance_samples = self.synthesize_single_utterance(
+                &utterance.text,
+                req,
+                resolved_ref_audio.is_some(),
+                ref_spk_embed_proj.as_ref(),
+                ref_prompt_latents.as_ref(),
+                ref_projected_latents.as_deref(),
+                &mut rng,
+                flow_steps,
+            )?;
+
+            all_pcm_samples.extend_from_slice(&utterance_samples);
+            if idx + 1 < total_chunks {
+                // Cadenced pause: 650ms at paragraph boundary, 200ms between sentences
+                let pause_duration = if utterance.is_paragraph_end { 0.65 } else { 0.20 };
+                let pause_samples = (self.config.sample_rate as f32 * pause_duration) as usize;
+                all_pcm_samples.extend(std::iter::repeat(0.0f32).take(pause_samples));
+            }
+        }
+
+        let filename = format!("ming_tts_{}.wav", uuid::Uuid::new_v4());
+        let output_path = output_dir.join(&filename);
+        write_wav_file(&output_path, &all_pcm_samples, self.config.sample_rate, 1)
+            .map_err(InferenceError::Io)?;
+
+        if let Some(ref cb) = req.progress_callback {
+            cb(ProgressUpdate {
+                progress: 100,
+                step: Some(total_chunks as u32),
+                total_steps: Some(total_chunks as u32),
+                chunk: Some(total_chunks as u32),
+                total_chunks: Some(total_chunks as u32),
+                stage: Some("Complete".into()),
+            });
+        }
+
+        let actual_duration = all_pcm_samples.len() as f64 / self.config.sample_rate as f64;
+
+        Ok(AudioGenerationResult {
+            model_id: "ming-3.0-tts-0.5b".to_string(),
+            asset_filename: filename,
+            duration_seconds: actual_duration,
+            sample_rate: self.config.sample_rate,
+            format: "audio/wav".to_string(),
+        })
+    }
+
+    /// Internal synthesis of a single utterance into float PCM samples (at self.config.sample_rate, 44.1 kHz mono)
+    fn synthesize_single_utterance(
+        &self,
+        utterance_text: &str,
+        req: &AudioGenerationRequest,
+        has_ref_audio: bool,
+        ref_spk_embed_proj: Option<&Tensor>,
+        ref_prompt_latents: Option<&Tensor>,
+        ref_projected_latents: Option<&[Tensor]>,
+        rng: &mut DeterministicRng,
+        flow_steps: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        let (_clean_text, _tags) = ParalinguisticProcessor::parse_controls(utterance_text);
+        let model_text = ParalinguisticProcessor::normalize_for_model(utterance_text);
+        let prompt_latent_steps = ref_projected_latents.map(|v| v.len()).unwrap_or(0);
+        let prompt_text = req.reference_text.as_deref();
+        let (token_ids, speaker_pad_pos, latent_pos) = self.build_prompt_contract_ids(
+            req,
+            &model_text,
+            has_ref_audio,
+            prompt_text,
+            prompt_latent_steps,
+        )?;
 
         let prompt_len = token_ids.len().max(1);
         let ids_tensor = Tensor::from_vec(token_ids, (1, prompt_len), &self.device)?;
         let mut inputs_embeds = self.backbone.embed_tokens(&ids_tensor)?;
 
-        // Overwrite `<|vision_pad|>` token embedding row with projected speaker embedding (`spk_head(spk_emb)`)
-        // when reference audio is provided, or zero vector (`use_zero_spk_emb = True`) otherwise.
         if let Some(spk_pos) = speaker_pad_pos {
             if spk_pos < prompt_len {
                 let mut parts = Vec::with_capacity(3);
@@ -2830,7 +3143,7 @@ impl Ming3TtsPipeline {
                     parts.push(inputs_embeds.narrow(1, 0, spk_pos)?);
                 }
                 let spk_slot = match ref_spk_embed_proj {
-                    Some(ref emb) => emb.clone(),
+                    Some(emb) => emb.clone(),
                     None => Tensor::zeros(
                         (1, 1, self.config.hidden_size),
                         DType::F32,
@@ -2846,27 +3159,29 @@ impl Ming3TtsPipeline {
             }
         }
 
-        if let Some(ref cb) = req.progress_callback {
-            cb(ProgressUpdate {
-                progress: 30,
-                step: Some(2),
-                total_steps: Some(flow_steps as u32),
-                chunk: Some(1),
-                total_chunks: Some(1),
-                stage: Some(format!(
-                    "Qwen2.5 Prefill ({} prompt tokens, {} tags, reference_voice={})...",
-                    prompt_len,
-                    tags.len(),
-                    resolved_ref_audio.is_some()
-                )),
-            });
+        if let (Some(lat_pos), Some(proj_list)) = (latent_pos, ref_projected_latents) {
+            let total_len = inputs_embeds.dim(1)?;
+            let proj_count = proj_list.len();
+            if lat_pos + proj_count <= total_len {
+                let mut parts = Vec::with_capacity(proj_count + 2);
+                if lat_pos > 0 {
+                    parts.push(inputs_embeds.narrow(1, 0, lat_pos)?);
+                }
+                for patch_proj in proj_list {
+                    parts.push(patch_proj.clone());
+                }
+                let rem_start = lat_pos + proj_count;
+                if rem_start < total_len {
+                    parts.push(inputs_embeds.narrow(1, rem_start, total_len - rem_start)?);
+                }
+                let refs: Vec<&Tensor> = parts.iter().collect();
+                inputs_embeds = Tensor::cat(&refs, 1)?;
+            }
         }
 
-        // Autoregressive + Flow-Matching decoding loop (`modeling_bailingmm.py:sample`)
         let is_real_model = self.tokenizer.is_some() && self.config.num_hidden_layers >= 24;
         let max_decode_steps = if is_real_model {
             let word_count = model_text.split_whitespace().count().max(4);
-            // Each latent step is 80ms (12.5 Hz). Bound decode steps generously for the utterance.
             (word_count * 8 + 30).clamp(35, 180)
         } else {
             6
@@ -2879,15 +3194,21 @@ impl Ming3TtsPipeline {
         };
 
         let mut kv_cache: Vec<Option<(Tensor, Tensor)>> = vec![None; self.config.num_hidden_layers];
-        let mut latent_history = match ref_prompt_last_latent {
-            Some(seed_latent) => seed_latent,
+        let mut latent_history = match ref_prompt_latents {
+            Some(prompt_lat) => {
+                let n_patches = prompt_lat.dim(1)?;
+                if n_patches > 0 {
+                    prompt_lat.narrow(1, n_patches - 1, 1)?
+                } else {
+                    Tensor::zeros((1, 1, self.config.acoustic_latent_dim), DType::F32, &self.device)?
+                }
+            }
             None => Tensor::zeros(
                 (1, 1, self.config.acoustic_latent_dim),
                 DType::F32,
                 &self.device,
             )?,
         };
-        let mut rng = DeterministicRng::new(req.seed.unwrap_or(1895));
         let mut sampled_latents: Vec<Tensor> = Vec::with_capacity(max_decode_steps);
         let mut pos_offset = 0usize;
 
@@ -2904,12 +3225,11 @@ impl Ming3TtsPipeline {
                 &latent_history,
                 2.0,
                 flow_steps,
-                &mut rng,
+                rng,
                 &self.device,
             )?;
             sampled_latents.push(sampled_patch.clone());
 
-            // Check `stop_head` (`modeling_bailingmm.py:443`)
             let stop_logits = self.stop_head.forward(&z_diff)?;
             let stop_probs = candle_nn::ops::softmax(&stop_logits, candle_core::D::Minus1)?;
             let stop_vec = stop_probs
@@ -2925,20 +3245,6 @@ impl Ming3TtsPipeline {
             latent_history = sampled_patch;
         }
 
-        if let Some(ref cb) = req.progress_callback {
-            cb(ProgressUpdate {
-                progress: 80,
-                step: Some(flow_steps as u32),
-                total_steps: Some(flow_steps as u32),
-                chunk: Some(1),
-                total_chunks: Some(1),
-                stage: Some(format!(
-                    "Decoding {} acoustic latent patches via AudioVAE + ISTFTHead (44.1 kHz)...",
-                    sampled_latents.len()
-                )),
-            });
-        }
-
         let latent_refs: Vec<&Tensor> = sampled_latents.iter().collect();
         let all_latents = Tensor::cat(&latent_refs, 1)?;
         let raw_samples = self.vae.decode(&all_latents)?;
@@ -2948,31 +3254,7 @@ impl Ming3TtsPipeline {
             raw_samples
         };
 
-        let filename = format!("ming_tts_{}.wav", uuid::Uuid::new_v4());
-        let output_path = output_dir.join(&filename);
-        write_wav_file(&output_path, &pcm_samples, self.config.sample_rate, 1)
-            .map_err(InferenceError::Io)?;
-
-        if let Some(ref cb) = req.progress_callback {
-            cb(ProgressUpdate {
-                progress: 100,
-                step: Some(flow_steps as u32),
-                total_steps: Some(flow_steps as u32),
-                chunk: Some(1),
-                total_chunks: Some(1),
-                stage: Some("Complete".into()),
-            });
-        }
-
-        let actual_duration = pcm_samples.len() as f64 / self.config.sample_rate as f64;
-
-        Ok(AudioGenerationResult {
-            model_id: "ming-3.0-tts-0.5b".to_string(),
-            asset_filename: filename,
-            duration_seconds: actual_duration,
-            sample_rate: self.config.sample_rate,
-            format: "audio/wav".to_string(),
-        })
+        Ok(pcm_samples)
     }
 }
 
@@ -3168,5 +3450,52 @@ mod tests {
             CAMPPLUS_SAFETENSORS_HF_URL
         );
         let _ = std::fs::remove_dir_all(&temp_enclave);
+    }
+
+    #[test]
+    fn test_ming_tts_split_into_utterances() {
+        let single = "Hello world! This is a simple sentence.";
+        let res_single = split_into_utterances(single);
+        assert_eq!(res_single.len(), 1);
+        assert_eq!(res_single[0].text, single);
+        assert!(res_single[0].is_paragraph_end);
+
+        let multi = "First sentence here. Second sentence follows! And third sentence? Absolutely. \"Here is a quote.\" And after.";
+        let res_multi = split_into_utterances(multi);
+        assert!(res_multi.len() >= 4, "Should split into multiple sentences");
+        assert!(res_multi.last().unwrap().is_paragraph_end);
+
+        let paragraphs = "Paragraph one starts here. It has two sentences.\n\nParagraph two follows here. It also concludes.";
+        let res_paras = split_into_utterances(paragraphs);
+        assert_eq!(res_paras.len(), 4);
+        assert!(!res_paras[0].is_paragraph_end);
+        assert!(res_paras[1].is_paragraph_end, "Sentence ending paragraph 1 must be marked is_paragraph_end");
+        assert!(!res_paras[2].is_paragraph_end);
+        assert!(res_paras[3].is_paragraph_end, "Sentence ending paragraph 2 must be marked is_paragraph_end");
+
+        let with_tags = "Hello there! [laugh] The weather is cloudy today! [sigh] But hey, at least there's no rain.";
+        let res_tags = split_into_utterances(with_tags);
+        assert!(res_tags.len() >= 2);
+        assert!(res_tags[0].text.contains("[laugh]"));
+        assert!(res_tags.iter().any(|u| u.text.contains("[sigh]")));
+
+        let empty = "   \n\t  ";
+        let res_empty = split_into_utterances(empty);
+        assert!(res_empty.is_empty());
+    }
+
+    #[test]
+    fn test_clean_utterance_boundaries() {
+        let sr = 44100u32;
+        // 200ms of leading noise (0.005), 1s of active speech (0.2), 200ms of trailing noise (0.005)
+        let mut samples = vec![0.005f32; (sr as usize * 2) / 10];
+        samples.extend(vec![0.2f32; sr as usize]);
+        samples.extend(vec![0.005f32; (sr as usize * 2) / 10]);
+
+        let cleaned = clean_utterance_boundaries(&samples, sr);
+        assert!(cleaned.len() < samples.len(), "Must trim leading and trailing noise");
+        // Verify edge Hann fade-in and fade-out to 0.0
+        assert_eq!(cleaned[0], 0.0f32);
+        assert_eq!(cleaned[cleaned.len() - 1], 0.0f32);
     }
 }

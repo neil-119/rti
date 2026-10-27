@@ -166,6 +166,8 @@ pub struct AudioGenerationRequest {
     #[serde(default)]
     pub reference_audio: Option<String>,
     #[serde(default)]
+    pub reference_text: Option<String>,
+    #[serde(default)]
     pub speed: Option<f32>,
     #[serde(default)]
     pub pitch: Option<f32>,

@@ -294,6 +294,7 @@ pub async fn process_job(
         let emotion = job.payload.get("emotion").and_then(|v| v.as_str()).map(|s| s.to_string());
         let tts_seed = job.payload.get("seed").and_then(|v| v.as_u64());
         let reference_audio = job.payload.get("reference_audio").and_then(|v| v.as_str()).and_then(resolve_enclave_asset);
+        let reference_text = job.payload.get("reference_text").and_then(|v| v.as_str()).map(|s| s.to_string());
         let lip_sync = job.payload.get("lip_sync").and_then(|v| v.as_bool()).unwrap_or(true);
 
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<crate::inference::ProgressUpdate>(32);
@@ -371,6 +372,7 @@ pub async fn process_job(
                     voice_id,
                     voice_description,
                     reference_audio: reference_audio.or_else(|| req_clone.first_frame.clone()),
+                    reference_text: reference_text.clone(),
                     speed,
                     pitch,
                     emotion,
@@ -412,6 +414,7 @@ pub async fn process_job(
                     voice_id: voice_id.clone(),
                     voice_description: voice_description.clone(),
                     reference_audio: reference_audio.clone().or_else(|| req_clone.first_frame.clone()),
+                    reference_text: reference_text.clone(),
                     speed,
                     pitch,
                     emotion: emotion.clone(),
@@ -456,6 +459,7 @@ pub async fn process_job(
                         voice_id: voice_id.clone(),
                         voice_description: voice_description.clone(),
                         reference_audio: reference_audio.clone().or_else(|| req_clone.first_frame.clone()),
+                        reference_text: reference_text.clone(),
                         speed,
                         pitch,
                         emotion: emotion.clone(),
