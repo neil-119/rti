@@ -267,28 +267,6 @@
     {/if}
   </section>
 
-  <!-- WEBRTC P2P ARCHITECTURE & TROUBLESHOOTING GUIDE -->
-  <div class="webrtc-troubleshoot-card">
-    <div class="webrtc-card-header">
-      <span class="webrtc-icon">🌐</span>
-      <div>
-        <h3>Direct Peer-to-Peer WebRTC Architecture</h3>
-        <p>Direct media streaming with metadata-only cloud signaling and public STUN discovery</p>
-      </div>
-    </div>
-    <div class="webrtc-card-body">
-      <p>
-        RTI streams video, audio, images, and model data <strong>directly peer-to-peer</strong> between your devices using WebRTC and public STUN servers. We deliberately do <strong>not</strong> route high-bandwidth media through expensive cloud TURN relays to keep RTI completely free for the entire community.
-      </p>
-      <div class="webrtc-tip-box">
-        <strong>💡 Having trouble connecting to a runner?</strong>
-        <p>
-          Direct WebRTC P2P relies on successful ICE candidate gathering and NAT traversal over public STUN. If connection negotiation fails, inspect candidate gathering states in your browser's WebRTC internals (e.g. <code>chrome://webrtc-internals</code> or <code>about:webrtc</code>) and check host NAT/firewall diagnostics to verify reflexive candidate discovery. Once direct connectivity is established, media streams peer-to-peer with zero cloud relay.
-        </p>
-      </div>
-    </div>
-  </div>
-
   <!-- RUNNER QUEUE MODAL -->
   {#if queueModalRunner}
     <div
@@ -814,57 +792,6 @@
   .downloads h2 { margin: 0 0 8px 0; font-size: 1.2rem; color: #fff; }
   .download-list { display: grid; gap: 10px; margin-top: 14px; }
   .disabled-link { text-align: left; border: 0; padding: 0; background: transparent; font: inherit; opacity: .6; color: #8da4d8; }
-
-  .webrtc-troubleshoot-card {
-    margin-top: 32px;
-    padding: 24px;
-    background: radial-gradient(100% 100% at 0% 0%, rgba(56, 189, 248, 0.08) 0%, rgba(15, 23, 42, 0.4) 100%), #0d1222;
-    border: 1px solid rgba(56, 189, 248, 0.2);
-    border-radius: 16px;
-  }
-  .webrtc-card-header {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    margin-bottom: 16px;
-  }
-  .webrtc-icon {
-    font-size: 28px;
-  }
-  .webrtc-card-header h3 {
-    margin: 0 0 4px 0;
-    font-size: 1.15rem;
-    color: #f1f5f9;
-  }
-  .webrtc-card-header p {
-    margin: 0;
-    font-size: 0.85rem;
-    color: #38bdf8;
-    font-weight: 500;
-  }
-  .webrtc-card-body > p {
-    margin: 0 0 16px 0;
-    font-size: 0.92rem;
-    line-height: 1.5;
-    color: #94a3b8;
-  }
-  .webrtc-tip-box {
-    padding: 14px 18px;
-    background: rgba(15, 23, 42, 0.6);
-    border: 1px solid rgba(56, 189, 248, 0.15);
-    border-radius: 10px;
-    color: #cbd5e1;
-    font-size: 0.88rem;
-    line-height: 1.5;
-  }
-  .webrtc-tip-box strong {
-    display: block;
-    margin-bottom: 6px;
-    color: #38bdf8;
-  }
-  .webrtc-tip-box p {
-    margin: 0;
-  }
 
   /* View Queue Button */
   .view-queue-btn {
