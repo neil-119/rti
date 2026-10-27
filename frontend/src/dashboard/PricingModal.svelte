@@ -52,7 +52,6 @@
             <li><Icon name="check" size={16} /><span><strong>Self-hosted version does not cap limits</strong> — unlimited local generation</span></li>
             <li><Icon name="check" size={16} /><span><strong>Patreon-supported free cloud version</strong> is subject to reasonable usage limits</span></li>
             <li><Icon name="check" size={16} /><span><strong>No runner limits</strong> — connect as many machines as you want</span></li>
-            <li><Icon name="check" size={16} /><span><strong>Direct WebRTC peer-to-peer</strong> with zero cloud tensor egress</span></li>
             <li><Icon name="check" size={16} /><span><strong>Permissive open-source</strong> license on GitHub</span></li>
           </ul>
         </div>
