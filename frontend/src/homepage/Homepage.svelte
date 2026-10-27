@@ -200,7 +200,8 @@
           <h3>Full Studio Features. No Paywalls.</h3>
           <ul>
             <li>Unlimited desktop runners connected</li>
-            <li>Unlimited local AI generation (Video, Image, Audio, Text)</li>
+            <li>Unlimited local AI generation (self-hosted version does not cap limits)</li>
+            <li>Patreon-supported free cloud version subject to reasonable usage limits</li>
             <li>Direct peer-to-peer WebRTC streaming</li>
             <li>Zero subscriptions or locked features</li>
             <li>Permissive Apache v2 open-source license</li>

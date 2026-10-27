@@ -4,7 +4,8 @@
   import PricingModal from './PricingModal.svelte';
 
   const features = [
-    'Unlimited local AI generation',
+    'Self-hosted version does not cap limits (unlimited local generation)',
+    'Patreon-supported free cloud version subject to reasonable usage limits',
     'No runner limits — connect any machine',
     'Zero cloud subscriptions or paywalls',
   ];
@@ -25,7 +26,7 @@
     {/if}
   </div>
   <p class="plan-copy">
-    RTI has no paywalls or tiered limits. Powered entirely by the hardware you own and supported by our community.
+    RTI has no paywalls or tiered limits. The self-hosted version does not cap limits, while the Patreon-supported free cloud version is subject to reasonable usage limits.
   </p>
   <ul class="feature-list">
     {#each features as feature (feature)}
@@ -37,10 +38,10 @@
     <p>
       {#if supporterState.isSupporter}
         <strong>Patreon Supporter Active</strong>
-        <span>Thank you for keeping RTI servers online and free for everyone!</span>
+        <span>Thank you for keeping RTI servers online! Free cloud tier has reasonable usage limits; self-hosted has no caps.</span>
       {:else}
         <strong>(Optional) Support RTI on Patreon</strong>
-        <span>Help cover cloud hosting, join our private Discord, and vote on features.</span>
+        <span>Help cover cloud hosting, join our private Discord, and vote on features. Free cloud version has reasonable usage limits.</span>
       {/if}
     </p>
   </div>
