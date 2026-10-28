@@ -787,6 +787,13 @@ pub async fn create_take(
             "take_number must be a positive integer".to_string(),
         ));
     }
+    if let Some(speed) = dto.speed {
+        if !speed.is_finite() || speed < 0.25 || speed > 3.0 {
+            return Err(ApiError::BadRequest(
+                "speed must be a finite number between 0.25 and 3.0".to_string(),
+            ));
+        }
+    }
     if let Some(key) = dto.idempotency_key.as_deref() {
         if key.is_empty()
             || key.len() > 128
@@ -857,6 +864,7 @@ pub async fn create_take(
             voice_description: take.voice_description.as_deref(),
             reference_audio: take.reference_audio.as_deref(),
             lip_sync: take.lip_sync,
+            speed: take.speed,
             owner_uid: &claims.uid,
         },
     )

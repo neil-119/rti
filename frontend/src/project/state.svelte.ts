@@ -31,6 +31,7 @@ export const state = $state({
     enableSpeech: false,
     videoAmbientAudio: true,
     lipSync: true,
+    speechSpeed: 1.0,
     duration: '0:05',
     res: '720p',
     quality: 'production' as 'preview' | 'production',
@@ -73,6 +74,7 @@ export interface CreateTakeOptions {
   voiceId?: string;
   voiceDescription?: string;
   referenceAudio?: string | null;
+  speechSpeed?: number;
 }
 
 export function getPreviousScene(): Scene | null {
@@ -187,6 +189,10 @@ export function setTakeReferenceAudio(ra: string | null): void {
   state.takeGenSettings.referenceAudio = ra;
 }
 
+export function setTakeSpeechSpeed(speed: number): void {
+  state.takeGenSettings.speechSpeed = speed;
+}
+
 export function setTakeAudio(a: boolean): void {
   state.takeGenSettings.audio = a;
 }
@@ -220,6 +226,7 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
     const voiceId = options.voiceId || state.takeGenSettings.voiceId;
     const voiceDescription = options.voiceDescription || state.takeGenSettings.voiceDescription;
     const referenceAudio = options.referenceAudio !== undefined ? options.referenceAudio : state.takeGenSettings.referenceAudio;
+    const speechSpeed = options.speechSpeed !== undefined ? options.speechSpeed : (state.takeGenSettings.speechSpeed || 1.0);
 
     const duration = options.duration || state.takeGenSettings.duration || '0:05';
     const res = options.res || state.takeGenSettings.res || '720p';
@@ -263,6 +270,7 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
       voice_description: enableSpeech && state.takeGenSettings.voiceMode === 'design' ? (voiceDescription || undefined) : undefined,
       reference_audio: enableSpeech && state.takeGenSettings.voiceMode === 'clone' ? (referenceAudio || undefined) : undefined,
       lip_sync: enableVideo && enableSpeech ? state.takeGenSettings.lipSync : undefined,
+      speed: enableSpeech && speechSpeed !== 1.0 ? speechSpeed : undefined,
       first_frame: firstFrame || undefined,
       references: references.length > 0 ? references : undefined,
       continuation: intentMode === 'continuation',
@@ -270,11 +278,12 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
     });
     state.takes = [...state.takes, newTake];
     const qualityBadge = quality === 'preview' ? '⚡ PREVIEW' : '🎬 PRODUCTION';
+    const speedBadge = enableSpeech && speechSpeed !== 1.0 ? ` (${speechSpeed}x Method 1 Tempo)` : '';
     const modalityBadge = enableVideo && enableSpeech
-      ? ' · 🎬 Video + 🎙️ Speech'
+      ? ` · 🎬 Video + 🎙️ Speech${speedBadge}`
       : enableVideo
         ? ' · 🎬 Video Only'
-        : ' · 🎙️ Speech Only';
+        : ` · 🎙️ Speech Only${speedBadge}`;
     showProjectToast(
       `${qualityBadge} Take Queued`,
       `Queued Take ${newTake.take_number} (${duration}, ${res}${modalityBadge}) with ${targetModelId.toUpperCase()}.`,

@@ -104,6 +104,7 @@ export interface Take {
   voice_description?: string;
   reference_audio?: string;
   lip_sync?: boolean;
+  speed?: number;
   progress?: number;
   step?: number;
   total_steps?: number;

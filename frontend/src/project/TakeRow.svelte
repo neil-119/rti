@@ -156,6 +156,9 @@
       {#if take.reference_audio}
         <span class="modality-tag clone" title="Cloned from reference audio">🗣️ Cloned</span>
       {/if}
+      {#if take.speed && take.speed !== 1.0}
+        <span class="modality-tag speed" title="Method 1 Pitch-Preserved Time Stretch ({take.speed}x)">⚡ {take.speed}x Spd</span>
+      {/if}
       {#if take.lip_sync && take.enable_video !== false && (take.enable_speech || take.speech_prompt)}
         <span class="modality-tag lipsync" title="Frame-accurate speech lip sync enabled">👄 Lip-Sync</span>
       {/if}
@@ -328,6 +331,11 @@
     color: #f59e0b;
     background: rgba(245, 158, 11, 0.12);
     border: 1px solid rgba(245, 158, 11, 0.25);
+  }
+  .modality-tag.speed {
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.15);
+    border: 1px solid rgba(56, 189, 248, 0.35);
   }
   .modality-tag.lipsync {
     color: #f472b6;

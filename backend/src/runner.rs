@@ -111,6 +111,7 @@ pub struct TakeJobParams<'a> {
     pub voice_description: Option<&'a str>,
     pub reference_audio: Option<&'a str>,
     pub lip_sync: Option<bool>,
+    pub speed: Option<f32>,
     pub owner_uid: &'a str,
 }
 
@@ -264,6 +265,9 @@ pub async fn queue_take_job(
         if let Some(ls) = p.lip_sync {
             payload["lip_sync"] = serde_json::json!(ls);
         }
+        if let Some(sp) = p.speed {
+            payload["speed"] = serde_json::json!(sp);
+        }
 
         let user_metadata = serde_json::json!({
             "prompt": p.prompt.unwrap_or(""),
@@ -280,6 +284,7 @@ pub async fn queue_take_job(
             "voice_description": p.voice_description,
             "reference_audio": p.reference_audio,
             "lip_sync": p.lip_sync,
+            "speed": p.speed,
         });
         crate::signal::validate_control_payload(&user_metadata, crate::signal::MAX_METADATA_BYTES)?;
 

@@ -112,6 +112,7 @@ async fn queue_take_job(
             voice_description: None,
             reference_audio: None,
             lip_sync: None,
+            speed: None,
         },
     )
     .await
@@ -361,6 +362,7 @@ async fn ack_marks_job_received_not_completed() {
             voice_description: None,
             reference_audio: None,
             lip_sync: None,
+            speed: None,
             progress: None,
             step: None,
             total_steps: None,
@@ -841,6 +843,134 @@ async fn take_create_is_idempotent_by_key() {
     )
     .await;
     assert_eq!(s4, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn take_create_speed_bounds_validation() {
+    let app = router(test_state(Config::test()).await);
+    let tok = auth_bearer("tenant-A");
+
+    let (s, b) = request(
+        app.clone(),
+        Method::POST,
+        "/teams",
+        &tok,
+        Some(serde_json::json!({"name": "t-speed"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let team_id = json_id(&b);
+
+    let (s, b) = request(
+        app.clone(),
+        Method::POST,
+        "/projects",
+        &tok,
+        Some(serde_json::json!({"team_id": team_id, "name": "p-speed"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let project_id = json_id(&b);
+
+    let (s, b) = request(
+        app.clone(),
+        Method::POST,
+        "/seasons",
+        &tok,
+        Some(serde_json::json!({"project_id": project_id, "number": 1, "name": "s-speed"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let season_id = json_id(&b);
+
+    let (s, b) = request(
+        app.clone(),
+        Method::POST,
+        "/episodes",
+        &tok,
+        Some(serde_json::json!({"season_id": season_id, "number": 1, "name": "e-speed"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let episode_id = json_id(&b);
+
+    let (s, b) = request(
+        app.clone(),
+        Method::POST,
+        "/scenes",
+        &tok,
+        Some(serde_json::json!({"episode_id": episode_id, "number": 1, "name": "sc-speed"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let scene_id = json_id(&b);
+
+    let (s, _) = request(
+        app.clone(),
+        Method::POST,
+        "/runners/register",
+        &tok,
+        Some(serde_json::json!({"name": "speed-runner"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    // Negative speed rejected
+    let (s_neg, _) = request(
+        app.clone(),
+        Method::POST,
+        "/takes",
+        &tok,
+        Some(serde_json::json!({"scene_id": scene_id, "take_number": 1, "speed": -1.5})),
+    )
+    .await;
+    assert_eq!(s_neg, StatusCode::BAD_REQUEST);
+
+    // Zero speed rejected
+    let (s_zero, _) = request(
+        app.clone(),
+        Method::POST,
+        "/takes",
+        &tok,
+        Some(serde_json::json!({"scene_id": scene_id, "take_number": 2, "speed": 0.0})),
+    )
+    .await;
+    assert_eq!(s_zero, StatusCode::BAD_REQUEST);
+
+    // Speed below 0.25 rejected
+    let (s_low, _) = request(
+        app.clone(),
+        Method::POST,
+        "/takes",
+        &tok,
+        Some(serde_json::json!({"scene_id": scene_id, "take_number": 3, "speed": 0.1})),
+    )
+    .await;
+    assert_eq!(s_low, StatusCode::BAD_REQUEST);
+
+    // Excessive speed (> 3.0) rejected
+    let (s_high, _) = request(
+        app.clone(),
+        Method::POST,
+        "/takes",
+        &tok,
+        Some(serde_json::json!({"scene_id": scene_id, "take_number": 4, "speed": 5.0})),
+    )
+    .await;
+    assert_eq!(s_high, StatusCode::BAD_REQUEST);
+
+    // Valid speed within bounds accepted (201 Created)
+    let (s_ok, b_ok) = request(
+        app.clone(),
+        Method::POST,
+        "/takes",
+        &tok,
+        Some(serde_json::json!({"scene_id": scene_id, "take_number": 5, "speed": 1.15})),
+    )
+    .await;
+    assert_eq!(s_ok, StatusCode::CREATED);
+    let take_val: serde_json::Value = serde_json::from_slice(&b_ok).unwrap();
+    assert_eq!(take_val["speed"], 1.15);
 }
 
 #[tokio::test]

@@ -3097,7 +3097,68 @@ impl Ming3TtsPipeline {
             });
         }
 
-        let actual_duration = all_pcm_samples.len() as f64 / self.config.sample_rate as f64;
+        let mut actual_duration = all_pcm_samples.len() as f64 / self.config.sample_rate as f64;
+
+        // Method 1: Pitch-preserving digital time stretch via FFmpeg atempo if custom speed requested
+        if let Some(speed) = req.speed {
+            if let Some(filter_str) = build_atempo_filter_string(speed) {
+                let tempo_filename = format!("ming_tts_tempo_{}.wav", uuid::Uuid::new_v4());
+                let tempo_path = output_dir.join(&tempo_filename);
+                let ffmpeg_bin = if std::path::Path::new(r"C:\bin\ffmpeg.exe").exists() {
+                    r"C:\bin\ffmpeg.exe"
+                } else {
+                    "ffmpeg"
+                };
+
+                let tempo_cmd = std::process::Command::new(ffmpeg_bin)
+                    .args([
+                        "-nostdin",
+                        "-y",
+                        "-i",
+                        output_path.to_str().unwrap_or(""),
+                        "-filter:a",
+                        &filter_str,
+                        "-c:a",
+                        "pcm_s16le",
+                        tempo_path.to_str().unwrap_or(""),
+                    ])
+                    .output();
+
+                match tempo_cmd {
+                    Ok(out) if out.status.success() && tempo_path.exists() => {
+                        let new_duration = if let Ok((samples, sr)) = read_wav_mono(&tempo_path) {
+                            samples.len() as f64 / sr as f64
+                        } else {
+                            actual_duration / (speed as f64)
+                        };
+                        // Safely overwrite output_path; preserves original un-stretched audio if copy fails
+                        if std::fs::copy(&tempo_path, &output_path).is_ok() {
+                            let _ = std::fs::remove_file(&tempo_path);
+                            actual_duration = new_duration;
+                            println!(
+                                "[Ming3TTS] Applied Method 1 pitch-preserving time-stretch (speed: {:.2}x, duration: {:.2}s)",
+                                speed, actual_duration
+                            );
+                        } else {
+                            let _ = std::fs::remove_file(&tempo_path);
+                            eprintln!("[Ming3TTS] Failed to copy time-stretched audio over original output; preserving un-stretched audio");
+                        }
+                    }
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        eprintln!(
+                            "[Ming3TTS] Time-stretch atempo failed (code {:?}): {}",
+                            out.status.code(),
+                            stderr
+                        );
+                        let _ = std::fs::remove_file(&tempo_path);
+                    }
+                    Err(e) => {
+                        eprintln!("[Ming3TTS] Failed to execute FFmpeg for atempo time-stretch: {}", e);
+                    }
+                }
+            }
+        }
 
         Ok(AudioGenerationResult {
             model_id: "ming-3.0-tts-0.5b".to_string(),
@@ -3285,6 +3346,24 @@ impl ModelEngine for Ming3TtsPipeline {
                 model_id: self.model_id().to_string(),
             }),
         }
+    }
+}
+
+/// Builds an FFmpeg atempo filter string for Method 1 pitch-preserving time stretching.
+/// Each atempo filter in FFmpeg strictly accepts factors in [0.5, 2.0].
+/// Speeds in [0.25, 0.5) are split into two stages: `atempo=0.5,atempo={speed/0.5}`.
+/// Speeds in (2.0, 4.0] are split into two stages: `atempo=2.0,atempo={speed/2.0}`.
+/// Speeds outside [0.25, 4.0] or non-finite values return None.
+pub fn build_atempo_filter_string(speed: f32) -> Option<String> {
+    if !speed.is_finite() || (speed - 1.0).abs() <= 0.01 || speed < 0.25 || speed > 4.0 {
+        return None;
+    }
+    if (0.5..=2.0).contains(&speed) {
+        Some(format!("atempo={:.3}", speed))
+    } else if speed < 0.5 {
+        Some(format!("atempo=0.5,atempo={:.3}", speed / 0.5))
+    } else {
+        Some(format!("atempo=2.0,atempo={:.3}", speed / 2.0))
     }
 }
 
@@ -3497,5 +3576,36 @@ mod tests {
         // Verify edge Hann fade-in and fade-out to 0.0
         assert_eq!(cleaned[0], 0.0f32);
         assert_eq!(cleaned[cleaned.len() - 1], 0.0f32);
+    }
+
+    #[test]
+    fn test_atempo_filter_string_bounds() {
+        // Normal 1.0x returns None (no stretching needed)
+        assert_eq!(build_atempo_filter_string(1.0), None);
+        assert_eq!(build_atempo_filter_string(1.005), None);
+
+        // Standard single-filter range [0.5, 2.0]
+        assert_eq!(build_atempo_filter_string(0.8).unwrap(), "atempo=0.800");
+        assert_eq!(build_atempo_filter_string(0.9).unwrap(), "atempo=0.900");
+        assert_eq!(build_atempo_filter_string(1.15).unwrap(), "atempo=1.150");
+        assert_eq!(build_atempo_filter_string(1.25).unwrap(), "atempo=1.250");
+        assert_eq!(build_atempo_filter_string(1.5).unwrap(), "atempo=1.500");
+        assert_eq!(build_atempo_filter_string(2.0).unwrap(), "atempo=2.000");
+
+        // Two-stage chained filter for low speed in [0.25, 0.5)
+        let s03 = build_atempo_filter_string(0.3).unwrap();
+        assert_eq!(s03, "atempo=0.5,atempo=0.600");
+
+        // Two-stage chained filter for high speed in (2.0, 4.0]
+        let s30 = build_atempo_filter_string(3.0).unwrap();
+        assert_eq!(s30, "atempo=2.0,atempo=1.500");
+
+        // Out of bounds / invalid
+        assert_eq!(build_atempo_filter_string(0.1), None);
+        assert_eq!(build_atempo_filter_string(0.24), None);
+        assert_eq!(build_atempo_filter_string(5.0), None);
+        assert_eq!(build_atempo_filter_string(-1.0), None);
+        assert_eq!(build_atempo_filter_string(f32::NAN), None);
+        assert_eq!(build_atempo_filter_string(f32::INFINITY), None);
     }
 }

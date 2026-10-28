@@ -346,6 +346,8 @@ pub struct Take {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lip_sync: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<u32>,
@@ -407,6 +409,8 @@ pub struct TakeCreate {
     #[serde(default)]
     pub lip_sync: Option<bool>,
     #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
     pub progress: Option<u8>,
     #[serde(default)]
     pub step: Option<u32>,
@@ -450,6 +454,7 @@ impl Take {
             voice_description: dto.voice_description.clone(),
             reference_audio: dto.reference_audio.clone(),
             lip_sync: dto.lip_sync,
+            speed: dto.speed,
             progress: dto.progress,
             step: dto.step,
             total_steps: dto.total_steps,
@@ -1013,6 +1018,7 @@ pub struct TakeUpdate {
     pub voice_description: Option<String>,
     pub reference_audio: Option<String>,
     pub lip_sync: Option<bool>,
+    pub speed: Option<f32>,
     pub progress: Option<u8>,
     pub step: Option<u32>,
     pub total_steps: Option<u32>,
@@ -1079,6 +1085,9 @@ pub fn apply_take(mut t: Take, u: TakeUpdate) -> Take {
     }
     if let Some(v) = u.lip_sync {
         t.lip_sync = Some(v);
+    }
+    if let Some(v) = u.speed {
+        t.speed = Some(v);
     }
     if let Some(v) = u.progress {
         t.progress = Some(v);

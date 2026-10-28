@@ -27,6 +27,7 @@
     setTakeVoiceId,
     setTakeVoiceDescription,
     setTakeReferenceAudio,
+    setTakeSpeechSpeed,
     getPreviousScene,
     updateSceneName,
   } from './state.svelte.ts';
@@ -213,6 +214,16 @@
   let customPrompt = $state('');
   let customSpeechPrompt = $state('');
   let localAudioPreviewUrl = $state<string | null>(null);
+
+  const speechSpeedOptions = [
+    { label: '0.80x (Slow / Deliberate)', value: 0.8 },
+    { label: '0.90x (Relaxed)', value: 0.9 },
+    { label: '1.00x (Normal Pace)', value: 1.0 },
+    { label: '1.10x (Brisk)', value: 1.1 },
+    { label: '1.15x (Executive / Crisp)', value: 1.15 },
+    { label: '1.25x (Fast)', value: 1.25 },
+    { label: '1.50x (Rapid)', value: 1.5 },
+  ];
 
   const speechExamples = [
     {
@@ -743,6 +754,39 @@
                 <span><strong>Responsible Voice Cloning Notice:</strong> Voice cloning technology must be used ethically and strictly with the explicit consent of the original speaker or rights holder. Unauthorized voice cloning or impersonation without permission is prohibited.</span>
               </div>
             {/if}
+
+            <!-- Talking Speed (Method 1: Pitch-Preserved Time Stretch) -->
+            <div class="speech-speed-row">
+              <div class="speed-label-group" title="Method 1: Clean digital time-stretch using FFmpeg atempo with 100% pitch and formant preservation">
+                <span class="speed-icon">⚡</span>
+                <span class="speed-title">Talking Speed:</span>
+              </div>
+              <div class="toolbar-dropdown-wrap">
+                <select
+                  class="toolbar-select speed-select"
+                  value={projectState.takeGenSettings.speechSpeed}
+                  onchange={(e) => setTakeSpeechSpeed(parseFloat((e.currentTarget as HTMLSelectElement).value))}
+                  title="Select speech tempo (Method 1 pitch-preserved time stretch)"
+                >
+                  {#each speechSpeedOptions as opt}
+                    <option value={opt.value}>{opt.label}</option>
+                  {/each}
+                </select>
+              </div>
+              {#if projectState.takeGenSettings.speechSpeed !== 1.0}
+                <span class="speed-active-pill" title="Method 1 clean time-stretching enabled">
+                  {projectState.takeGenSettings.speechSpeed}x Method 1
+                </span>
+                <button
+                  type="button"
+                  class="speed-reset-btn"
+                  onclick={() => setTakeSpeechSpeed(1.0)}
+                  title="Reset to 1.00x normal pace"
+                >
+                  Reset
+                </button>
+              {/if}
+            </div>
           </div>
         </div>
       {/if}
@@ -1277,6 +1321,56 @@
     color: #fef08a;
     font-size: 10px;
     line-height: 1.45;
+  }
+  .speech-speed-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+    flex-wrap: wrap;
+  }
+  .speed-label-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #bae6fd;
+    cursor: help;
+  }
+  .speed-icon {
+    font-size: 12px;
+  }
+  .speed-title {
+    letter-spacing: 0.02em;
+  }
+  .speed-select {
+    min-width: 190px;
+  }
+  .speed-active-pill {
+    font-size: 10px;
+    font-weight: 700;
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.15);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    padding: 2px 7px;
+    border-radius: 4px;
+  }
+  .speed-reset-btn {
+    background: transparent;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: 4px;
+    color: #94a3b8;
+    font-size: 10px;
+    padding: 2px 6px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .speed-reset-btn:hover {
+    color: #f1f5f9;
+    border-color: rgba(255, 255, 255, 0.3);
+    background: rgba(255, 255, 255, 0.08);
   }
 
   /* Bottom Summary & Footer */
