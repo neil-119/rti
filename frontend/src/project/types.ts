@@ -22,6 +22,9 @@ export interface Take {
   image: string;
   pos: string;
   status: string;
+  references?: string[];
+  first_frame?: string;
+  continuation?: boolean;
 }
 
 export interface LocalAsset {
@@ -30,6 +33,7 @@ export interface LocalAsset {
   image: string;
   pos: string;
   location: string;
+  assetRef?: string;
 }
 
 export type ModelKind = 'story' | 'storyboard' | 'video' | 'transition';

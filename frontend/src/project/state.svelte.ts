@@ -1,4 +1,4 @@
-import { modelCatalog, modelStateDefaults, validStates } from './data.js';
+import { localAssets, modelCatalog, modelStateDefaults, validStates } from './data.js';
 import type { ModelKind, ProjectState } from './types.js';
 import { showProjectToast } from './toasts.svelte.ts';
 import { replaceState } from '$app/navigation';
@@ -45,6 +45,7 @@ export const state = $state({
     referenceAudio: null as string | null,
     intentMode: 't2v' as 't2v' | 'continuation' | 'reference',
     selectedReferenceAssetId: null as string | null,
+    selectedReferenceAssetIds: [] as string[],
     firstFrame: null as string | null,
     audio: true,
     audioDuration: 'match',
@@ -102,7 +103,7 @@ export function setTakeIntent(mode: 't2v' | 'continuation' | 'reference'): void 
     }
   } else if (mode === 'reference') {
     state.continueFromPrevious = false;
-    if (!['wan-2.1', 'ltx-video'].includes(state.takeGenSettings.modelId)) {
+    if (!['wan-2.1', 'ltx-video', 'minimax-h3', 'minimax-h3-fast', 'minimax-h3-fastvideo'].includes(state.takeGenSettings.modelId)) {
       setTakeModel('wan-2.1');
       setTakeQuant('fp16');
     }
@@ -114,8 +115,69 @@ export function setTakeIntent(mode: 't2v' | 'continuation' | 'reference'): void 
 }
 
 export function setTakeReference(assetId: string | null): void {
-  state.takeGenSettings.selectedReferenceAssetId = assetId;
-  showProjectToast('Reference Image Attached', assetId ? `Selected ${assetId} for character/style conditioning.` : 'Reference cleared.');
+  if (!assetId) {
+    state.takeGenSettings.selectedReferenceAssetId = null;
+    state.takeGenSettings.selectedReferenceAssetIds = [];
+    showProjectToast('Reference Cleared', 'All reference images removed.');
+    return;
+  }
+  const current = state.takeGenSettings.selectedReferenceAssetIds || [];
+  const idx = current.indexOf(assetId);
+  if (idx >= 0) {
+    // Deselect
+    state.takeGenSettings.selectedReferenceAssetIds = current.filter((id) => id !== assetId);
+    state.takeGenSettings.selectedReferenceAssetId = state.takeGenSettings.selectedReferenceAssetIds[0] || null;
+    showProjectToast('Reference Removed', `Deselected ${assetId}.`);
+  } else {
+    // Select (up to 4 references)
+    if (current.length >= 4) {
+      showProjectToast('Maximum References', 'Up to 4 visual references supported simultaneously.');
+      return;
+    }
+    const next = [...current, assetId];
+    state.takeGenSettings.selectedReferenceAssetIds = next;
+    state.takeGenSettings.selectedReferenceAssetId = next[0];
+    const asset = localAssets.find((a) => a.id === assetId);
+    const name = asset ? asset.name : assetId;
+    showProjectToast('Reference Attached', `Added "${name}" (${next.length}/4 references).`);
+  }
+}
+
+export async function addCustomReferenceAsset(file: File): Promise<string> {
+  // Validate file size (max 10MB)
+  if (file.size > 10 * 1024 * 1024) {
+    showProjectToast('Upload Failed', 'Reference image exceeds 10MB limit.');
+    throw new Error('Reference image exceeds 10MB limit.');
+  }
+
+  // Validate MIME type
+  if (!file.type.startsWith('image/')) {
+    showProjectToast('Upload Failed', 'Only image files are supported as visual references.');
+    throw new Error('Only image files are supported.');
+  }
+
+  // Sanitize filename and create clean asset reference identifier (no data:, no traversal)
+  const ext = file.name.split('.').pop()?.toLowerCase() || 'png';
+  const cleanName = file.name.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_.-]/g, '_');
+  const assetRef = `ref_${Date.now()}_${cleanName}.${ext}`;
+  const id = `upload-${Date.now()}`;
+
+  // Create lightweight browser object URL for instant UI preview
+  const previewUrl = URL.createObjectURL(file);
+
+  const newAsset = {
+    id,
+    name: file.name.replace(/\.[^/.]+$/, ''),
+    image: previewUrl,
+    assetRef,
+    pos: '50% 50%',
+    location: 'User Upload · Enclave Staged',
+  };
+
+  localAssets.unshift(newAsset);
+  setTakeReference(id);
+  showProjectToast('Image Uploaded', `Uploaded "${newAsset.name}" for reference conditioning.`);
+  return id;
 }
 
 export function setTakeDuration(d: string): void {
@@ -243,8 +305,26 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
         firstFrame = firstFrame || prevScene.image || '/assets/scifi-city.png';
       }
     } else if (intentMode === 'reference') {
-      if (state.takeGenSettings.selectedReferenceAssetId) {
-        references = [state.takeGenSettings.selectedReferenceAssetId];
+      const ids = state.takeGenSettings.selectedReferenceAssetIds?.length
+        ? state.takeGenSettings.selectedReferenceAssetIds
+        : (state.takeGenSettings.selectedReferenceAssetId ? [state.takeGenSettings.selectedReferenceAssetId] : []);
+      if (ids.length > 0) {
+        references = ids
+          .map((id) => {
+            const found = localAssets.find((a) => a.id === id);
+            if (found) {
+              return found.assetRef || found.image;
+            }
+            return id;
+          })
+          .filter((ref): ref is string => Boolean(ref) && !ref.startsWith('blob:') && !ref.startsWith('data:'));
+      }
+    }
+
+    if (firstFrame && (firstFrame.startsWith('blob:') || firstFrame.startsWith('data:'))) {
+      const found = localAssets.find((a) => a.image === firstFrame);
+      if (found?.assetRef) {
+        firstFrame = found.assetRef;
       }
     }
 

@@ -28,6 +28,7 @@
     setTakeVoiceDescription,
     setTakeReferenceAudio,
     setTakeSpeechSpeed,
+    addCustomReferenceAsset,
     getPreviousScene,
     updateSceneName,
   } from './state.svelte.ts';
@@ -468,10 +469,26 @@
               <Icon name="clapper" size={12} />
               <span>Continuing from Scene {previousScene ? previousScene.number : 1}: {previousScene ? previousScene.name : "Sequence Start"} (Frame 0 anchor)</span>
             </div>
-          {:else if projectState.takeGenSettings.intentMode === "reference" && projectState.takeGenSettings.selectedReferenceAssetId}
-            <div class="chat-intent-chip">
+          {:else if projectState.takeGenSettings.intentMode === "reference" && (projectState.takeGenSettings.selectedReferenceAssetIds?.length || projectState.takeGenSettings.selectedReferenceAssetId)}
+            {@const refIds = projectState.takeGenSettings.selectedReferenceAssetIds?.length
+              ? projectState.takeGenSettings.selectedReferenceAssetIds
+              : (projectState.takeGenSettings.selectedReferenceAssetId ? [projectState.takeGenSettings.selectedReferenceAssetId] : [])}
+            <div class="chat-intent-chip ref-chips-group">
               <Icon name="image" size={12} />
-              <span>Reference guidance attached: {projectState.takeGenSettings.selectedReferenceAssetId}</span>
+              <span>References ({refIds.length}/4):</span>
+              {#each refIds as refId}
+                {@const asset = localAssets.find(a => a.id === refId)}
+                <span class="ref-pill">
+                  {#if asset}
+                    <img src={asset.image} alt={asset.name} class="ref-pill-img" />
+                    <span>{asset.name}</span>
+                  {:else}
+                    <span>{refId}</span>
+                  {/if}
+                  <button type="button" class="ref-pill-remove" onclick={(e) => { e.stopPropagation(); setTakeReference(refId); }} title="Remove reference">×</button>
+                </span>
+              {/each}
+              <button type="button" class="ref-clear-all" onclick={() => setTakeReference(null)}>Clear</button>
             </div>
           {/if}
 
@@ -863,25 +880,54 @@
 
     <!-- Reference Picker Drawer when intentMode === "reference" -->
     {#if projectState.takeGenSettings.intentMode === "reference"}
+      {@const activeRefIds = projectState.takeGenSettings.selectedReferenceAssetIds?.length
+        ? projectState.takeGenSettings.selectedReferenceAssetIds
+        : (projectState.takeGenSettings.selectedReferenceAssetId ? [projectState.takeGenSettings.selectedReferenceAssetId] : [])}
       <div class="reference-card" style="margin-bottom: 16px;">
         <div class="ref-top">
-          <span class="continuation-badge">🎨 Visual Reference Conditioning</span>
-          <p class="ref-desc">Select an image to condition the neural diffusion cross-attention:</p>
+          <div class="ref-top-header">
+            <span class="continuation-badge">🎨 Visual Reference Conditioning</span>
+            <span class="ref-count-badge">{activeRefIds.length}/4 selected</span>
+          </div>
+          <p class="ref-desc">Select up to 4 images to condition character identity, environment consistency, or costume in MiniMax H3, Wan 2.1, and LTX:</p>
         </div>
         <div class="ref-grid">
+          <!-- Upload custom image card -->
+          <label class="ref-item upload-ref-card" title="Upload custom character or environment reference image">
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              class="hidden-file-input"
+              onchange={async (e) => {
+                const f = (e.currentTarget as HTMLInputElement).files?.[0];
+                if (f) {
+                  await addCustomReferenceAsset(f);
+                  (e.currentTarget as HTMLInputElement).value = '';
+                }
+              }}
+            />
+            <div class="upload-ref-content">
+              <span class="upload-plus">+</span>
+              <span class="upload-label">Upload Image</span>
+              <span class="upload-sub">PNG / JPG / WebP</span>
+            </div>
+          </label>
+
           {#each localAssets as asset (asset.id)}
+            {@const isSelected = activeRefIds.includes(asset.id)}
+            {@const selIdx = activeRefIds.indexOf(asset.id)}
             <button
               type="button"
-              class="ref-item {projectState.takeGenSettings.selectedReferenceAssetId === asset.id ? 'selected' : ''}"
-              onclick={() => setTakeReference(projectState.takeGenSettings.selectedReferenceAssetId === asset.id ? null : asset.id)}
+              class="ref-item {isSelected ? 'selected' : ''}"
+              onclick={() => setTakeReference(asset.id)}
             >
               <img src={asset.image} alt={asset.name} />
               <div class="ref-item-info">
                 <span class="name">{asset.name}</span>
                 <span class="loc">{asset.location}</span>
               </div>
-              {#if projectState.takeGenSettings.selectedReferenceAssetId === asset.id}
-                <span class="ref-check"><Icon name="check" size={12} /></span>
+              {#if isSelected}
+                <span class="ref-check ref-badge-number">{selIdx + 1}</span>
               {/if}
             </button>
           {/each}
@@ -1420,5 +1466,123 @@
     align-items: center;
     gap: 8px;
     margin-left: auto;
+  }
+
+  /* Multi-Reference & Upload Styling */
+  .ref-top-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 4px;
+  }
+  .ref-count-badge {
+    font-size: 11px;
+    font-weight: 700;
+    color: #a78bfa;
+    background: rgba(167, 139, 250, 0.12);
+    border: 1px solid rgba(167, 139, 250, 0.25);
+    padding: 2px 8px;
+    border-radius: 12px;
+  }
+  .upload-ref-card {
+    border: 1px dashed rgba(255, 255, 255, 0.25);
+    background: rgba(255, 255, 255, 0.02);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    min-height: 120px;
+    border-radius: 8px;
+    transition: all 0.2s ease;
+  }
+  .upload-ref-card:hover {
+    border-color: #a78bfa;
+    background: rgba(167, 139, 250, 0.06);
+  }
+  .hidden-file-input {
+    display: none;
+  }
+  .upload-ref-content {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    color: #94a3b8;
+  }
+  .upload-plus {
+    font-size: 24px;
+    font-weight: 700;
+    color: #a78bfa;
+  }
+  .upload-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: #f1f5f9;
+  }
+  .upload-sub {
+    font-size: 10px;
+    color: #64748b;
+  }
+  .ref-badge-number {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 20px;
+    height: 20px;
+    background: #6366f1;
+    color: white;
+    border-radius: 50%;
+    font-size: 11px;
+    font-weight: 700;
+    display: grid;
+    place-items: center;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+  }
+  .ref-chips-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .ref-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: rgba(99, 102, 241, 0.18);
+    border: 1px solid rgba(99, 102, 241, 0.35);
+    padding: 2px 7px;
+    border-radius: 12px;
+    font-size: 11px;
+    color: #e0e7ff;
+  }
+  .ref-pill-img {
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    object-fit: cover;
+  }
+  .ref-pill-remove {
+    background: none;
+    border: none;
+    color: #cbd5e1;
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0 2px;
+  }
+  .ref-pill-remove:hover {
+    color: #f87171;
+  }
+  .ref-clear-all {
+    background: none;
+    border: none;
+    color: #94a3b8;
+    font-size: 11px;
+    cursor: pointer;
+    text-decoration: underline;
+    padding: 0 4px;
+  }
+  .ref-clear-all:hover {
+    color: #f1f5f9;
   }
 </style>

@@ -208,10 +208,66 @@ pub async fn process_job(
         };
 
         let resolve_enclave_asset = |raw: &str| -> Option<String> {
-            let cleaned = raw.trim().strip_prefix("/assets/").unwrap_or(raw.trim());
+            let raw_trimmed = raw.trim();
+
+            // 1. Direct Base64 Data URI from web browser upload
+            if raw_trimmed.starts_with("data:image/") {
+                if let Some(comma_pos) = raw_trimmed.find(',') {
+                    let header = &raw_trimmed[..comma_pos];
+                    let base64_data = &raw_trimmed[comma_pos + 1..];
+                    let ext = if header.contains("png") {
+                        "png"
+                    } else if header.contains("jpeg") || header.contains("jpg") {
+                        "jpg"
+                    } else if header.contains("webp") {
+                        "webp"
+                    } else {
+                        "png"
+                    };
+                    use base64::Engine;
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(base64_data.trim()) {
+                        if bytes.len() <= 20 * 1024 * 1024 {
+                            use sha2::{Digest, Sha256};
+                            let hash = format!("{:x}", Sha256::digest(&bytes));
+                            let safe_name = format!("upload_{}.{}", &hash[..16], ext);
+                            if let Ok(dest_path) = crate::enclave::resolve_safe_path(&enclave_dir, &safe_name) {
+                                if !dest_path.exists() {
+                                    let _ = std::fs::write(&dest_path, &bytes);
+                                }
+                                if dest_path.is_file() {
+                                    return Some(dest_path.to_string_lossy().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Named asset resolution within enclave_dir or staging from project static assets
+            let cleaned = raw_trimmed.strip_prefix("/assets/").unwrap_or(raw_trimmed);
             if let Ok(safe_path) = crate::enclave::resolve_safe_path(&enclave_dir, cleaned) {
                 if safe_path.is_file() {
                     return Some(safe_path.to_string_lossy().to_string());
+                }
+
+                // If not yet present in enclave_dir, stage from bundled static assets
+                let file_name = safe_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if crate::enclave::is_allowed_media_file(file_name) {
+                    let candidates = [
+                        crate::enclave::get_standalone_asset_path(cleaned),
+                        Some(std::path::PathBuf::from(r"C:\repos\rti\frontend\static\assets").join(cleaned)),
+                        Some(std::path::PathBuf::from(r"C:\repos\rti\frontend\public\assets").join(cleaned)),
+                        Some(std::path::PathBuf::from("frontend/static/assets").join(cleaned)),
+                        Some(std::path::PathBuf::from("frontend/public/assets").join(cleaned)),
+                    ];
+                    for src in candidates.into_iter().flatten() {
+                        if src.is_file() {
+                            if std::fs::copy(&src, &safe_path).is_ok() {
+                                println!("[Runner Enclave] Staged bundled asset {:?} -> {:?}", src, safe_path);
+                                return Some(safe_path.to_string_lossy().to_string());
+                            }
+                        }
+                    }
                 }
             }
             None

@@ -344,6 +344,12 @@ pub struct Take {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_audio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_frame: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lip_sync: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f32>,
@@ -453,6 +459,9 @@ impl Take {
             voice_id: dto.voice_id.clone(),
             voice_description: dto.voice_description.clone(),
             reference_audio: dto.reference_audio.clone(),
+            first_frame: dto.first_frame.clone(),
+            references: dto.references.clone(),
+            continuation: dto.continuation,
             lip_sync: dto.lip_sync,
             speed: dto.speed,
             progress: dto.progress,
@@ -1017,6 +1026,9 @@ pub struct TakeUpdate {
     pub voice_id: Option<String>,
     pub voice_description: Option<String>,
     pub reference_audio: Option<String>,
+    pub first_frame: Option<String>,
+    pub references: Option<Vec<String>>,
+    pub continuation: Option<bool>,
     pub lip_sync: Option<bool>,
     pub speed: Option<f32>,
     pub progress: Option<u8>,
@@ -1082,6 +1094,15 @@ pub fn apply_take(mut t: Take, u: TakeUpdate) -> Take {
     }
     if let Some(v) = u.reference_audio {
         t.reference_audio = Some(v);
+    }
+    if let Some(v) = u.first_frame {
+        t.first_frame = Some(v);
+    }
+    if let Some(v) = u.references {
+        t.references = Some(v);
+    }
+    if let Some(v) = u.continuation {
+        t.continuation = Some(v);
     }
     if let Some(v) = u.lip_sync {
         t.lip_sync = Some(v);

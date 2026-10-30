@@ -162,6 +162,12 @@
       {#if take.lip_sync && take.enable_video !== false && (take.enable_speech || take.speech_prompt)}
         <span class="modality-tag lipsync" title="Frame-accurate speech lip sync enabled">👄 Lip-Sync</span>
       {/if}
+      {#if take.references && take.references.length > 0}
+        <span class="modality-tag reference" title="Visual reference conditioned ({take.references.length} image{take.references.length > 1 ? 's' : ''})">🎨 {take.references.length} Ref</span>
+      {/if}
+      {#if take.continuation || take.first_frame}
+        <span class="modality-tag continuation" title="I2V continuation from previous frame">🔄 Cont</span>
+      {/if}
       <span>{take.created_at ? new Date(take.created_at).toLocaleTimeString() : ''}</span>
     </div>
   </div>
@@ -341,6 +347,16 @@
     color: #f472b6;
     background: rgba(236, 72, 153, 0.12);
     border: 1px solid rgba(236, 72, 153, 0.25);
+  }
+  .modality-tag.reference {
+    color: #a78bfa;
+    background: rgba(167, 139, 250, 0.12);
+    border: 1px solid rgba(167, 139, 250, 0.25);
+  }
+  .modality-tag.continuation {
+    color: #34d399;
+    background: rgba(52, 211, 153, 0.12);
+    border: 1px solid rgba(52, 211, 153, 0.25);
   }
   .prioritized-badge {
     color: #f59e0b;

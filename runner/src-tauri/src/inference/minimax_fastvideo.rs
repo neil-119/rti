@@ -339,8 +339,9 @@ impl MiniMaxFastVideoPipeline {
             ));
         }
 
-        let bytes = std::fs::read(&temp_raw).map_err(InferenceError::Io)?;
+        let bytes_res = std::fs::read(&temp_raw);
         let _ = std::fs::remove_file(&temp_raw);
+        let bytes = bytes_res.map_err(InferenceError::Io)?;
         Ok(bytes)
     }
 
@@ -407,6 +408,7 @@ impl MiniMaxFastVideoPipeline {
         })?;
 
         // Validate optional first_frame path containment before execution
+        let mut resolved_first_frame: Option<PathBuf> = None;
         if let Some(ref path_str) = req.first_frame {
             let cleaned = path_str.trim().strip_prefix("/assets/").unwrap_or(path_str.trim());
             let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
@@ -431,6 +433,37 @@ impl MiniMaxFastVideoPipeline {
                     InferenceError::Config("Disallowed or outside-enclave first_frame path".into())
                 })?;
             let _ = Self::extract_first_frame_rgb(&resolved, width, height)?;
+            resolved_first_frame = Some(resolved);
+        }
+
+        // Validate and resolve reference image frames for visual consistency
+        let mut resolved_ref_images: Vec<PathBuf> = Vec::new();
+        for ref_str in &req.reference_frames {
+            let cleaned = ref_str.trim().strip_prefix("/assets/").unwrap_or(ref_str.trim());
+            let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
+            let safe_ref = crate::enclave::resolve_safe_path(output_dir, cleaned)
+                .or_else(|_| crate::enclave::resolve_safe_path(&enclave_root, cleaned))
+                .ok()
+                .or_else(|| {
+                    let direct = PathBuf::from(ref_str);
+                    if let (Ok(canon_file), Ok(canon_out)) = (direct.canonicalize(), output_dir.canonicalize()) {
+                        if canon_file.starts_with(&canon_out) {
+                            return Some(canon_file);
+                        }
+                    }
+                    if let (Ok(canon_file), Ok(canon_enc)) = (direct.canonicalize(), enclave_root.canonicalize()) {
+                        if canon_file.starts_with(&canon_enc) {
+                            return Some(canon_file);
+                        }
+                    }
+                    None
+                });
+            if let Some(path) = safe_ref {
+                if path.is_file() {
+                    println!("[FastVideo FastH3] Resolved visual reference frame: {:?}", path);
+                    resolved_ref_images.push(path);
+                }
+            }
         }
 
         // Validate and resolve reference audio for native frame-accurate lip sync
@@ -446,11 +479,17 @@ impl MiniMaxFastVideoPipeline {
                 .ok()
                 .or_else(|| {
                     let direct = std::path::PathBuf::from(ref_path_str);
-                    if direct.is_file() {
-                        Some(direct)
-                    } else {
-                        None
+                    if let (Ok(canon_file), Ok(canon_out)) = (direct.canonicalize(), output_dir.canonicalize()) {
+                        if canon_file.starts_with(&canon_out) {
+                            return Some(canon_file);
+                        }
                     }
+                    if let (Ok(canon_file), Ok(canon_enc)) = (direct.canonicalize(), enclave_root.canonicalize()) {
+                        if canon_file.starts_with(&canon_enc) {
+                            return Some(canon_file);
+                        }
+                    }
+                    None
                 });
             if let Some(path) = safe_ref {
                 if path.is_file() {
@@ -477,6 +516,8 @@ impl MiniMaxFastVideoPipeline {
             Some(sigmas),
             cb_ref,
             resolved_ref_audio.as_deref(),
+            Some(&resolved_ref_images),
+            resolved_first_frame.as_deref(),
         )
         .map_err(InferenceError::Candle)?;
 

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     GenerationRequest, GenerationResult, InferenceError, InferenceInput, InferenceOutput, Modality,
-    ModelEngine,
+    ModelCapabilities, ModelEngine,
 };
 use crate::model_store::ModelManifest;
 
@@ -370,6 +370,18 @@ impl MiniMaxH3Pipeline {
         self.execution_locked = true;
     }
 
+    pub fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities {
+            model_id: "minimax-h3".to_string(),
+            display_name: "MiniMax H3 — Studio Cinema (31.7 GB)".to_string(),
+            supports_first_frame: true,
+            supports_references: true,
+            default_quant: "int8".to_string(),
+            available_quants: vec!["int8".into(), "bf16".into()],
+            default_resolution: "720p".to_string(),
+        }
+    }
+
     /// Primary generation entry point.
     /// Strictly respects `execution_locked` to avoid firing compute without user consent.
     pub fn generate(&self, req: &GenerationRequest) -> Result<GenerationResult, InferenceError> {
@@ -440,8 +452,9 @@ impl MiniMaxH3Pipeline {
 
         match output {
             Ok(res) if res.status.success() && temp_raw.exists() => {
-                let bytes = std::fs::read(&temp_raw)?;
+                let bytes_res = std::fs::read(&temp_raw);
                 let _ = std::fs::remove_file(&temp_raw);
+                let bytes = bytes_res?;
                 if bytes.len() == width * height * 3 {
                     Ok(bytes)
                 } else {
@@ -517,6 +530,65 @@ impl MiniMaxH3Pipeline {
                 && d.join("qwen3vl_32b_minimax_h3_int8_convrot.safetensors").exists()
         });
 
+        // Validate optional first_frame path containment before execution
+        let mut resolved_first_frame: Option<std::path::PathBuf> = None;
+        if let Some(ref path_str) = req.first_frame {
+            let cleaned = path_str.trim().strip_prefix("/assets/").unwrap_or(path_str.trim());
+            let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
+            let resolved = crate::enclave::resolve_safe_path(output_dir, cleaned)
+                .or_else(|_| crate::enclave::resolve_safe_path(&enclave_root, cleaned))
+                .ok()
+                .or_else(|| {
+                    let direct = std::path::PathBuf::from(path_str);
+                    if let (Ok(canon_file), Ok(canon_out)) = (direct.canonicalize(), output_dir.canonicalize()) {
+                        if canon_file.starts_with(&canon_out) {
+                            return Some(canon_file);
+                        }
+                    }
+                    if let (Ok(canon_file), Ok(canon_enc)) = (direct.canonicalize(), enclave_root.canonicalize()) {
+                        if canon_file.starts_with(&canon_enc) {
+                            return Some(canon_file);
+                        }
+                    }
+                    None
+                });
+            if let Some(r) = resolved {
+                if r.is_file() {
+                    resolved_first_frame = Some(r);
+                }
+            }
+        }
+
+        // Validate and resolve reference image frames for visual consistency
+        let mut resolved_ref_images: Vec<std::path::PathBuf> = Vec::new();
+        for ref_str in &req.reference_frames {
+            let cleaned = ref_str.trim().strip_prefix("/assets/").unwrap_or(ref_str.trim());
+            let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
+            let safe_ref = crate::enclave::resolve_safe_path(output_dir, cleaned)
+                .or_else(|_| crate::enclave::resolve_safe_path(&enclave_root, cleaned))
+                .ok()
+                .or_else(|| {
+                    let direct = std::path::PathBuf::from(ref_str);
+                    if let (Ok(canon_file), Ok(canon_out)) = (direct.canonicalize(), output_dir.canonicalize()) {
+                        if canon_file.starts_with(&canon_out) {
+                            return Some(canon_file);
+                        }
+                    }
+                    if let (Ok(canon_file), Ok(canon_enc)) = (direct.canonicalize(), enclave_root.canonicalize()) {
+                        if canon_file.starts_with(&canon_enc) {
+                            return Some(canon_file);
+                        }
+                    }
+                    None
+                });
+            if let Some(path) = safe_ref {
+                if path.is_file() {
+                    println!("[MiniMax H3] Resolved visual reference frame: {:?}", path);
+                    resolved_ref_images.push(path);
+                }
+            }
+        }
+
         if let Some(m_dir) = found_models_dir {
             let engine_steps = req.steps.unwrap_or(20).max(20);
             let target_duration = req.duration.unwrap_or(1.4);
@@ -536,11 +608,17 @@ impl MiniMaxH3Pipeline {
                     .ok()
                     .or_else(|| {
                         let direct = std::path::PathBuf::from(ref_path_str);
-                        if direct.is_file() {
-                            Some(direct)
-                        } else {
-                            None
+                        if let (Ok(canon_file), Ok(canon_out)) = (direct.canonicalize(), output_dir.canonicalize()) {
+                            if canon_file.starts_with(&canon_out) {
+                                return Some(canon_file);
+                            }
                         }
+                        if let (Ok(canon_file), Ok(canon_enc)) = (direct.canonicalize(), enclave_root.canonicalize()) {
+                            if canon_file.starts_with(&canon_enc) {
+                                return Some(canon_file);
+                            }
+                        }
+                        None
                     });
                 if let Some(path) = safe_ref {
                     if path.is_file() {
@@ -562,6 +640,8 @@ impl MiniMaxH3Pipeline {
                 None,
                 cb_ref,
                 resolved_ref_audio.as_deref(),
+                Some(&resolved_ref_images),
+                resolved_first_frame.as_deref(),
             ) {
                 Ok(_) if output_path.exists() => {
                     return Ok(GenerationResult {
@@ -591,12 +671,46 @@ impl MiniMaxH3Pipeline {
             lat_w,
         );
 
+        // If reference frames are provided, inject spatial reference conditioning into init_vals
+        if !resolved_ref_images.is_empty() {
+            for (idx, ref_p) in resolved_ref_images.iter().take(4).enumerate() {
+                if let Ok(ref_rgb) = Self::extract_first_frame_rgb(ref_p, width, height) {
+                    let weight = (0.20 / ((idx + 1) as f32)).clamp(0.05, 0.20);
+                    let scale_x = width as f32 / lat_w as f32;
+                    let scale_y = height as f32 / lat_h as f32;
+                    for f in 0..num_frames {
+                        let temporal_drift = (f as f32 * 0.1).sin() * 0.05;
+                        for c in 0..lat_c {
+                            for y in 0..lat_h {
+                                for x in 0..lat_w {
+                                    let orig_x = ((x as f32 * scale_x) as usize).min(width - 1);
+                                    let orig_y = ((y as f32 * scale_y) as usize).min(height - 1);
+                                    let px_idx = (orig_y * width + orig_x) * 3;
+                                    let r = (ref_rgb[px_idx] as f32 / 127.5) - 1.0;
+                                    let g = (ref_rgb[px_idx + 1] as f32 / 127.5) - 1.0;
+                                    let b = (ref_rgb[px_idx + 2] as f32 / 127.5) - 1.0;
+                                    let ref_val = if c < 8 {
+                                        0.299 * r + 0.587 * g + 0.114 * b
+                                    } else if c < 16 {
+                                        (r - b) * 0.5 + (g - r) * 0.3
+                                    } else {
+                                        ((c as f32 * 0.5).sin()) * 0.3
+                                    };
+                                    let idx = (f * lat_c + c) * lat_h * lat_w + y * lat_w + x;
+                                    init_vals[idx] = (init_vals[idx] * (1.0 - weight) + (ref_val + temporal_drift) * weight).clamp(-1.5, 1.5);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // If first frame is provided (continuation), inject into frame 0 and retain RGB for frame-0 anchor
         let mut first_frame_rgb_data: Option<Vec<u8>> = None;
-        if let Some(ref first_frame_path) = req.first_frame {
-            let p = std::path::PathBuf::from(first_frame_path);
+        if let Some(ref p) = resolved_first_frame {
             if p.exists() {
-                if let Ok(frame_rgb) = Self::extract_first_frame_rgb(&p, width, height) {
+                if let Ok(frame_rgb) = Self::extract_first_frame_rgb(p, width, height) {
                     first_frame_rgb_data = Some(frame_rgb.clone());
                     let scale_x = width as f32 / lat_w as f32;
                     let scale_y = height as f32 / lat_h as f32;

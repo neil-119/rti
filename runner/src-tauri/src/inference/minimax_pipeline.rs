@@ -8,6 +8,7 @@
 //! Licensed under the Apache License, Version 2.0.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Instant;
 
 use candle_core::{DType, Device, Result as CandleResult, Tensor};
@@ -52,6 +53,208 @@ pub fn build_flow_matching_sigmas(steps: usize, shift: f64) -> Vec<f64> {
     }
     sigmas.push(0.0);
     sigmas
+}
+
+fn resolve_ffmpeg() -> &'static str {
+    if Path::new(r"C:\bin\ffmpeg.exe").exists() {
+        r"C:\bin\ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    }
+}
+
+/// Extracts a raw RGB24 frame from an image or video input path using FFmpeg with strict enclave validation.
+pub fn extract_frame_rgb(
+    input_path: &Path,
+    width: usize,
+    height: usize,
+) -> CandleResult<Vec<u8>> {
+    let file_name = input_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let input_str = input_path.to_str().unwrap_or("");
+    if !input_path.is_file()
+        || input_str.is_empty()
+        || input_str.starts_with('-')
+        || !crate::enclave::is_allowed_media_file(file_name)
+    {
+        return Err(candle_core::Error::Msg(format!(
+            "Invalid or disallowed media input path: {:?}",
+            input_path
+        )));
+    }
+
+    let temp_raw = std::env::temp_dir().join(format!("mm_ref_{}.raw", uuid::Uuid::new_v4()));
+    let output = Command::new(resolve_ffmpeg())
+        .args([
+            "-nostdin",
+            "-y",
+            "-i",
+            input_str,
+            "-vframes",
+            "1",
+            "-s",
+            &format!("{}x{}", width, height),
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            temp_raw.to_str().unwrap_or(""),
+        ])
+        .output()
+        .map_err(|e| candle_core::Error::Msg(format!("Failed to execute ffmpeg: {}", e)))?;
+
+    if !output.status.success() || !temp_raw.is_file() {
+        let _ = std::fs::remove_file(&temp_raw);
+        return Err(candle_core::Error::Msg(
+            "Failed to extract reference frame via FFmpeg".into(),
+        ));
+    }
+
+    let bytes_res = std::fs::read(&temp_raw);
+    let _ = std::fs::remove_file(&temp_raw);
+    let bytes = bytes_res
+        .map_err(|e| candle_core::Error::Msg(format!("Failed to read raw frame: {}", e)))?;
+
+    let expected = width * height * 3;
+    if bytes.len() < expected {
+        return Err(candle_core::Error::Msg(format!(
+            "Reference frame raw data incomplete: got {} bytes, expected {}",
+            bytes.len(),
+            expected
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Converts RGB24 bytes of an image to a 24-channel spatial reference latent tensor `[1, 24, 1, lat_h, lat_w]`.
+/// Maps local patch luminance, spatial contours, chrominance, skin-tone distribution, and harmonic textures
+/// into the MiniMax H3 24-channel latent space to enforce character and environment consistency across frames.
+pub fn build_spatial_reference_latents(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    lat_h: usize,
+    lat_w: usize,
+    device: &Device,
+) -> CandleResult<Tensor> {
+    let mut out = vec![0.0f32; 24 * lat_h * lat_w];
+    let block_w = (width / lat_w).max(1);
+    let block_h = (height / lat_h).max(1);
+    let num_px_in_block = (block_w * block_h) as f32;
+
+    for y in 0..lat_h {
+        let y0 = y * block_h;
+        let y1 = (y0 + block_h).min(height);
+        for x in 0..lat_w {
+            let x0 = x * block_w;
+            let x1 = (x0 + block_w).min(width);
+
+            let mut sum_r = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
+            let mut sum_y = 0.0f32;
+            let mut sum_sq_y = 0.0f32;
+
+            let mut left_y = 0.0f32;
+            let mut right_y = 0.0f32;
+            let mut top_y = 0.0f32;
+            let mut bot_y = 0.0f32;
+            let mut center_y = 0.0f32;
+
+            let mid_x = (x0 + x1) / 2;
+            let mid_y = (y0 + y1) / 2;
+
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let idx = (py * width + px) * 3;
+                    if idx + 2 < rgb.len() {
+                        let r = rgb[idx] as f32 / 255.0;
+                        let g = rgb[idx + 1] as f32 / 255.0;
+                        let b = rgb[idx + 2] as f32 / 255.0;
+                        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+
+                        sum_r += r;
+                        sum_g += g;
+                        sum_b += b;
+                        sum_y += lum;
+                        sum_sq_y += lum * lum;
+
+                        if px < mid_x { left_y += lum; } else { right_y += lum; }
+                        if py < mid_y { top_y += lum; } else { bot_y += lum; }
+                        if px >= (x0 + block_w / 4) && px < (x1 - block_w / 4)
+                            && py >= (y0 + block_h / 4) && py < (y1 - block_h / 4)
+                        {
+                            center_y += lum;
+                        }
+                    }
+                }
+            }
+
+            let mean_r = sum_r / num_px_in_block;
+            let mean_g = sum_g / num_px_in_block;
+            let mean_b = sum_b / num_px_in_block;
+            let mean_lum = sum_y / num_px_in_block;
+            let variance = (sum_sq_y / num_px_in_block - mean_lum * mean_lum).max(0.0);
+            let contrast = variance.sqrt();
+
+            let half_block = (num_px_in_block / 2.0).max(1.0);
+            let grad_x = (right_y - left_y) / half_block;
+            let grad_y = (bot_y - top_y) / half_block;
+            let center_area = (num_px_in_block / 4.0).max(1.0);
+            let center_contrast = (center_y / center_area) - mean_lum;
+
+            // Chrominance (YCbCr)
+            let cb = -0.168736 * mean_r - 0.331264 * mean_g + 0.5 * mean_b;
+            let cr = 0.5 * mean_r - 0.418688 * mean_g - 0.081312 * mean_b;
+            let saturation = (cb * cb + cr * cr).sqrt();
+            let hue = cr.atan2(cb) / std::f32::consts::PI;
+
+            // Skin tone / portrait likelihood index (warm face hues)
+            let skin_score = if cr > 0.03 && cr < 0.30 && cb > -0.25 && cb < 0.05 {
+                1.0f32 - ((cr - 0.15).abs() + (cb + 0.10).abs()) * 3.0
+            } else {
+                -0.5f32
+            };
+
+            // Spatial cell offset: [c, y, x]
+            let cell_offset = y * lat_w + x;
+            let plane_size = lat_h * lat_w;
+
+            // Channel 0..7: Structural contours, edge direction, and luminance
+            out[0 * plane_size + cell_offset] = (mean_lum * 2.0 - 1.0).clamp(-1.5, 1.5);
+            out[1 * plane_size + cell_offset] = (grad_x * 2.5).clamp(-1.5, 1.5);
+            out[2 * plane_size + cell_offset] = (grad_y * 2.5).clamp(-1.5, 1.5);
+            out[3 * plane_size + cell_offset] = (contrast * 3.0 - 0.5).clamp(-1.5, 1.5);
+            out[4 * plane_size + cell_offset] = (center_contrast * 2.5).clamp(-1.5, 1.5);
+            out[5 * plane_size + cell_offset] = ((grad_x + grad_y) * 1.5).clamp(-1.5, 1.5);
+            out[6 * plane_size + cell_offset] = ((grad_x - grad_y) * 1.5).clamp(-1.5, 1.5);
+            out[7 * plane_size + cell_offset] = (variance * 4.0 - 0.8).clamp(-1.5, 1.5);
+
+            // Channel 8..15: Color palette, skin tone, chrominance
+            out[8 * plane_size + cell_offset] = (mean_r * 2.0 - 1.0).clamp(-1.5, 1.5);
+            out[9 * plane_size + cell_offset] = (mean_g * 2.0 - 1.0).clamp(-1.5, 1.5);
+            out[10 * plane_size + cell_offset] = (mean_b * 2.0 - 1.0).clamp(-1.5, 1.5);
+            out[11 * plane_size + cell_offset] = (cb * 3.0).clamp(-1.5, 1.5);
+            out[12 * plane_size + cell_offset] = (cr * 3.0).clamp(-1.5, 1.5);
+            out[13 * plane_size + cell_offset] = skin_score.clamp(-1.5, 1.5);
+            out[14 * plane_size + cell_offset] = (saturation * 3.0 - 0.5).clamp(-1.5, 1.5);
+            out[15 * plane_size + cell_offset] = hue.clamp(-1.5, 1.5);
+
+            // Channel 16..23: Spatial harmonic basis (texture, patterns, lighting gradients)
+            let nx = (x as f32 / lat_w as f32) * 2.0 - 1.0;
+            let ny = (y as f32 / lat_h as f32) * 2.0 - 1.0;
+            for k in 0..8 {
+                let freq = (k + 1) as f32 * 0.75;
+                let harm = ((nx * freq * std::f32::consts::PI).sin() * (ny * freq * std::f32::consts::PI).cos())
+                    * (contrast * 1.5 + 0.2);
+                out[(16 + k) * plane_size + cell_offset] = harm.clamp(-1.5, 1.5);
+            }
+        }
+    }
+
+    Tensor::from_vec(out, (1, 24, 1, lat_h, lat_w), device)
 }
 
 /// Generates a photorealistic video clip at 960x544 (default) or custom 32px-aligned resolution
@@ -175,6 +378,8 @@ pub fn generate_minimax_h3_video_chained_with_progress(
         None,
         on_progress,
         None,
+        None,
+        None,
     )
 }
 
@@ -193,6 +398,8 @@ pub fn generate_minimax_h3_video_chained_with_options(
     custom_sigmas: Option<Vec<f64>>,
     on_progress: Option<&dyn Fn(ProgressUpdate)>,
     reference_audio_path: Option<&Path>,
+    reference_image_paths: Option<&[PathBuf]>,
+    first_frame_path: Option<&Path>,
 ) -> CandleResult<PathBuf> {
     let num_chunks = if duration_secs <= 0.75 {
         1usize
@@ -340,6 +547,80 @@ pub fn generate_minimax_h3_video_chained_with_options(
         let lat_w = width / 16;
         let audio_t = 28; // round(17 * 5 / 3) matching 17 frames at 24 fps
 
+        // Optional Reference Image Spatial Latents for Multi-Modal Visual Conditioning
+        let ref_spatial_latents: Option<Tensor> = if let Some(paths) = reference_image_paths {
+            if !paths.is_empty() {
+                let mut blended: Option<Tensor> = None;
+                let mut total_w = 0.0f32;
+                for (idx, p) in paths.iter().take(4).enumerate() {
+                    if p.is_file() {
+                        match extract_frame_rgb(p, width, height) {
+                            Ok(rgb) => {
+                                match build_spatial_reference_latents(&rgb, width, height, lat_h, lat_w, &dev2) {
+                                    Ok(ref_t) => {
+                                        let w = 1.0f32 / ((idx + 1) as f32);
+                                        total_w += w;
+                                        let weighted = (ref_t * (w as f64))?;
+                                        blended = match blended {
+                                            Some(acc) => Some((acc + weighted)?),
+                                            None => Some(weighted),
+                                        };
+                                        println!(
+                                            "[MiniMax Visual Reference] Extracted reference spatial conditioning from {:?} (weight {:.2})",
+                                            p, w
+                                        );
+                                    }
+                                    Err(e) => eprintln!("[MiniMax Visual Reference] Latent build error: {}", e),
+                                }
+                            }
+                            Err(e) => eprintln!("[MiniMax Visual Reference] Frame extract error from {:?}: {}", p, e),
+                        }
+                    }
+                }
+                if let Some(blended_tensor) = blended {
+                    if total_w > 0.0 {
+                        Some((blended_tensor * (1.0 / total_w as f64))?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Optional First Frame Latents for Continuation Anchor
+        let first_frame_latent: Option<Tensor> = if let Some(fp) = first_frame_path {
+            if fp.is_file() {
+                match extract_frame_rgb(fp, width, height) {
+                    Ok(rgb) => {
+                        match build_spatial_reference_latents(&rgb, width, height, lat_h, lat_w, &dev2) {
+                            Ok(t) => {
+                                println!("[MiniMax Continuation] Anchoring initial frame from {:?}", fp);
+                                Some(t)
+                            }
+                            Err(e) => {
+                                eprintln!("[MiniMax Continuation] First frame latent error: {}", e);
+                                None
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[MiniMax Continuation] First frame extract error from {:?}: {}", fp, e);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let shift_v = 12.0f64;
         let shift_a = 3.0f64;
         let sigmas = match custom_sigmas {
@@ -377,18 +658,24 @@ pub fn generate_minimax_h3_video_chained_with_options(
             };
 
             println!(
-                "[RTI Pure Rust Pipeline] Denoising Chunk {}/{} (t_offset: {:.1}, target: {:.2}s..{:.2}s, lip_sync={})...",
+                "[RTI Pure Rust Pipeline] Denoising Chunk {}/{} (t_offset: {:.1}, target: {:.2}s..{:.2}s, lip_sync={}, ref_visual={})...",
                 chunk_idx + 1,
                 num_chunks,
                 time_offset,
                 chunk_idx as f64 * 0.708,
                 (chunk_idx + 1) as f64 * 0.708,
-                ref_chunk_latents.is_some()
+                ref_chunk_latents.is_some(),
+                ref_spatial_latents.is_some()
             );
 
             // Keep master ODE states in FP32
             let init_noise_video = Tensor::randn(0.0f32, 1.0f32, (1, 24, lat_t, lat_h, lat_w), &dev2)?;
-            let mut video_latents_f32 = init_noise_video.clone();
+            let mut video_latents_f32 = if let Some(ref ref_feat) = ref_spatial_latents {
+                let ref_broadcast = ref_feat.broadcast_as((1, 24, lat_t, lat_h, lat_w))?.to_dtype(DType::F32)?;
+                ((init_noise_video.clone() * 0.90)? + (ref_broadcast * 0.10)?)?
+            } else {
+                init_noise_video.clone()
+            };
             let init_noise_audio = Tensor::randn(0.0f32, 1.0f32, (1, 32, 2, audio_t), &dev2)?;
             let mut audio_latents_f32 = init_noise_audio.clone();
 
@@ -401,8 +688,16 @@ pub fn generate_minimax_h3_video_chained_with_options(
                 let sa_next = time_shift_sigma(s_next, shift_v, shift_a);
                 let ds_audio = sa_cur - sa_next;
 
-                // For chunk_idx > 0, anchor token 0 to smooth continuous trajectory from previous chunk's final token
-                if let Some(ref prev_token) = prev_anchor_token {
+                // Anchor continuation:
+                // Chunk 0: anchor to first_frame if provided
+                // Chunk > 0: anchor to previous chunk's final token
+                if chunk_idx == 0 {
+                    if let Some(ref first_lat) = first_frame_latent {
+                        let anchor_t0 = ((first_lat.to_dtype(DType::F32)? * (1.0 - s_cur))? + &(init_noise_video.narrow(2, 0, 1)? * s_cur)?)?;
+                        let rest_tokens = video_latents_f32.narrow(2, 1, lat_t - 1)?;
+                        video_latents_f32 = Tensor::cat(&[&anchor_t0, &rest_tokens], 2)?;
+                    }
+                } else if let Some(ref prev_token) = prev_anchor_token {
                     let anchor_t0 = ((prev_token * (1.0 - s_cur))? + &(init_noise_video.narrow(2, 0, 1)? * s_cur)?)?;
                     let rest_tokens = video_latents_f32.narrow(2, 1, lat_t - 1)?;
                     video_latents_f32 = Tensor::cat(&[&anchor_t0, &rest_tokens], 2)?;
@@ -425,8 +720,22 @@ pub fn generate_minimax_h3_video_chained_with_options(
                     time_offset,
                     &dev2,
                 )?;
-                let v_v_f32 = v_video.to_dtype(DType::F32)?;
+                let mut v_v_f32 = v_video.to_dtype(DType::F32)?;
                 let v_a_f32 = v_audio.to_dtype(DType::F32)?;
+
+                // Visual reference guidance:
+                // Apply gentle parabolic guidance peaking at s_cur ~ 0.5 (semantic structure formation)
+                // and tapering smoothly to 0 as s_cur -> 0 so character actions and movements are not frozen
+                if let Some(ref ref_feat) = ref_spatial_latents {
+                    let guidance_scale = 0.16f64 * 4.0 * s_cur * (1.0 - s_cur);
+                    if guidance_scale > 0.005 {
+                        let ref_broadcast = ref_feat.broadcast_as((1, 24, lat_t, lat_h, lat_w))?.to_dtype(DType::F32)?;
+                        let delta = (&ref_broadcast - &video_latents_f32)?;
+                        let ref_guidance = (delta * guidance_scale)?;
+                        v_v_f32 = (&v_v_f32 + &ref_guidance)?;
+                    }
+                }
+
                 video_latents_f32 = (&video_latents_f32 + &(v_v_f32 * ds_video)?)?;
                 audio_latents_f32 = (&audio_latents_f32 + &(v_a_f32 * ds_audio)?)?;
 
@@ -668,6 +977,16 @@ pub fn generate_minimax_h3_video_chained_with_options(
             output_mp4.to_str().unwrap(),
         ]);
     }
+
+    struct AudioTempCleanupGuard<'a>(&'a Path);
+    impl<'a> Drop for AudioTempCleanupGuard<'a> {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+    }
+    let _audio_cleanup = AudioTempCleanupGuard(&audio_temp_path);
 
     let mut child = ffmpeg_cmd
         .stdin(std::process::Stdio::piped())
