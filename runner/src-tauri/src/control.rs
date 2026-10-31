@@ -762,6 +762,150 @@ pub async fn process_job(
             };
             let _ = post_metadata(plane, unload_msg).await;
         }
+    } else if job.job_type == "render_episode" {
+        let episode_id = job
+            .payload
+            .get("episode_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let episode_number = job
+            .payload
+            .get("episode_number")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1);
+        let scenes = job
+            .payload
+            .get("scenes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let transition = job
+            .payload
+            .get("transition")
+            .and_then(|v| v.as_str())
+            .unwrap_or("cut");
+
+        println!(
+            "[Episode Render] Stitching Episode {} ({} scenes, transition: {})",
+            episode_number,
+            scenes.len(),
+            transition
+        );
+
+        let enclave_root = crate::enclave::get_enclave_dir().map_err(|_| ControlError::Persistence)?;
+        let output_filename = format!("episode_{}_final_{}.mp4", episode_number, uuid::Uuid::new_v4().simple());
+        let output_path = enclave_root.join(&output_filename);
+
+        // Collect existing scene video files
+        let mut scene_paths = Vec::new();
+        for s in &scenes {
+            if let Some(asset) = s.get("asset_filename").and_then(|v| v.as_str()) {
+                let cleaned = asset.trim().strip_prefix("/assets/").unwrap_or(asset.trim());
+                if let Ok(safe_path) = crate::enclave::resolve_safe_path(&enclave_root, cleaned) {
+                    if safe_path.is_file() {
+                        scene_paths.push(safe_path);
+                    }
+                }
+            }
+        }
+
+        if scene_paths.is_empty() {
+            let msg = RunnerMessageRequest {
+                client_message_id: format!("fail-render-{}", job.id),
+                kind: "job_failed".to_string(),
+                payload: serde_json::json!({
+                    "job_id": job.id,
+                    "episode_id": episode_id,
+                    "status": "failed",
+                    "error": "No valid scene video files found in runner enclave",
+                }),
+            };
+            let _ = post_metadata(plane, msg).await;
+            return Ok(());
+        }
+
+        // Generate concat demuxer list
+        let concat_txt = enclave_root.join(format!("concat_{}.txt", uuid::Uuid::new_v4().simple()));
+        let mut concat_content = String::new();
+        for p in &scene_paths {
+            let path_str = p.to_string_lossy();
+            if path_str.contains('\r') || path_str.contains('\n') {
+                continue; // Reject any line-splitting sequences
+            }
+            let escaped = path_str.replace('\\', "/").replace('\'', "'\\''");
+            concat_content.push_str(&format!("file '{}'\n", escaped));
+        }
+
+        let stitch_result = (|| -> Result<(), String> {
+            std::fs::write(&concat_txt, &concat_content)
+                .map_err(|e| format!("Failed to write concat file: {}", e))?;
+
+            let ffmpeg_bin = if std::path::Path::new(r"C:\bin\ffmpeg.exe").exists() {
+                r"C:\bin\ffmpeg.exe"
+            } else {
+                "ffmpeg"
+            };
+
+            // Fast stream copy mode
+            let status = std::process::Command::new(ffmpeg_bin)
+                .args([
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    concat_txt.to_str().unwrap(),
+                    "-c",
+                    "copy",
+                    output_path.to_str().unwrap(),
+                ])
+                .status()
+                .map_err(|e| format!("FFmpeg execution failed: {}", e))?;
+
+            let _ = std::fs::remove_file(&concat_txt);
+
+            if !status.success() {
+                return Err("FFmpeg concat command returned non-zero exit code".to_string());
+            }
+            if !output_path.exists() {
+                return Err("FFmpeg output file was not created".to_string());
+            }
+            Ok(())
+        })();
+
+        match stitch_result {
+            Ok(_) => {
+                println!("[Episode Render] Successfully generated final video: {:?}", output_path);
+                let msg = RunnerMessageRequest {
+                    client_message_id: format!("done-render-{}", job.id),
+                    kind: "job_complete".to_string(),
+                    payload: serde_json::json!({
+                        "job_id": job.id,
+                        "episode_id": episode_id,
+                        "asset_id": output_filename,
+                        "status": "completed",
+                    }),
+                };
+                let _ = post_metadata(plane, msg).await;
+            }
+            Err(e) => {
+                eprintln!("[Episode Render] Stitching failed: {}", e);
+                let msg = RunnerMessageRequest {
+                    client_message_id: format!("fail-render-{}", job.id),
+                    kind: "job_failed".to_string(),
+                    payload: serde_json::json!({
+                        "job_id": job.id,
+                        "episode_id": episode_id,
+                        "status": "failed",
+                        "error": e,
+                    }),
+                };
+                let _ = post_metadata(plane, msg).await;
+            }
+        }
     }
     Ok(())
 }

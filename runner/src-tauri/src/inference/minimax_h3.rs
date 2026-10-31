@@ -482,7 +482,7 @@ impl MiniMaxH3Pipeline {
         }
 
         let raw_width = req.width.unwrap_or(640).clamp(64, 1920);
-        let raw_height = req.height.unwrap_or(360).clamp(64, 1080);
+        let raw_height = req.height.unwrap_or(360).clamp(64, 1920);
         let width = (raw_width / 2) * 2;
         let height = (raw_height / 2) * 2;
         let num_frames = req.num_frames.unwrap_or(24).clamp(1, 240);
@@ -593,8 +593,8 @@ impl MiniMaxH3Pipeline {
             let engine_steps = req.steps.unwrap_or(20).max(20);
             let target_duration = req.duration.unwrap_or(1.4);
             let enable_audio = req.audio.unwrap_or(true);
-            let target_w = req.width.unwrap_or(960).clamp(640, 1920);
-            let target_h = req.height.unwrap_or(544).clamp(360, 1080);
+            let target_w = req.width.unwrap_or(960).clamp(192, 1920);
+            let target_h = req.height.unwrap_or(544).clamp(192, 1920);
             let cb_ref = req.progress_callback.as_ref().map(|f| &**f as &dyn Fn(crate::inference::ProgressUpdate));
             let mut resolved_ref_audio: Option<std::path::PathBuf> = None;
             if let Some(ref ref_path_str) = req.reference_audio {

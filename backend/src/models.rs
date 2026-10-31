@@ -220,6 +220,12 @@ pub struct Episode {
     pub season_id: String,
     pub number: i32,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_asset_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -240,6 +246,9 @@ impl Episode {
             season_id: dto.season_id,
             number: dto.number,
             name: dto.name,
+            render_job_id: None,
+            render_status: None,
+            render_asset_id: None,
             created_at: ts,
             updated_at: ts,
         }
@@ -995,6 +1004,9 @@ pub struct EpisodeUpdate {
     pub season_id: Option<String>,
     pub number: Option<i32>,
     pub name: Option<String>,
+    pub render_job_id: Option<String>,
+    pub render_status: Option<String>,
+    pub render_asset_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1188,6 +1200,29 @@ pub fn apply_team(mut t: Team, u: TeamUpdate) -> Team {
     t
 }
 
+pub fn apply_episode(mut ep: Episode, u: EpisodeUpdate) -> Episode {
+    if let Some(v) = u.season_id {
+        ep.season_id = v;
+    }
+    if let Some(v) = u.number {
+        ep.number = v;
+    }
+    if let Some(v) = u.name {
+        ep.name = v;
+    }
+    if let Some(v) = u.render_job_id {
+        ep.render_job_id = Some(v);
+    }
+    if let Some(v) = u.render_status {
+        ep.render_status = Some(v);
+    }
+    if let Some(v) = u.render_asset_id {
+        ep.render_asset_id = Some(v);
+    }
+    ep.updated_at = now();
+    ep
+}
+
 pub fn apply_project(mut p: Project, u: ProjectUpdate) -> Project {
     if let Some(v) = u.team_id {
         p.team_id = v;
@@ -1214,20 +1249,6 @@ pub fn apply_season(mut s: Season, u: SeasonUpdate) -> Season {
     }
     s.updated_at = now();
     s
-}
-
-pub fn apply_episode(mut e: Episode, u: EpisodeUpdate) -> Episode {
-    if let Some(v) = u.season_id {
-        e.season_id = v;
-    }
-    if let Some(v) = u.number {
-        e.number = v;
-    }
-    if let Some(v) = u.name {
-        e.name = v;
-    }
-    e.updated_at = now();
-    e
 }
 
 pub fn apply_scene(mut s: Scene, u: SceneUpdate) -> Scene {

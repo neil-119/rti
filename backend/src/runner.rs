@@ -130,10 +130,16 @@ pub async fn queue_take_job(
     }
     let mut job = if let Some(model_id) = p.model_id {
         let (width, height) = match p.res.unwrap_or("720p") {
-            "360p" | "640x360" => (640, 360),
-            "480p" | "854x480" => (854, 480),
-            "1080p" | "1920x1080" => (1920, 1080),
-            _ => (1280, 720),
+            // Portrait modes (9:16)
+            "360p_portrait" | "360x640" | "384x640" => (384, 640),
+            "480p_portrait" | "480x854" | "544x960" => (544, 960),
+            "720p_portrait" | "720x1280" | "704x1280" => (704, 1280),
+            "1080p_portrait" | "1080x1920" | "1088x1920" => (1088, 1920),
+            // Landscape modes (16:9)
+            "360p" | "640x360" | "640x384" => (640, 384),
+            "480p" | "854x480" | "960x544" => (960, 544),
+            "1080p" | "1920x1080" | "1920x1088" => (1920, 1088),
+            _ => (1280, 704),
         };
         let raw_duration: f64 = p
             .duration
@@ -160,7 +166,9 @@ pub async fn queue_take_job(
 
         let is_preview = p.quality == Some("preview");
         let (steps, guidance_scale, final_width, final_height) = if is_preview {
-            (4, 5.0, (width / 2).max(480), (height / 2).max(270))
+            let half_w = ((width / 2 + 31) / 32) * 32;
+            let half_h = ((height / 2 + 31) / 32) * 32;
+            (4, 5.0, half_w.max(192), half_h.max(192))
         } else {
             (16, 7.5, width, height)
         };
@@ -260,7 +268,18 @@ pub async fn queue_take_job(
             payload["voice_description"] = serde_json::json!(vd);
         }
         if let Some(ra) = p.reference_audio {
-            payload["reference_audio"] = serde_json::json!(ra);
+            let trimmed_ra = ra.trim();
+            if trimmed_ra.len() > 255
+                || trimmed_ra.contains("..")
+                || trimmed_ra.contains('\0')
+                || trimmed_ra.starts_with("data:")
+            {
+                return Err(ApiError::BadRequest(
+                    "reference_audio must be a valid asset identifier, not a path traversal or data URI"
+                        .to_string(),
+                ));
+            }
+            payload["reference_audio"] = serde_json::json!(trimmed_ra);
         }
         if let Some(ls) = p.lip_sync {
             payload["lip_sync"] = serde_json::json!(ls);

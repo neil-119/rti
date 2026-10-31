@@ -3,7 +3,7 @@
   import Tabs from './Tabs.svelte';
   import ModelPicker from './ModelPicker.svelte';
   import { scenes } from './data.js';
-  import { setState, sceneFromScratch, prototype, selectedModelName } from './state.svelte.ts';
+  import { state, setState, sceneFromScratch, prototype, selectedModelName, triggerRenderEpisode, openSequencePlayer } from './state.svelte.ts';
   import { showProjectToast } from './toasts.svelte.ts';
 
   function sanitizeCssUrl(raw?: string): string {
@@ -22,6 +22,18 @@
 
 <div class="page-head">
   <div><h1>Planning preview</h1><p>Prototype sample data below is not loaded from the backend.</p></div>
+  <div style="display:flex; gap:8px;">
+    <button class="button secondary small" onclick={openSequencePlayer} title="Live playback of all scenes">
+      <Icon name="clapper" size={14} /> Preview Sequence
+    </button>
+    <button class="button primary small" onclick={triggerRenderEpisode} disabled={state.renderingEpisode} title="Stitch all scene takes into final episode video">
+      {#if state.renderingEpisode}
+        ⏳ Rendering Episode...
+      {:else}
+        🎬 Final Render Episode
+      {/if}
+    </button>
+  </div>
 </div>
 <Tabs active="episodes" />
 <div class="progress-line">

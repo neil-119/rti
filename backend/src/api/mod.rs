@@ -140,6 +140,7 @@ pub fn router(state: AppState) -> Router {
                 .patch(crud::update_episode)
                 .delete(crud::delete_episode),
         )
+        .route("/episodes/:id/render", post(crud::render_episode))
         .route("/scenes", get(crud::list_scene).post(crud::create_scene))
         .route(
             "/scenes/:id",

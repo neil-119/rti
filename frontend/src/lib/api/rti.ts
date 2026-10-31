@@ -60,6 +60,9 @@ export interface Episode {
   season_id: string;
   name: string;
   number: number;
+  render_job_id?: string;
+  render_status?: string;
+  render_asset_id?: string;
   created_at: string;
   updated_at: string;
 }
@@ -235,6 +238,17 @@ export class RtiApiClient {
 
   async createEpisode(body: Record<string, unknown>): Promise<Episode> {
     return this.request<Episode>('/episodes', { method: 'POST', body });
+  }
+
+  async renderEpisode(
+    episodeId: string,
+    transition = 'cut',
+    sceneTakes?: Record<string, string>,
+  ): Promise<{ job_id: string; status: string; scenes_count: number }> {
+    return this.request<{ job_id: string; status: string; scenes_count: number }>(`/episodes/${encodeURIComponent(episodeId)}/render`, {
+      method: 'POST',
+      body: { transition, scene_takes: sceneTakes },
+    });
   }
 
   async listScenes(episodeId?: string): Promise<Scene[]> {

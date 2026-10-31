@@ -18,6 +18,9 @@ export const state = $state({
   assistantOpen: true,
   selectedTake: null as string | null,
   promotedTake: null as string | null,
+  promotedTakesByScene: {} as Record<string, string>,
+  sequencePlayerOpen: false,
+  renderingEpisode: false,
   continueFromPrevious: true,
   transition: 'Cross dissolve',
   sceneModal: null as null | 'assets' | 'scratch',
@@ -34,6 +37,7 @@ export const state = $state({
     speechSpeed: 1.0,
     duration: '0:05',
     res: '720p',
+    aspectRatio: 'landscape' as 'landscape' | 'portrait',
     quality: 'production' as 'preview' | 'production',
     modelId: 'wan-2.1',
     quant: 'fp16',
@@ -186,6 +190,27 @@ export function setTakeDuration(d: string): void {
 
 export function setTakeRes(r: string): void {
   state.takeGenSettings.res = r;
+}
+
+export function setTakeAspectRatio(ar: 'landscape' | 'portrait'): void {
+  state.takeGenSettings.aspectRatio = ar;
+  // Automatically adjust resolution identifier to preserve ratio
+  const current = state.takeGenSettings.res;
+  if (ar === 'portrait') {
+    if (!current.includes('portrait')) {
+      if (current.includes('360p')) state.takeGenSettings.res = '360p_portrait';
+      else if (current.includes('480p')) state.takeGenSettings.res = '480p_portrait';
+      else if (current.includes('1080p')) state.takeGenSettings.res = '1080p_portrait';
+      else state.takeGenSettings.res = '720p_portrait';
+    }
+  } else {
+    if (current.includes('portrait')) {
+      if (current.includes('360p')) state.takeGenSettings.res = '360p';
+      else if (current.includes('480p')) state.takeGenSettings.res = '480p';
+      else if (current.includes('1080p')) state.takeGenSettings.res = '1080p';
+      else state.takeGenSettings.res = '720p';
+    }
+  }
 }
 
 export function setTakeQuality(q: 'preview' | 'production'): void {
@@ -537,8 +562,69 @@ export async function selectScene(id: string): Promise<void> {
 }
 
 export function promote(): void {
-  state.promotedTake = state.selectedTake;
-  showProjectToast('Take promoted', `Take ${state.selectedTake} is now the scene's promoted take.`);
+  if (state.selectedTake) {
+    state.promotedTake = state.selectedTake;
+    if (state.selectedSceneId) {
+      state.promotedTakesByScene[state.selectedSceneId] = state.selectedTake;
+    }
+    showProjectToast('Take promoted', `Take ${state.selectedTake} is now the scene's promoted take.`);
+  }
+}
+
+export function openSequencePlayer(): void {
+  state.sequencePlayerOpen = true;
+}
+
+export function closeSequencePlayer(): void {
+  state.sequencePlayerOpen = false;
+}
+
+export async function triggerRenderEpisode(): Promise<void> {
+  const currentEp = state.episodes[0];
+  if (!currentEp) {
+    showProjectToast('Render Failed', 'No active episode found.');
+    return;
+  }
+  state.renderingEpisode = true;
+  try {
+    const api = createRtiApiClient();
+    const sceneTakes = state.promotedTakesByScene;
+    const res = await api.renderEpisode(currentEp.id, state.transition?.toLowerCase() || 'cut', sceneTakes);
+    showProjectToast('🎬 Final Render Queued', `Rendering Episode ${currentEp.number} (${res.scenes_count} scenes) on runner.`);
+    pollEpisodeRenderStatus(currentEp.id);
+  } catch (err) {
+    state.renderingEpisode = false;
+    showProjectToast('Render Error', err instanceof Error ? err.message : 'Failed to queue final render.');
+  }
+}
+
+async function pollEpisodeRenderStatus(episodeId: string): Promise<void> {
+  const api = createRtiApiClient();
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    try {
+      const episodes = await api.listEpisodes();
+      const updated = episodes.find((e) => e.id === episodeId);
+      if (updated) {
+        const idx = state.episodes.findIndex((e) => e.id === episodeId);
+        if (idx !== -1) {
+          state.episodes[idx] = updated;
+        }
+        if (updated.render_status === 'completed') {
+          state.renderingEpisode = false;
+          showProjectToast('✨ Episode Render Complete!', `Episode ${updated.number} final video is ready!`);
+          break;
+        } else if (updated.render_status === 'failed') {
+          state.renderingEpisode = false;
+          showProjectToast('Render Failed', `Episode ${updated.number} render failed.`);
+          break;
+        }
+      }
+    } catch {
+      // transient poll error
+    }
+  }
+  state.renderingEpisode = false;
 }
 
 export function toggleContinuity(): void {

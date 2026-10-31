@@ -11,6 +11,7 @@
     createTake,
     setTakeDuration,
     setTakeRes,
+    setTakeAspectRatio,
     setTakeQuality,
     setTakeModel,
     setTakeQuant,
@@ -50,11 +51,21 @@
     { label: '6.0s (9 chunks)', value: '6.0s' },
     { label: '8.0s (12 chunks / full speech)', value: '8.0s' },
   ];
-  const resolutions = [
-    { label: '360p (Fast / Draft)', value: '360p' },
-    { label: '720p (HD 1280x720)', value: '720p' },
-    { label: '1080p (FHD 1920x1080)', value: '1080p' },
+  const landscapeResolutions = [
+    { label: '360p Draft (640x384)', value: '360p' },
+    { label: '480p SD (960x544)', value: '480p' },
+    { label: '720p HD (1280x704)', value: '720p' },
+    { label: '1080p FHD (1920x1088)', value: '1080p' },
   ];
+  const portraitResolutions = [
+    { label: '360p Draft (384x640)', value: '360p_portrait' },
+    { label: '480p SD (544x960)', value: '480p_portrait' },
+    { label: '720p HD (704x1280)', value: '720p_portrait' },
+    { label: '1080p FHD (1088x1920)', value: '1080p_portrait' },
+  ];
+  const activeResolutions = $derived(
+    projectState.takeGenSettings.aspectRatio === 'portrait' ? portraitResolutions : landscapeResolutions
+  );
   interface InstalledModelOption {
     id: string;
     name: string;
@@ -315,7 +326,7 @@
   function handleQuickPreview() {
     createTake({
       duration: projectState.takeGenSettings.duration,
-      res: '360p',
+      res: projectState.takeGenSettings.aspectRatio === 'portrait' ? '360p_portrait' : '360p',
       quality: 'preview',
       modelId: projectState.takeGenSettings.modelId,
       quant: projectState.takeGenSettings.quant,
@@ -582,6 +593,26 @@
                 </button>
               </div>
 
+              <!-- Aspect Ratio Toggle (Landscape 16:9 vs Portrait 9:16) -->
+              <div class="quality-toggle-pill aspect-toggle-pill">
+                <button
+                  type="button"
+                  class="pill-btn {projectState.takeGenSettings.aspectRatio !== 'portrait' ? 'active' : ''}"
+                  onclick={() => setTakeAspectRatio("landscape")}
+                  title="Landscape (16:9 Cinema / Desktop)"
+                >
+                  🖥️ 16:9
+                </button>
+                <button
+                  type="button"
+                  class="pill-btn {projectState.takeGenSettings.aspectRatio === 'portrait' ? 'active' : ''}"
+                  onclick={() => setTakeAspectRatio("portrait")}
+                  title="Portrait (9:16 Mobile / Shorts / TikTok)"
+                >
+                  📱 9:16
+                </button>
+              </div>
+
               <!-- Resolution Selector -->
               <div class="toolbar-dropdown-wrap">
                 <select
@@ -590,8 +621,8 @@
                   onchange={(e) => setTakeRes((e.currentTarget as HTMLSelectElement).value)}
                   title="Resolution"
                 >
-                  {#each resolutions as r (r.value)}
-                    <option value={r.value}>{r.value}</option>
+                  {#each activeResolutions as r (r.value)}
+                    <option value={r.value}>{r.label}</option>
                   {/each}
                 </select>
               </div>

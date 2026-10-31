@@ -1,7 +1,7 @@
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::resolve_claims;
 use crate::error::{ApiError, Result};
@@ -650,6 +650,115 @@ pub async fn delete_episode(
     } else {
         Err(ApiError::NotFound)
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenderEpisodeRequest {
+    #[serde(default)]
+    pub transition: Option<String>,
+    #[serde(default)]
+    pub scene_takes: Option<std::collections::HashMap<String, String>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RenderEpisodeResponse {
+    pub job_id: String,
+    pub status: String,
+    pub scenes_count: usize,
+}
+
+pub async fn render_episode(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(dto): Json<RenderEpisodeRequest>,
+) -> Result<Json<RenderEpisodeResponse>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_episode(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can render this episode".to_string(),
+        ));
+    }
+    let mut episode = state
+        .repo
+        .get_episode(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    // Fetch all scenes in this episode
+    let mut scenes = state
+        .repo
+        .list_scenes(&claims.tenant_id, Some(&id))
+        .await?;
+    scenes.sort_by_key(|s| s.number);
+
+    if scenes.is_empty() {
+        return Err(ApiError::BadRequest("Episode has no scenes to render".to_string()));
+    }
+
+    // Collect promoted takes or latest completed take for each scene
+    let mut render_scenes = Vec::new();
+    for s in &scenes {
+        let takes = state.repo.list_takes(&claims.tenant_id, Some(&s.id)).await?;
+        // Priority 1: explicitly requested promoted take ID
+        let explicit_take_id = dto.scene_takes.as_ref().and_then(|m| m.get(&s.id));
+        let chosen_take = if let Some(req_take_id) = explicit_take_id {
+            takes.iter().find(|t| t.id == *req_take_id && t.image.is_some())
+                .or_else(|| takes.iter().rev().find(|t| t.image.is_some() && t.status == crate::models::TakeStatus::Completed))
+                .or_else(|| takes.iter().rev().find(|t| t.image.is_some()))
+        } else {
+            takes.iter().rev().find(|t| t.image.is_some() && t.status == crate::models::TakeStatus::Completed)
+                .or_else(|| takes.iter().rev().find(|t| t.image.is_some()))
+        };
+
+        if let Some(t) = chosen_take {
+            if let Some(ref asset) = t.image {
+                render_scenes.push(serde_json::json!({
+                    "scene_id": s.id,
+                    "scene_number": s.number,
+                    "scene_name": s.name,
+                    "take_id": t.id,
+                    "asset_filename": asset,
+                }));
+            }
+        }
+    }
+
+    if render_scenes.is_empty() {
+        return Err(ApiError::BadRequest("No completed scene takes with video assets found in this episode".to_string()));
+    }
+
+    let runner_id = runner::resolve_target_runner_for_model(&*state.repo, &claims.tenant_id, &claims.uid, None).await?;
+
+    let payload = serde_json::json!({
+        "episode_id": episode.id,
+        "episode_number": episode.number,
+        "episode_name": episode.name,
+        "scenes": render_scenes,
+        "transition": dto.transition.unwrap_or_else(|| "cut".to_string()),
+    });
+
+    let mut job = crate::models::Job::new(
+        &claims.tenant_id,
+        &runner_id,
+        "render_episode",
+        payload,
+        None,
+        state.config.job_max_attempts,
+    );
+    job.owner_uid = Some(claims.uid.clone());
+    state.repo.create_job(&job).await?;
+
+    episode.render_job_id = Some(job.id.clone());
+    episode.render_status = Some("queued".to_string());
+    episode.updated_at = chrono::Utc::now();
+    let _ = state.repo.update_episode(&episode).await;
+
+    Ok(Json(RenderEpisodeResponse {
+        job_id: job.id,
+        status: "queued".to_string(),
+        scenes_count: scenes.len(),
+    }))
 }
 
 // ---- scenes (parent episode must exist in the authenticated tenant) ----

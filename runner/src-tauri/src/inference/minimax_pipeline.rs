@@ -418,8 +418,8 @@ pub fn generate_minimax_h3_video_chained_with_options(
     }
     let t_total = Instant::now();
     // Align width and height to multiples of 32 (so lat_w = width/16 and lat_h = height/16 are even for 2x2 patchification)
-    let width = ((width.max(704) + 31) / 32) * 32;
-    let height = ((height.max(480) + 31) / 32) * 32;
+    let width = ((width.max(192) + 31) / 32) * 32;
+    let height = ((height.max(192) + 31) / 32) * 32;
     let total_frames = 1 + 16 * num_chunks;
     let effective_duration = total_frames as f64 / 24.0;
 

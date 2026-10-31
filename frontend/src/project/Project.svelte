@@ -9,6 +9,7 @@
   import PendingView from './PendingView.svelte';
   import TakesView from './TakesView.svelte';
   import SceneModal from './SceneModal.svelte';
+  import SequencePreviewModal from './SequencePreviewModal.svelte';
   import Toast from './Toast.svelte';
   import Footer from '$lib/components/Footer.svelte';
   import { initProject, state } from './state.svelte.ts';
@@ -56,4 +57,5 @@
   {/if}
 </div>
 <SceneModal />
+<SequencePreviewModal />
 <Toast />

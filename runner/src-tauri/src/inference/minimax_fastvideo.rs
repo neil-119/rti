@@ -355,8 +355,8 @@ impl MiniMaxFastVideoPipeline {
             return Err(InferenceError::ExecutionLocked);
         }
 
-        let raw_width = req.width.unwrap_or(960).clamp(640, 1920);
-        let raw_height = req.height.unwrap_or(544).clamp(360, 1080);
+        let raw_width = req.width.unwrap_or(960).clamp(192, 1920);
+        let raw_height = req.height.unwrap_or(544).clamp(192, 1920);
         let width = ((raw_width + 31) / 32) * 32;
         let height = ((raw_height + 31) / 32) * 32;
         let steps = req.steps.unwrap_or(self.config.default_steps).clamp(4, 16);

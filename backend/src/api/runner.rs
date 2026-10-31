@@ -446,6 +446,25 @@ async fn handle_runner_message(
                 }
             }
         }
+
+        if let Some(episode_id) = message.payload.get("episode_id").and_then(|v| v.as_str()) {
+            if let Ok(Some(mut episode)) = state.repo.get_episode(tenant_id, episode_id).await {
+                if episode.render_job_id.as_deref() == Some(job_id) {
+                    if is_complete {
+                        episode.render_status = Some("completed".to_string());
+                        if let Some(asset_id) =
+                            message.payload.get("asset_id").and_then(|v| v.as_str())
+                        {
+                            episode.render_asset_id = Some(asset_id.to_string());
+                        }
+                    } else {
+                        episode.render_status = Some("failed".to_string());
+                    }
+                    episode.updated_at = chrono::Utc::now();
+                    let _ = state.repo.update_episode(&episode).await;
+                }
+            }
+        }
     }
 }
 

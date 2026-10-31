@@ -207,7 +207,7 @@ impl Wan2_1Pipeline {
         }
 
         let raw_width = req.width.unwrap_or(640).clamp(64, 1920);
-        let raw_height = req.height.unwrap_or(360).clamp(64, 1080);
+        let raw_height = req.height.unwrap_or(360).clamp(64, 1920);
         let width = (raw_width / 2) * 2;
         let height = (raw_height / 2) * 2;
         let num_frames = req.num_frames.unwrap_or(24).clamp(1, 240);

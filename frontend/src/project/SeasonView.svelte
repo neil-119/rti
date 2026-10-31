@@ -2,7 +2,7 @@
   import Icon from "$lib/components/Icon.svelte";
   import Tabs from "./Tabs.svelte";
   import ModelPicker from "./ModelPicker.svelte";
-  import { state, createEpisode, createSeason, setState, prototype } from "./state.svelte.ts";
+  import { state, createEpisode, createSeason, setState, prototype, triggerRenderEpisode, openSequencePlayer } from "./state.svelte.ts";
   import { showProjectToast } from "./toasts.svelte.ts";
 </script>
 
@@ -11,9 +11,23 @@
     <h1>{state.seasons[0]?.name || "Season 1"}</h1>
     <p>Organize episodes to build your story, one chapter at a time.</p>
   </div>
-  <button class="button primary small" onclick={createSeason}>
-    <Icon name="plus" size={15} /> Create Season
-  </button>
+  <div style="display:flex; gap:8px;">
+    {#if state.episodes.length > 0}
+      <button class="button secondary small" onclick={openSequencePlayer} title="Live playback of all scenes">
+        <Icon name="clapper" size={14} /> Preview Sequence
+      </button>
+      <button class="button primary small" onclick={triggerRenderEpisode} disabled={state.renderingEpisode} title="Stitch all scene takes into final episode video">
+        {#if state.renderingEpisode}
+          ⏳ Rendering Episode...
+        {:else}
+          🎬 Final Render Episode
+        {/if}
+      </button>
+    {/if}
+    <button class="button secondary small" onclick={createSeason}>
+      <Icon name="plus" size={15} /> Create Season
+    </button>
+  </div>
 </div>
 <Tabs active="seasons" />
 
@@ -82,6 +96,20 @@
           <div>
             <h3>{ep.name || `Episode ${ep.number}`}</h3>
             <p>{state.scenes.length} {state.scenes.length === 1 ? "scene" : "scenes"} planned</p>
+            {#if ep.render_status === 'completed' && ep.render_asset_id}
+              <div style="margin-top: 6px; display: flex; align-items: center; gap: 8px;">
+                <span style="font-size: 11px; color: #10b981; font-weight: 700;">✨ FINAL RENDER READY</span>
+                <a
+                  href={`/assets/${ep.render_asset_id}`}
+                  download={ep.render_asset_id}
+                  class="button primary small"
+                  style="padding: 2px 8px; font-size: 11px; text-decoration: none;"
+                  onclick={(e) => e.stopPropagation()}
+                >
+                  ⬇ Download Final Cut
+                </a>
+              </div>
+            {/if}
           </div>
           <button class="button secondary small" onclick={(e) => { e.stopPropagation(); setState("pending"); }}>
             Open Scenes

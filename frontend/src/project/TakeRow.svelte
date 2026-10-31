@@ -73,6 +73,9 @@
     e.stopPropagation();
     closeMenu();
     projectState.promotedTake = take.id;
+    if (take.scene_id) {
+      projectState.promotedTakesByScene[take.scene_id] = take.id;
+    }
     showProjectToast('Take Promoted', `Take ${take.take_number ?? take.id} is now the scene's promoted take.`);
   }
 
