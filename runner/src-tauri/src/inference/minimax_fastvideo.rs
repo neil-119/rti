@@ -499,8 +499,18 @@ impl MiniMaxFastVideoPipeline {
             }
         }
 
-        let sigmas = build_fastvideo_flow_matching_sigmas(steps, 12.0);
-        println!("[FastVideo FastH3] Executing 8-Step Distilled Inference Pipeline on RTX 5090...");
+        let has_distilled_checkpoint = m_dir
+            .join("fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors")
+            .exists()
+            || m_dir
+                .join("minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors")
+                .exists();
+        let custom_sigmas = if has_distilled_checkpoint {
+            Some(build_fastvideo_flow_matching_sigmas(steps, 12.0))
+        } else {
+            None
+        };
+        println!("[FastVideo FastH3] Executing Inference Pipeline on RTX 5090 (distilled_ckpt={})...", has_distilled_checkpoint);
         let cb_ref = req.progress_callback.as_ref().map(|f| &**f as &dyn Fn(ProgressUpdate));
 
         crate::inference::minimax_pipeline::generate_minimax_h3_video_chained_with_options(
@@ -513,7 +523,7 @@ impl MiniMaxFastVideoPipeline {
             duration,
             enable_audio,
             0, // CUDA device 0
-            Some(sigmas),
+            custom_sigmas,
             cb_ref,
             resolved_ref_audio.as_deref(),
             Some(&resolved_ref_images),

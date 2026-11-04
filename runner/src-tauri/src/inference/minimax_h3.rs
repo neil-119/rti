@@ -1822,6 +1822,7 @@ impl ModelEngine for MiniMaxH3Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn test_config_validation() {
@@ -1915,15 +1916,19 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires RTX 5090 and MiniMax H3 neural weights"]
     fn test_generate_to_file_locked_and_unlocked() {
-        let temp_dir = std::env::temp_dir().join(format!("test_gen_{}", uuid::Uuid::new_v4()));
+        let models_dir = PathBuf::from(r"C:\repos\rti\models\minimax-h3");
+        let out_dir = PathBuf::from(r"C:\repos\rti\sample_output");
+        std::fs::create_dir_all(&out_dir).expect("Create sample_output dir");
+
         let manifest = ModelManifest {
             model_id: "minimax-h3".into(),
-            directory: temp_dir.clone(),
+            directory: models_dir.clone(),
             safetensor_files: vec![],
             total_bytes: 0,
             available_quants: vec![],
-            active_quant: None,
+            active_quant: Some("int8".to_string()),
             is_valid: true,
         };
 
@@ -1936,28 +1941,57 @@ mod tests {
         .unwrap();
 
         let req = GenerationRequest {
-            prompt: "Test prompt".into(),
+            prompt: "Cartoon 90s anime style, Donald Trump in colourful anime aesthetic standing boldly on a Pokémon battle stadium pitch, winding up and throwing a Pokéball forward with determination shouting 'I choose you! Go!', the Pokéball bursts open in mid-air with a dramatic flash of electric lightning and energy sparks, an energetic anime Pikachu leaps out and lands dynamically on the stadium grass yelling 'Pikachu!', roaring stadium floodlights and cheering anime crowd, expressive anime cel animation, fluid motion".into(),
             negative_prompt: None,
             seed: None,
-            num_frames: Some(24),
-            width: Some(320),
-            height: Some(240),
-            steps: Some(5),
+            num_frames: Some(192),
+            width: Some(704),
+            height: Some(480),
+            steps: Some(4),
+            duration: Some(8.0),
             guidance_scale: None,
+            reference_frames: vec![r"C:\repos\rti\sample_output\trump_cartoon_pokemon_ref.png".into()],
+            reference_audio: Some(r"C:\repos\rti\sample_output\trump_pokemon_8s_audio.wav".into()),
+            audio: Some(true),
+            lip_sync: Some(true),
             ..Default::default()
         };
 
-        // When locked, file generation is rejected
-        let res_locked = pipeline.generate_to_file(&req, &temp_dir);
+        // 1. When locked, file generation is rejected
+        assert!(pipeline.is_locked());
+        let res_locked = pipeline.generate_to_file(&req, &out_dir);
         assert!(matches!(res_locked.unwrap_err(), InferenceError::ExecutionLocked));
+        println!(">>> Verified: locked pipeline correctly rejects generation with ExecutionLocked");
 
-        // When unlocked, video file is generated successfully
+        // 2. When unlocked, run full 8-second generation via chained options
         pipeline.unlock();
-        let res_unlocked = pipeline.generate_to_file(&req, &temp_dir).unwrap();
-        let generated_file = temp_dir.join(&res_unlocked.asset_filename);
-        assert!(generated_file.exists());
-        assert!(std::fs::metadata(&generated_file).unwrap().len() > 0);
+        assert!(!pipeline.is_locked());
+        println!(">>> Pipeline unlocked. Executing 8-second Trump Pokemon generation on RTX 5090...");
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let output_mp4 = out_dir.join("trump_pokeball_extreme_8s_cartoon.mp4");
+        let ref_img = PathBuf::from(r"C:\repos\rti\sample_output\trump_cartoon_pokemon_ref.png");
+        let ref_audio = PathBuf::from(r"C:\repos\rti\sample_output\trump_pokemon_8s_audio.wav");
+
+        let res = crate::inference::minimax_pipeline::generate_minimax_h3_video_chained_with_options(
+            &req.prompt,
+            &models_dir,
+            &output_mp4,
+            704,
+            480,
+            4,
+            8.0,
+            true,
+            0,
+            None,
+            None,
+            Some(&ref_audio),
+            Some(&[ref_img]),
+            None,
+        ).expect("Generation failed");
+
+        assert!(res.exists());
+        let size = std::fs::metadata(&res).unwrap().len();
+        assert!(size > 0, "Video file is empty");
+        println!(">>> Test complete! Canonical output at {:?} ({} bytes)", res, size);
     }
 }

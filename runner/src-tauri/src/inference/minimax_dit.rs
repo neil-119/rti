@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use candle_core::{DType, Device, Result as CandleResult, Tensor};
 
-use crate::inference::hadamard::{build_hadamard_matrix, int8_convrot_linear};
+use crate::inference::hadamard::{build_hadamard_matrix, rotate_activation};
 use crate::inference::safetensors_loader::SafeTensorsFile;
 
 const FRAME_PER_TOKEN: [f64; 5] = [1.0, 4.0, 4.0, 4.0, 4.0];
@@ -98,7 +98,8 @@ fn video_t_grid(vt: usize, origin: f64) -> Vec<f64> {
     let mut cumsum = 0.0;
     for k in 0..vt {
         grid.push(origin + cumsum);
-        let span = FRAME_RESCALE * FRAME_PER_TOKEN[k % 5];
+        let frames_for_token = if k == 0 { FRAME_PER_TOKEN[0] } else { FRAME_PER_TOKEN[1] };
+        let span = FRAME_RESCALE * frames_for_token;
         cumsum += span;
     }
     grid
@@ -169,6 +170,39 @@ pub fn build_position_ids(
     device: &Device,
 ) -> CandleResult<Tensor> {
     build_position_ids_with_offset(s_text, audio_t, target_audio_w, vt, h_lat, w_lat, 0.0, device)
+}
+
+/// Query-blocked scaled dot-product attention.
+/// `q_scaled`: [1, H, S, D] (already multiplied by 1/sqrt(D)), `k_trans`: [1, H, D, S], `v`: [1, H, S, D].
+/// Softmax is accumulated in FP32 per query block so peak memory is O(H * q_block * S) instead of O(H * S^2).
+fn blocked_attention(
+    q_scaled: &Tensor,
+    k_trans: &Tensor,
+    v: &Tensor,
+    heads: usize,
+    total_seq: usize,
+    dtype: DType,
+) -> CandleResult<Tensor> {
+    const SCORE_BUDGET_BYTES: usize = 1 << 30; // ~1 GiB of FP32 scores per block
+    let q_block = (SCORE_BUDGET_BYTES / (heads * total_seq.max(1) * 4)).clamp(64, total_seq.max(64));
+    if q_block >= total_seq {
+        let scores = q_scaled.matmul(k_trans)?.to_dtype(DType::F32)?;
+        let attn_w = candle_nn::ops::softmax_last_dim(&scores)?.to_dtype(dtype)?;
+        return attn_w.matmul(v);
+    }
+    let mut outs = Vec::with_capacity(total_seq.div_ceil(q_block));
+    let mut start = 0usize;
+    while start < total_seq {
+        let len = q_block.min(total_seq - start);
+        let q_blk = q_scaled.narrow(2, start, len)?.contiguous()?;
+        let scores = q_blk.matmul(k_trans)?.to_dtype(DType::F32)?; // [1, H, len, S]
+        let attn_w = candle_nn::ops::softmax_last_dim(&scores)?.to_dtype(dtype)?;
+        drop(scores);
+        outs.push(attn_w.matmul(v)?); // [1, H, len, D]
+        start += len;
+    }
+    let refs: Vec<&Tensor> = outs.iter().collect();
+    Tensor::cat(&refs, 2)
 }
 
 /// Generates RoPE cosine and sine tables in FP32 before casting to `dtype`
@@ -287,22 +321,52 @@ pub struct TokenRefinerBlockWeights {
     pub fc2_w: Tensor,
 }
 
-/// MiniMax DiT Block INT8 ConvRot weights
+/// INT8 ConvRot linear weight kept resident on the GPU as raw two's-complement bytes (`U8 [out, in]`)
+/// with its per-output-channel FP32 scale (`[1, out]`).
+///
+/// The 50-block DiT holds ~19.3B quantized parameters: ~19.3 GB as INT8 but ~38.5 GB as BF16, which
+/// exceeds a 32 GB RTX 5090 and forces the driver to page weights over PCIe on every step. Keeping the
+/// weights INT8-resident and dequantizing one matrix at a time keeps the whole model in VRAM.
+pub struct Int8Linear {
+    pub w_u8: Tensor,
+    pub scale_row: Tensor,
+}
+
+impl Int8Linear {
+    fn load(sf: &SafeTensorsFile, w_key: &str, s_key: &str, device: &Device) -> CandleResult<Self> {
+        let w_u8 = sf.load_raw_u8(w_key, device)?;
+        let out_features = w_u8.dim(0)?;
+        let scale_row = sf.load_tensor(s_key, device, DType::F32)?.reshape((1, out_features))?;
+        Ok(Self { w_u8, scale_row })
+    }
+
+    /// Computes `x @ (W_int8 * scale)^T` for 2D `x: [N, in]`.
+    /// The integer weights are converted to BF16 exactly (|w| <= 128 is representable), the matmul runs
+    /// on integer-valued BF16 weights, and the per-output-channel scale is applied to the FP32 output.
+    pub fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
+        let dtype = x.dtype();
+        let w = self.w_u8.to_dtype(dtype)?;
+        let is_neg = self.w_u8.ge(128u8)?;
+        let w_signed = is_neg.where_cond(&w.affine(1.0, -256.0)?, &w)?;
+        drop(w);
+        let out = x.matmul(&w_signed.t()?)?;
+        drop(w_signed);
+        out.to_dtype(DType::F32)?.broadcast_mul(&self.scale_row)?.to_dtype(dtype)
+    }
+}
+
+/// MiniMax DiT Block weights (attention/MLP projections INT8-resident, dequantized per use)
 pub struct MiniMaxDiTBlockWeights {
-    pub adaln_w: Tensor,
+    pub adaln_wt: Tensor,
     pub adaln_b: Tensor,
     pub norm1_w: Tensor,
     pub norm2_w: Tensor,
     pub q_norm_w: Tensor,
     pub k_norm_w: Tensor,
-    pub qkv_w: Tensor,
-    pub qkv_s: Tensor,
-    pub out_w: Tensor,
-    pub out_s: Tensor,
-    pub fc1_w: Tensor,
-    pub fc1_s: Tensor,
-    pub fc2_w: Tensor,
-    pub fc2_s: Tensor,
+    pub qkv: Int8Linear,
+    pub out: Int8Linear,
+    pub fc1: Int8Linear,
+    pub fc2: Int8Linear,
 }
 
 /// Complete MiniMax DiT Model in Rust Candle
@@ -372,25 +436,28 @@ impl MiniMaxDiT {
             });
         }
 
-        println!("[RTI Pure Rust DiT] Loading 50 Transformer blocks (INT8 ConvRot)...");
+        println!("[RTI Pure Rust DiT] Loading 50 Transformer blocks with INT8-resident ConvRot weights (dequantized per use)...");
         let mut blocks = Vec::with_capacity(50);
         for i in 0..50 {
             let p = format!("blocks.{}.", i);
+            let load_int8 = |name: &str| -> CandleResult<Int8Linear> {
+                Int8Linear::load(&sf, &format!("{}{}.weight", p, name), &format!("{}{}.weight_scale", p, name), device)
+            };
+            let adaln_w = sf.load_tensor(&format!("{}adaln_proj.linear.weight", p), device, DType::F32)?;
+            let adaln_wt = adaln_w.t()?.contiguous()?;
+            drop(adaln_w);
+
             blocks.push(MiniMaxDiTBlockWeights {
-                adaln_w: sf.load_tensor(&format!("{}adaln_proj.linear.weight", p), device, DType::F32)?,
+                adaln_wt,
                 adaln_b: sf.load_tensor(&format!("{}adaln_proj.linear.bias", p), device, DType::F32)?,
                 norm1_w: sf.load_tensor(&format!("{}norm1.weight", p), device, dtype)?,
                 norm2_w: sf.load_tensor(&format!("{}norm2.weight", p), device, dtype)?,
                 q_norm_w: sf.load_tensor(&format!("{}attn.q_norm.weight", p), device, dtype)?,
                 k_norm_w: sf.load_tensor(&format!("{}attn.k_norm.weight", p), device, dtype)?,
-                qkv_w: sf.load_tensor(&format!("{}attn.qkv_proj.weight", p), device, dtype)?,
-                qkv_s: sf.load_tensor(&format!("{}attn.qkv_proj.weight_scale", p), device, DType::F32)?,
-                out_w: sf.load_tensor(&format!("{}attn.out_proj.weight", p), device, dtype)?,
-                out_s: sf.load_tensor(&format!("{}attn.out_proj.weight_scale", p), device, DType::F32)?,
-                fc1_w: sf.load_tensor(&format!("{}mlp.fc1.weight", p), device, dtype)?,
-                fc1_s: sf.load_tensor(&format!("{}mlp.fc1.weight_scale", p), device, DType::F32)?,
-                fc2_w: sf.load_tensor(&format!("{}mlp.fc2.weight", p), device, dtype)?,
-                fc2_s: sf.load_tensor(&format!("{}mlp.fc2.weight_scale", p), device, DType::F32)?,
+                qkv: load_int8("attn.qkv_proj")?,
+                out: load_int8("attn.out_proj")?,
+                fc1: load_int8("mlp.fc1")?,
+                fc2: load_int8("mlp.fc2")?,
             });
         }
 
@@ -486,6 +553,29 @@ impl MiniMaxDiT {
         time_offset: f64,
         device: &Device,
     ) -> CandleResult<(Tensor, Tensor)> {
+        self.forward_step_with_audio_sigma(
+            video_latents,
+            audio_latents,
+            sigma_val,
+            None,
+            refined_text,
+            time_offset,
+            device,
+        )
+    }
+
+    /// Executes one flow-matching forward denoising step with explicit audio sigma override
+    /// (used for reference speech lip-sync conditioning where audio tokens are near-clean).
+    pub fn forward_step_with_audio_sigma(
+        &self,
+        video_latents: &Tensor,
+        audio_latents: &Tensor,
+        sigma_val: f64,
+        audio_sigma_override: Option<f64>,
+        refined_text: &Tensor,
+        time_offset: f64,
+        device: &Device,
+    ) -> CandleResult<(Tensor, Tensor)> {
         let dtype = video_latents.dtype();
         let dims = video_latents.dims();
         let (_b, _c, t_lat, h_lat, w_lat) = (dims[0], dims[1], dims[2], dims[3], dims[4]);
@@ -526,7 +616,10 @@ impl MiniMaxDiT {
         let shift_a = 3.0f64;
         let sigma_v = sigma_val.max(1e-6);
         let t_v = 1.0 - sigma_v;
-        let t_a = 1.0 - time_shift_sigma(sigma_v, shift_v, shift_a);
+        let sigma_a = audio_sigma_override
+            .unwrap_or_else(|| time_shift_sigma(sigma_v, shift_v, shift_a))
+            .clamp(0.0, 1.0);
+        let t_a = 1.0 - sigma_a;
 
         let unique_t = if (t_v - t_a).abs() < 1e-6 {
             vec![t_v]
@@ -568,9 +661,8 @@ impl MiniMaxDiT {
 
         for block in &self.blocks {
             let m = t_emb_all.dim(0)?;
-            let adaln_wt = block.adaln_w.t()?.contiguous()?;
             let adaln_out = t_emb_all
-                .matmul(&adaln_wt)?
+                .matmul(&block.adaln_wt)?
                 .broadcast_add(&block.adaln_b)?
                 .reshape((m * 3, 6, 5376))?
                 .to_dtype(dtype)?;
@@ -594,8 +686,9 @@ impl MiniMaxDiT {
             }
             let h_mod = Tensor::cat(&h_mod_vec.iter().collect::<Vec<_>>(), 0)?;
 
-            // QKV projection
-            let qkv = int8_convrot_linear(&h_mod, &block.qkv_w, &block.qkv_s, None, Some(&self.h_256), 256)?;
+            // QKV projection via Hadamard rotation + pre-dequantized BF16 matmul
+            let qkv_rot = rotate_activation(&h_mod, &self.h_256, 256)?;
+            let qkv = block.qkv.forward(&qkv_rot)?;
             let q_raw = qkv.narrow(1, 0, heads * head_dim)?;
             let k_raw = qkv.narrow(1, heads * head_dim, heads * head_dim)?;
             let v_raw = qkv.narrow(1, 2 * heads * head_dim, heads * head_dim)?;
@@ -607,15 +700,16 @@ impl MiniMaxDiT {
             let k_t = k_rot.transpose(0, 1)?.contiguous()?.unsqueeze(0)?; // [1, 56, S, 128]
             let v_t = v.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;     // [1, 56, S, 128]
 
-            // Scaled dot-product attention with FP32 softmax accumulation to prevent BF16 sum stagnation over 1700+ tokens
+            // Scaled dot-product attention with FP32 softmax accumulation to prevent BF16 sum stagnation.
+            // Queries are processed in blocks so the [56, q_block, S] FP32 score buffer stays bounded
+            // (~1 GiB) for long multi-second windows instead of materializing the full [56, S, S] matrix.
             let q_scaled = (q_t * scale)?.contiguous()?;
             let k_trans = k_t.transpose(2, 3)?.contiguous()?;
-            let scores = q_scaled.matmul(&k_trans)?.to_dtype(DType::F32)?; // [1, 56, S, S]
-            let attn_w = candle_nn::ops::softmax_last_dim(&scores)?.to_dtype(dtype)?;
-            let attn_out = attn_w.matmul(&v_t)?; // [1, 56, S, 128]
+            let attn_out = blocked_attention(&q_scaled, &k_trans, &v_t, heads, total_seq, dtype)?; // [1, 56, S, 128]
             let attn_flat = attn_out.squeeze(0)?.transpose(0, 1)?.contiguous()?.reshape((total_seq, heads * head_dim))?;
 
-            let attn_proj = int8_convrot_linear(&attn_flat, &block.out_w, &block.out_s, None, Some(&self.h_256), 256)?;
+            let attn_rot = rotate_activation(&attn_flat, &self.h_256, 256)?;
+            let attn_proj = block.out.forward(&attn_rot)?;
 
             let mut h_attn_vec = Vec::with_capacity(mod_segments.len());
             for &(start, end, row) in &mod_segments {
@@ -639,14 +733,16 @@ impl MiniMaxDiT {
             }
             let h_mlp_mod = Tensor::cat(&h_mlp_vec.iter().collect::<Vec<_>>(), 0)?;
 
-            let fc1_out = int8_convrot_linear(&h_mlp_mod, &block.fc1_w, &block.fc1_s, None, Some(&self.h_256), 256)?;
+            let fc1_rot = rotate_activation(&h_mlp_mod, &self.h_256, 256)?;
+            let fc1_out = block.fc1.forward(&fc1_rot)?;
             let fc1_features = fc1_out.dim(1)?;
             let inner_dim = fc1_features / 2;
             let gate = fc1_out.narrow(1, 0, inner_dim)?;
             let up = fc1_out.narrow(1, inner_dim, inner_dim)?;
             let mlp_act = (silu(&gate)? * up)?;
 
-            let mlp_out = int8_convrot_linear(&mlp_act, &block.fc2_w, &block.fc2_s, None, Some(&self.h_256), 256)?;
+            let fc2_rot = rotate_activation(&mlp_act, &self.h_256, 256)?;
+            let mlp_out = block.fc2.forward(&fc2_rot)?;
 
             let mut h_final_vec = Vec::with_capacity(mod_segments.len());
             for &(start, end, row) in &mod_segments {

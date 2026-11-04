@@ -476,7 +476,9 @@ impl PreBlock {
         let (b_sz, t_len, _hidden) = (x_btc.dim(0)?, x_btc.dim(1)?, x_btc.dim(2)?);
 
         let qkv = x_btc
+            .reshape((b_sz * t_len, 2048))?
             .matmul(&self.qkv_w.t()?.contiguous()?)?
+            .reshape((b_sz, t_len, 6144))?
             .broadcast_add(&self.qkv_bias.reshape((1, 1, 6144))?)?;
 
         let q = qkv.narrow(2, 0, 2048)?;

@@ -48,6 +48,20 @@ impl SafeTensorsFile {
         }
     }
 
+    /// Loads an INT8/U8 tensor onto `device` as raw `U8` bytes without any float conversion.
+    /// For INT8 tensors the bytes hold two's-complement values (`b >= 128` means `b - 256`).
+    pub fn load_raw_u8(&self, name: &str, device: &Device) -> CandleResult<Tensor> {
+        let view = self.tensors.tensor(name)
+            .map_err(|e| candle_core::Error::Msg(format!("Tensor '{}' not found: {}", name, e)))?;
+        match view.dtype() {
+            safetensors::Dtype::I8 | safetensors::Dtype::U8 => Tensor::from_slice(view.data(), view.shape(), device),
+            other => Err(candle_core::Error::Msg(format!(
+                "Tensor '{}' has dtype {:?}; expected I8 or U8 for raw byte loading",
+                name, other
+            ))),
+        }
+    }
+
     /// Loads a tensor onto `device` with the desired `target_dtype`.
     /// Handles INT8 (signed 8-bit integers) by streaming raw bytes into a GPU U8 tensor
     /// and executing the parallel two's-complement signed float transform on CUDA.
