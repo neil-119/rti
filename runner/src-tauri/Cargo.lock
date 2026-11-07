@@ -4676,6 +4676,7 @@ dependencies = [
  "url",
  "uuid",
  "webrtc",
+ "winreg",
  "wiremock",
 ]
 

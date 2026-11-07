@@ -162,6 +162,10 @@
       {#if take.speed && take.speed !== 1.0}
         <span class="modality-tag speed" title="Method 1 Pitch-Preserved Time Stretch ({take.speed}x)">⚡ {take.speed}x Spd</span>
       {/if}
+      {#if take.character_id}
+        {@const char = projectState.characters.find(c => c.id === take.character_id)}
+        <span class="modality-tag char" title="Character identity conditioning">👤 {char ? char.name : 'Character'}</span>
+      {/if}
       {#if take.lip_sync && take.enable_video !== false && (take.enable_speech || take.speech_prompt)}
         <span class="modality-tag lipsync" title="Frame-accurate speech lip sync enabled">👄 Lip-Sync</span>
       {/if}
@@ -426,6 +430,11 @@
     background: linear-gradient(90deg, #38bdf8, #34d399);
     border-radius: 9999px;
     transition: width 0.3s ease;
+  }
+  .modality-tag.char {
+    background: rgba(168, 85, 247, 0.18);
+    border: 1px solid rgba(168, 85, 247, 0.4);
+    color: #e9d5ff;
   }
   @keyframes pulse {
     0%, 100% { opacity: 1; transform: scale(1); }

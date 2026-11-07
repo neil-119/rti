@@ -25,6 +25,65 @@ export interface Take {
   references?: string[];
   first_frame?: string;
   continuation?: boolean;
+  character_id?: string;
+  character_asset_ids?: string[];
+}
+
+export type CharacterAssetKind = 'image' | 'audio' | 'video';
+
+export interface CharacterAsset {
+  id: string;
+  kind: CharacterAssetKind;
+  name: string;
+  url: string;
+  tags: string[];
+  reference_text?: string;
+  is_default?: boolean;
+  created_at?: string;
+}
+
+export interface Character {
+  id: string;
+  tenant_id?: string;
+  project_id?: string;
+  name: string;
+  description?: string;
+  avatar_url?: string;
+  default_prompt_prefix?: string;
+  assets: CharacterAsset[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CharacterCreate {
+  project_id?: string;
+  name: string;
+  description?: string;
+  avatar_url?: string;
+  default_prompt_prefix?: string;
+}
+
+export interface CharacterUpdate {
+  name?: string;
+  description?: string;
+  avatar_url?: string;
+  default_prompt_prefix?: string;
+}
+
+export interface CharacterAssetCreate {
+  kind: CharacterAssetKind;
+  name: string;
+  url: string;
+  tags: string[];
+  reference_text?: string;
+  is_default?: boolean;
+}
+
+export interface CharacterAssetUpdate {
+  name?: string;
+  tags?: string[];
+  reference_text?: string;
+  is_default?: boolean;
 }
 
 export interface LocalAsset {

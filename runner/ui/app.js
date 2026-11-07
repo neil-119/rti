@@ -15,6 +15,90 @@ function formatDate(epochSecs) {
   return new Date(epochSecs * 1000).toLocaleString();
 }
 
+function escapeHtml(str) {
+  if (!str) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
+// Toast Notification System
+function showToast(message, type = "info", title = null) {
+  const container = document.getElementById("toast-container");
+  if (!container) return;
+
+  const toast = document.createElement("div");
+  toast.className = `toast toast-${type}`;
+
+  const iconMap = {
+    success: "✓",
+    error: "✕",
+    info: "ℹ"
+  };
+  const defaultTitleMap = {
+    success: "Success",
+    error: "Notice",
+    info: "Information"
+  };
+
+  const iconEl = document.createElement("span");
+  iconEl.className = "toast-icon";
+  iconEl.textContent = iconMap[type] || "ℹ";
+
+  const bodyEl = document.createElement("div");
+  bodyEl.style.flex = "1";
+
+  const titleEl = document.createElement("strong");
+  titleEl.style.display = "block";
+  titleEl.style.fontSize = "0.78rem";
+  titleEl.style.fontWeight = "700";
+  titleEl.style.marginBottom = "2px";
+  titleEl.textContent = title || defaultTitleMap[type] || "RTI System";
+
+  const msgEl = document.createElement("div");
+  msgEl.style.fontSize = "0.82rem";
+  msgEl.style.wordBreak = "break-word";
+  msgEl.textContent = String(message);
+
+  bodyEl.appendChild(titleEl);
+  bodyEl.appendChild(msgEl);
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.style.background = "none";
+  closeBtn.style.border = "none";
+  closeBtn.style.color = "#94a3b8";
+  closeBtn.style.cursor = "pointer";
+  closeBtn.style.padding = "2px 6px";
+  closeBtn.style.fontSize = "0.9rem";
+  closeBtn.textContent = "✕";
+  closeBtn.onclick = () => {
+    toast.classList.remove("show");
+    setTimeout(() => toast.remove(), 250);
+  };
+
+  toast.appendChild(iconEl);
+  toast.appendChild(bodyEl);
+  toast.appendChild(closeBtn);
+  container.appendChild(toast);
+
+  // Trigger enter animation
+  requestAnimationFrame(() => {
+    toast.classList.add("show");
+  });
+
+  // Auto remove after 5 seconds
+  setTimeout(() => {
+    if (toast.parentElement) {
+      toast.classList.remove("show");
+      setTimeout(() => toast.remove(), 250);
+    }
+  }, 5000);
+}
+
 async function refresh() {
   const detail = document.getElementById("detail");
   if (!invoke) {
@@ -284,9 +368,10 @@ async function deleteAsset(id) {
   }
   try {
     await invoke("delete_asset", { id });
+    showToast(`Asset "${id}" deleted from local enclave.`, "success", "Asset Deleted");
     refreshAssets();
   } catch (err) {
-    alert("Failed to delete asset: " + err);
+    showToast("Failed to delete asset: " + err, "error", "Delete Failed");
   }
 }
 
@@ -336,9 +421,9 @@ document.getElementById("settings-form")?.addEventListener("submit", async (e) =
       await invoke("set_runner_name", { name });
     }
     await invoke("set_auto_unload_models", { enabled: autoUnload });
-    alert("Runner settings saved!");
+    showToast("Runner settings saved successfully!", "success", "Settings Saved");
   } catch (err) {
-    alert("Error saving runner settings: " + err);
+    showToast("Error saving runner settings: " + err, "error", "Settings Error");
   }
 });
 
@@ -403,7 +488,7 @@ assetFileInput?.addEventListener("change", async (e) => {
     allowedExts.some(ext => file.name.toLowerCase().endsWith(ext));
 
   if (!isMedia) {
-    alert("Invalid file format. Only images, videos, and audio files are permitted.");
+    showToast("Invalid file format. Only images, videos, and audio files are permitted.", "error", "Import Error");
     e.target.value = "";
     return;
   }
@@ -412,17 +497,17 @@ assetFileInput?.addEventListener("change", async (e) => {
     // If Tauri provides the path property on the File object, do fast zero-copy disk import
     if (file.path) {
       const res = await invoke("import_asset", { path: file.path });
-      alert(`Imported "${res.id}" (${formatBytes(res.byte_length)}) into enclave.`);
+      showToast(`Imported "${res.id}" (${formatBytes(res.byte_length)}) into enclave.`, "success", "Asset Imported");
     } else {
       // Read array buffer and write directly to enclave
       const buffer = await file.arrayBuffer();
       const bytes = Array.from(new Uint8Array(buffer));
       const res = await invoke("save_asset_bytes", { id: file.name, data: bytes });
-      alert(`Imported "${res.id}" (${formatBytes(res.byte_length)}) into enclave.`);
+      showToast(`Imported "${res.id}" (${formatBytes(res.byte_length)}) into enclave.`, "success", "Asset Imported");
     }
     refreshAssets();
   } catch (err) {
-    alert("Import failed: " + err);
+    showToast("Import failed: " + err, "error", "Import Failed");
   } finally {
     e.target.value = "";
   }
@@ -468,12 +553,19 @@ async function refreshHardware() {
 
   if (specs) {
     cachedSpecs = specs;
+    // Status tab elements
     const gpuEl = document.getElementById("hw-gpu");
     const vramEl = document.getElementById("hw-vram");
     const cpuEl = document.getElementById("hw-cpu");
     const coresEl = document.getElementById("hw-cores");
     const ramEl = document.getElementById("hw-ram");
     const diskEl = document.getElementById("hw-disk");
+
+    // Models tab strip elements
+    const modelsGpu = document.getElementById("models-gpu-label");
+    const modelsVram = document.getElementById("models-vram-label");
+    const modelsRam = document.getElementById("models-ram-label");
+    const modelsDisk = document.getElementById("models-disk-label");
     const autoGpuEl = document.getElementById("auto-gpu-label");
 
     if (gpuEl) gpuEl.textContent = specs.gpu_name;
@@ -482,6 +574,11 @@ async function refreshHardware() {
     if (coresEl) coresEl.textContent = `${specs.cpu_cores} Cores available`;
     if (ramEl) ramEl.textContent = specs.ram_formatted;
     if (diskEl) diskEl.textContent = specs.disk_formatted;
+
+    if (modelsGpu) modelsGpu.textContent = specs.gpu_name;
+    if (modelsVram) modelsVram.textContent = specs.gpu_vram_formatted;
+    if (modelsRam) modelsRam.textContent = specs.ram_formatted;
+    if (modelsDisk) modelsDisk.textContent = specs.disk_formatted;
     if (autoGpuEl) autoGpuEl.textContent = `${specs.gpu_name} (${specs.gpu_vram_formatted})`;
   }
 }
@@ -513,70 +610,164 @@ function renderModelCatalog(catalog) {
 
   container.innerHTML = "";
 
+  const filterLower = activeModalityFilter.toLowerCase();
   const filteredModels = catalog.models.filter(m => {
-    if (activeModalityFilter === "all") return true;
-    return m.modality.toLowerCase() === activeModalityFilter.toLowerCase();
+    if (filterLower === "all") return true;
+    const modLower = (m.modality || "").toLowerCase();
+    if (filterLower === "video") return modLower.includes("video");
+    if (filterLower === "audio") return modLower.includes("audio") || modLower.includes("voice") || modLower.includes("tts") || modLower.includes("speech");
+    if (filterLower === "image") return modLower.includes("image") || modLower.includes("vision");
+    if (filterLower === "text") return modLower.includes("text") || modLower.includes("llm");
+    return modLower.includes(filterLower);
   });
 
   if (filteredModels.length === 0) {
-    container.innerHTML = `<div class="assets-empty" style="padding: 24px;"><p>No models found for modality: ${activeModalityFilter}</p></div>`;
+    container.innerHTML = `<div class="assets-empty" style="padding: 32px; text-align: center;"><p style="color: #94a3b8;">No models found matching category "${activeModalityFilter}".</p></div>`;
     return;
   }
 
   filteredModels.forEach(model => {
     const card = document.createElement("div");
     card.className = "model-card";
-    card.style = "padding: 18px; background: #0c101c; border: 1px solid #232d44; border-radius: 12px;";
+
+    // Modality class
+    let modClass = "video";
+    const modLower = (model.modality || "").toLowerCase();
+    if (modLower.includes("audio") || modLower.includes("voice") || modLower.includes("tts")) modClass = "audio";
+    else if (modLower.includes("image")) modClass = "image";
+    else if (modLower.includes("text")) modClass = "text";
+
+    // Check if entire family is downloaded
+    const allDownloaded = model.quants.length > 0 && model.quants.every(q => q.is_downloaded);
+    const someDownloaded = model.quants.some(q => q.is_downloaded);
 
     const header = document.createElement("div");
-    header.style = "display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 12px;";
+    header.className = "model-header";
     header.innerHTML = `
       <div>
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <h3 style="margin: 0; font-size: 16px; color: #fff;">${model.name}</h3>
-          <span style="font-size: 11px; padding: 2px 7px; border-radius: 6px; font-weight: 700; background: #1e2844; color: #91a9ff;">${model.modality}</span>
+        <div class="model-title-group">
+          <h3 style="margin: 0; font-size: 1.05rem; color: #fff; font-weight: 700;">${escapeHtml(model.name)}</h3>
+          <span class="model-badge ${modClass}">${escapeHtml(model.modality)}</span>
+          ${allDownloaded ? '<span class="badge-compat" style="font-size: 0.68rem;">✓ Fully Installed</span>' : someDownloaded ? '<span style="font-size: 0.68rem; padding: 2px 7px; border-radius: 6px; background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3);">Partially Installed</span>' : ""}
         </div>
-        <span style="font-size: 12px; color: #8da4d8;">By ${model.author}</span>
+        <div style="font-size: 0.76rem; color: #8da4d8; margin-top: 3px;">
+          Published by <strong>${escapeHtml(model.author)}</strong>
+        </div>
       </div>
-      <span style="font-size: 11px; color: #64748b;">${model.quants.length} Quants</span>
+      <span style="font-size: 0.74rem; color: #94a3b8; background: rgba(255,255,255,0.05); padding: 4px 10px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.08);">
+        ${model.quants.length} Safetensors Quant${model.quants.length === 1 ? "" : "s"}
+      </span>
     `;
 
     const desc = document.createElement("p");
-    desc.style = "margin: 0 0 14px 0; font-size: 12px; line-height: 1.45; color: #9aa4be;";
+    desc.style = "margin: 0 0 14px 0; font-size: 0.8rem; line-height: 1.5; color: #94a3b8;";
     desc.textContent = model.description;
 
+    card.appendChild(header);
+    card.appendChild(desc);
+
+    // 1-Click Family Install Bar for multi-part models
+    const supportedFamilies = ["minimax-h3", "wan-2.1", "minimax-h3-fastvideo", "ming-3.0-tts-0.5b", "ltx-video"];
+    if (supportedFamilies.includes(model.id)) {
+      const familyBar = document.createElement("div");
+      familyBar.className = "family-install-bar";
+
+      if (allDownloaded) {
+        familyBar.innerHTML = `
+          <div class="family-install-info">
+            <span style="color: #34d399; font-size: 1rem;">✓</span>
+            <span>All companion quants & weights for <strong>${escapeHtml(model.name)}</strong> are installed and ready for real-time pipeline inference.</span>
+          </div>
+        `;
+      } else {
+        const familyBtn = document.createElement("button");
+        familyBtn.type = "button";
+        familyBtn.className = "btn-family-install";
+        familyBtn.innerHTML = `⚡ 1-Click Install Complete Family`;
+        familyBtn.onclick = () => installModelFamily(model.id, familyBtn);
+
+        familyBar.innerHTML = `
+          <div class="family-install-info">
+            <span style="font-size: 1.1rem;">⚡</span>
+            <div>
+              <strong style="color: #fff; display: block;">1-Click Auto-Calibrated Bundle</strong>
+              <span>Automatically downloads companion VAE, text encoders, and weights calibrated for this GPU.</span>
+            </div>
+          </div>
+        `;
+        familyBar.appendChild(familyBtn);
+      }
+      card.appendChild(familyBar);
+    }
+
+    // Quants Container
     const quantsContainer = document.createElement("div");
-    quantsContainer.style = "display: flex; flex-direction: column; gap: 10px;";
+    quantsContainer.className = "quants-container";
 
     model.quants.forEach(q => {
       const row = document.createElement("div");
-      row.style = `display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; background: #070a14; border: 1px solid ${q.is_compatible ? "rgba(82, 229, 141, 0.2)" : "rgba(239, 68, 68, 0.2)"}; border-radius: 8px; flex-wrap: wrap; gap: 8px;`;
+      row.className = "quant-row";
 
       const info = document.createElement("div");
-      info.style = "display: flex; flex-direction: column; gap: 2px;";
-      info.innerHTML = `
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <strong style="color: #fff; font-size: 13px;">${q.precision}</strong>
-          <span style="font-size: 11px; font-family: monospace; color: #a5b4fc; background: rgba(99, 102, 241, 0.15); padding: 1px 6px; border-radius: 4px;">${q.filename}</span>
-          ${q.recommended_for === "parallelism" ? '<span style="font-size: 10px; background: rgba(56, 189, 248, 0.2); color: #38bdf8; padding: 1px 6px; border-radius: 4px; font-weight: 700;">⚡ Best for Parallelism</span>' : ""}
-          ${q.recommended_for === "quality" ? '<span style="font-size: 10px; background: rgba(245, 158, 11, 0.2); color: #f59e0b; padding: 1px 6px; border-radius: 4px; font-weight: 700;">🎨 Best for Quality</span>' : ""}
-        </div>
-        <div style="font-size: 11px; color: #8da4d8;">
-          Size: <strong>${q.size_gb.toFixed(1)} GB</strong> · Min VRAM Required: <strong>${q.min_vram_gb.toFixed(0)} GB</strong>
-        </div>
-      `;
+      info.className = "quant-info";
 
+      // Meta tags row
+      const metaRow = document.createElement("div");
+      metaRow.className = "quant-meta-row";
+
+      const precisionEl = document.createElement("strong");
+      precisionEl.style.color = "#fff";
+      precisionEl.style.fontSize = "0.85rem";
+      precisionEl.textContent = q.precision;
+      metaRow.appendChild(precisionEl);
+
+      const fnEl = document.createElement("span");
+      fnEl.className = "quant-filename";
+      fnEl.textContent = q.filename;
+      fnEl.title = "Click to copy filename";
+      fnEl.onclick = () => {
+        navigator.clipboard?.writeText(q.filename);
+        showToast(`Copied "${q.filename}" to clipboard`, "info");
+      };
+      metaRow.appendChild(fnEl);
+
+      if (q.recommended_for === "parallelism") {
+        const tag = document.createElement("span");
+        tag.className = "quant-tag parallelism";
+        tag.textContent = "⚡ Best for Parallelism";
+        metaRow.appendChild(tag);
+      } else if (q.recommended_for === "quality") {
+        const tag = document.createElement("span");
+        tag.className = "quant-tag quality";
+        tag.textContent = "🎨 Best for Quality";
+        metaRow.appendChild(tag);
+      } else if (q.recommended_for === "companion") {
+        const tag = document.createElement("span");
+        tag.className = "quant-tag companion";
+        tag.textContent = "🧩 Companion Component";
+        metaRow.appendChild(tag);
+      }
+
+      info.appendChild(metaRow);
+
+      const specsEl = document.createElement("div");
+      specsEl.className = "quant-specs";
+      specsEl.innerHTML = `File Size: <strong>${q.size_gb.toFixed(1)} GB</strong> · Minimum Required VRAM: <strong>${q.min_vram_gb.toFixed(0)} GB</strong>`;
+      info.appendChild(specsEl);
+
+      // Actions Column
       const actions = document.createElement("div");
-      actions.style = "display: flex; align-items: center; gap: 8px;";
+      actions.className = "quant-actions";
 
       // Compatibility Badge
       const badge = document.createElement("span");
-      badge.style = `font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px; ${
-        q.is_compatible
-          ? "background: rgba(82, 229, 141, 0.15); color: #52e58d; border: 1px solid rgba(82, 229, 141, 0.3);"
-          : "background: rgba(239, 68, 68, 0.15); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.3);"
-      }`;
-      badge.textContent = q.is_compatible ? "✓ Compatible" : `Requires ${q.min_vram_gb.toFixed(0)} GB VRAM`;
+      if (q.is_compatible) {
+        badge.className = "badge-compat";
+        badge.textContent = "✓ Compatible";
+      } else {
+        badge.className = "badge-incompat";
+        badge.textContent = `Requires ${q.min_vram_gb.toFixed(0)} GB VRAM`;
+      }
       actions.appendChild(badge);
 
       // Download Button
@@ -584,7 +775,7 @@ function renderModelCatalog(catalog) {
       btn.type = "button";
       if (q.is_downloaded) {
         btn.className = "btn-secondary btn-sm";
-        btn.style = "background: rgba(82, 229, 141, 0.2); border-color: rgba(82, 229, 141, 0.4); color: #52e58d; cursor: default;";
+        btn.style = "background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.4); color: #34d399; cursor: default; font-weight: 700;";
         btn.textContent = "✓ Downloaded";
         btn.disabled = true;
       } else if (!q.is_compatible) {
@@ -593,9 +784,9 @@ function renderModelCatalog(catalog) {
         btn.textContent = "Insufficient VRAM";
         btn.disabled = true;
       } else {
-        btn.className = "btn-primary btn-sm";
+        btn.className = "submit btn-sm";
         btn.textContent = "⬇ Download Safetensors";
-        btn.onclick = () => downloadModel(m.id, q.quant_id, btn);
+        btn.onclick = () => downloadModel(model.id, q.quant_id, btn);
       }
       actions.appendChild(btn);
 
@@ -604,8 +795,6 @@ function renderModelCatalog(catalog) {
       quantsContainer.appendChild(row);
     });
 
-    card.appendChild(header);
-    card.appendChild(desc);
     card.appendChild(quantsContainer);
     container.appendChild(card);
   });
@@ -616,25 +805,50 @@ async function downloadModel(modelId, quantId, buttonEl) {
     buttonEl.disabled = true;
     buttonEl.innerHTML = `<div class="spinner" style="display:inline-block;width:12px;height:12px;margin-right:6px;"></div> Downloading...`;
   }
+  showToast(`Downloading weights for ${modelId} (${quantId})... This may take a few moments.`, "info", "Download Started");
   try {
     if (invoke) {
       const res = await invoke("download_model", { modelId, quantId });
       if (buttonEl) {
         buttonEl.className = "btn-secondary btn-sm";
-        buttonEl.style = "background: rgba(82, 229, 141, 0.2); border-color: rgba(82, 229, 141, 0.4); color: #52e58d; cursor: default;";
+        buttonEl.style = "background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.4); color: #34d399; cursor: default; font-weight: 700;";
         buttonEl.textContent = "✓ Downloaded";
       }
-      alert(res);
-      await loadModelCatalog();
+      showToast(res, "success", "Download Complete");
+      await refreshModels();
     } else {
-      alert("Tauri desktop context required for model downloads.");
+      showToast("Tauri desktop context required for model downloads.", "error", "Environment Error");
     }
   } catch (err) {
     if (buttonEl) {
       buttonEl.disabled = false;
+      buttonEl.className = "submit btn-sm";
       buttonEl.textContent = "⬇ Download Safetensors";
     }
-    alert("Download error: " + err);
+    showToast(String(err), "error", "Download Failed");
+  }
+}
+
+async function installModelFamily(family, buttonEl) {
+  if (buttonEl) {
+    buttonEl.disabled = true;
+    buttonEl.innerHTML = `<div class="spinner" style="display:inline-block;width:12px;height:12px;margin-right:6px;"></div> Installing Family...`;
+  }
+  showToast(`Initiating complete model family installation for "${family}"...`, "info", "Auto-Install Started");
+  try {
+    if (invoke) {
+      const res = await invoke("install_model_family", { family });
+      showToast(res, "success", "Family Installed");
+      await refreshModels();
+    } else {
+      showToast("Tauri desktop context required for family downloads.", "error", "Environment Error");
+    }
+  } catch (err) {
+    if (buttonEl) {
+      buttonEl.disabled = false;
+      buttonEl.innerHTML = `⚡ 1-Click Install Complete Family`;
+    }
+    showToast(String(err), "error", "Family Installation Failed");
   }
 }
 
@@ -644,7 +858,12 @@ async function applyAutoMode(strategy) {
   if (!resultBox) return;
 
   resultBox.style.display = "block";
-  resultBox.innerHTML = `<div class="spinner" style="display: inline-block; margin-right: 8px;"></div> Analyzing hardware and calculating optimal weights...`;
+  resultBox.innerHTML = `
+    <div style="display: flex; align-items: center; gap: 8px; color: #cbd5e1; padding: 12px; font-size: 0.85rem;">
+      <div class="spinner" style="display: inline-block;"></div>
+      <span>Analyzing hardware and compiling optimal safetensors recommendations...</span>
+    </div>
+  `;
 
   try {
     let rec = null;
@@ -657,31 +876,91 @@ async function applyAutoMode(strategy) {
     }
 
     if (badge) {
-      badge.textContent = `Auto: ${strategy === "quality" ? "Quality" : "Parallelism"} (Recommendation Only)`;
+      badge.textContent = `Active Profile: ${strategy === "quality" ? "Quality" : "Parallelism"}`;
       badge.style.background = strategy === "quality" ? "rgba(245, 158, 11, 0.2)" : "rgba(56, 189, 248, 0.2)";
       badge.style.color = strategy === "quality" ? "#fbbf24" : "#38bdf8";
+      badge.style.borderColor = strategy === "quality" ? "rgba(245, 158, 11, 0.4)" : "rgba(56, 189, 248, 0.4)";
     }
 
+    const missingModels = rec.selected_models.filter(m => !m.is_downloaded);
+    const allReady = missingModels.length === 0;
+
     let html = `
-      <strong style="color: #fff; font-size: 14px; display: block; margin-bottom: 4px;">✓ ${rec.title} (Recommendation Only)</strong>
-      <p style="margin: 0 0 10px 0; font-size: 12px; color: #94a3b8; line-height: 1.4;">${rec.description}</p>
-      <div style="font-size: 12px; margin-bottom: 8px;">Total VRAM Allocation: <strong>${rec.total_vram_required_gb} GB</strong></div>
-      <div style="display: flex; flex-direction: column; gap: 4px;">
+      <div style="padding: 16px; background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(143, 77, 255, 0.3); border-radius: 10px;">
+        <div style="display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 8px; gap: 12px; flex-wrap: wrap;">
+          <div>
+            <strong style="color: #fff; font-size: 0.95rem; display: block;">✓ ${rec.title}</strong>
+            <p style="margin: 4px 0 0 0; font-size: 0.8rem; color: #94a3b8; line-height: 1.45;">${rec.description}</p>
+          </div>
+          <span style="font-size: 0.78rem; color: #38bdf8; font-weight: 700; background: rgba(56, 189, 248, 0.12); padding: 4px 10px; border-radius: 6px; border: 1px solid rgba(56, 189, 248, 0.3);">
+            VRAM Allocation: ${rec.total_vram_required_gb} GB
+          </span>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 6px; margin: 12px 0;">
     `;
 
     for (const m of rec.selected_models) {
       html += `
-        <div style="display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; background: #070a14; border-radius: 6px; font-size: 12px;">
-          <span><strong>${m.model_name}</strong> · ${m.filename}</span>
-          <span style="color: #52e58d;">${m.size_gb.toFixed(1)} GB</span>
+        <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; background: #070a14; border: 1px solid rgba(255,255,255,0.06); border-radius: 6px; font-size: 0.78rem;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <strong style="color: #fff;">${m.model_name}</strong>
+            <span style="font-family: monospace; color: #93c5fd; background: rgba(56, 189, 248, 0.1); padding: 1px 6px; border-radius: 4px;">${m.filename}</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <span style="color: #94a3b8;">${m.size_gb.toFixed(1)} GB</span>
+            ${m.is_downloaded ? '<span style="color: #34d399; font-weight: 700;">✓ Installed</span>' : '<span style="color: #f59e0b;">Pending Download</span>'}
+          </div>
+        </div>
+      `;
+    }
+
+    html += `</div>`;
+
+    if (allReady) {
+      html += `
+        <div style="padding: 8px 12px; background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 6px; font-size: 0.8rem; color: #34d399; font-weight: 600;">
+          ✓ All recommended weights for this profile are already downloaded and ready!
+        </div>
+      `;
+    } else {
+      html += `
+        <div style="display: flex; align-items: center; justify-content: flex-end; margin-top: 12px;">
+          <button type="button" id="btn-download-auto-bundle" class="submit btn-sm" style="font-weight: 700;">
+            ⬇ Download Missing Profile Weights (${missingModels.length} models)
+          </button>
         </div>
       `;
     }
 
     html += `</div>`;
     resultBox.innerHTML = html;
+
+    if (!allReady) {
+      const bundleBtn = document.getElementById("btn-download-auto-bundle");
+      if (bundleBtn) {
+        bundleBtn.onclick = async () => {
+          bundleBtn.disabled = true;
+          bundleBtn.innerHTML = `<div class="spinner" style="display:inline-block;width:12px;height:12px;margin-right:6px;"></div> Downloading bundle...`;
+          showToast(`Starting sequential download of ${missingModels.length} models...`, "info", "Bundle Download Started");
+
+          for (let i = 0; i < missingModels.length; i++) {
+            const m = missingModels[i];
+            bundleBtn.innerHTML = `<div class="spinner" style="display:inline-block;width:12px;height:12px;margin-right:6px;"></div> Downloading ${i + 1}/${missingModels.length}: ${m.model_name}...`;
+            try {
+              await invoke("download_model", { modelId: m.model_id, quantId: m.quant_id });
+              showToast(`Downloaded ${m.model_name} (${m.filename})`, "success");
+            } catch (err) {
+              showToast(`Failed downloading ${m.model_name}: ${err}`, "error");
+            }
+          }
+          await refreshModels();
+          await applyAutoMode(strategy);
+        };
+      }
+    }
   } catch (err) {
-    resultBox.innerHTML = `<span style="color: #ef4444;">Error calculating auto mode: ${err}</span>`;
+    resultBox.innerHTML = `<span style="color: #ef4444; font-size: 13px;">Error calculating auto mode: ${err}</span>`;
   }
 }
 
@@ -690,12 +969,8 @@ document.querySelectorAll(".modality-filter-btn").forEach(btn => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".modality-filter-btn").forEach(b => {
       b.classList.remove("active");
-      b.style.background = "";
-      b.style.color = "";
     });
     btn.classList.add("active");
-    btn.style.background = "#38bdf8";
-    btn.style.color = "#000";
     activeModalityFilter = btn.getAttribute("data-filter") || "all";
     if (cachedCatalog) {
       renderModelCatalog(cachedCatalog);

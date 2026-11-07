@@ -148,6 +148,22 @@ pub fn router(state: AppState) -> Router {
                 .patch(crud::update_scene)
                 .delete(crud::delete_scene),
         )
+        .route(
+            "/characters",
+            get(crud::list_character).post(crud::create_character),
+        )
+        .route(
+            "/characters/:id",
+            get(crud::get_character)
+                .patch(crud::update_character)
+                .delete(crud::delete_character),
+        )
+        .route("/characters/:id/assets", post(crud::add_character_asset))
+        .route(
+            "/characters/:id/assets/:asset_id",
+            axum::routing::patch(crud::update_character_asset)
+                .delete(crud::delete_character_asset),
+        )
         .route("/takes", get(crud::list_take).post(crud::create_take))
         .route(
             "/takes/:id",

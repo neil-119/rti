@@ -107,9 +107,30 @@ impl ModelStore {
 
     pub fn default_dir() -> PathBuf {
         if let Ok(custom) = std::env::var("RTI_MODELS_DIR") {
-            PathBuf::from(custom)
-        } else if std::path::Path::new("models").is_dir() {
+            let p = PathBuf::from(&custom);
+            if p.is_dir() {
+                // If the custom path contains model directories or safetensors models, prefer it
+                if let Ok(entries) = p.read_dir() {
+                    let has_models = entries.flatten().any(|e| {
+                        let path = e.path();
+                        if path.is_dir() {
+                            !path.file_name().and_then(|n| n.to_str()).unwrap_or("").starts_with('.')
+                        } else {
+                            path.extension().and_then(|ext| ext.to_str()) == Some("safetensors")
+                        }
+                    });
+                    if has_models {
+                        return p;
+                    }
+                }
+            }
+        }
+        if std::path::Path::new("models").is_dir() {
             std::path::PathBuf::from("models")
+        } else if std::path::Path::new(r"C:\repos\rti\models").is_dir() {
+            std::path::PathBuf::from(r"C:\repos\rti\models")
+        } else if let Ok(custom) = std::env::var("RTI_MODELS_DIR") {
+            PathBuf::from(custom)
         } else {
             std::env::temp_dir().join("rti_models")
         }

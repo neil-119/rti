@@ -10,6 +10,7 @@ pub const COLL_PROJECTS: &str = "projects";
 pub const COLL_SEASONS: &str = "seasons";
 pub const COLL_EPISODES: &str = "episodes";
 pub const COLL_SCENES: &str = "scenes";
+pub const COLL_CHARACTERS: &str = "characters";
 pub const COLL_TAKES: &str = "takes";
 pub const COLL_RUNNERS: &str = "runners";
 pub const COLL_JOBS: &str = "jobs";
@@ -300,6 +301,118 @@ impl Scene {
     }
 }
 
+// ---------------------------------------------------------------- characters
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CharacterAssetKind {
+    Image,
+    Audio,
+    Video,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CharacterAsset {
+    pub id: String,
+    pub kind: CharacterAssetKind,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_text: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Character {
+    pub id: String,
+    pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_prompt_prefix: Option<String>,
+    #[serde(default)]
+    pub assets: Vec<CharacterAsset>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CharacterCreate {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub default_prompt_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CharacterUpdate {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub default_prompt_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CharacterAssetCreate {
+    pub kind: CharacterAssetKind,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub reference_text: Option<String>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CharacterAssetUpdate {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub reference_text: Option<String>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+}
+
+impl Character {
+    pub fn new(tenant_id: &str, dto: CharacterCreate) -> Self {
+        let ts = now();
+        Character {
+            id: new_id(),
+            tenant_id: tenant_id.to_string(),
+            project_id: dto.project_id,
+            name: dto.name,
+            description: dto.description,
+            avatar_url: dto.avatar_url,
+            default_prompt_prefix: dto.default_prompt_prefix,
+            assets: Vec::new(),
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+}
+
 // ---------------------------------------------------------------- takes
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -374,11 +487,15 @@ pub struct Take {
     pub total_chunks: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_asset_ids: Option<Vec<String>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct TakeCreate {
     pub scene_id: String,
     pub take_number: i32,
@@ -437,6 +554,10 @@ pub struct TakeCreate {
     pub total_chunks: Option<u32>,
     #[serde(default)]
     pub stage: Option<String>,
+    #[serde(default)]
+    pub character_id: Option<String>,
+    #[serde(default)]
+    pub character_asset_ids: Option<Vec<String>>,
 }
 
 impl Take {
@@ -479,6 +600,8 @@ impl Take {
             chunk: dto.chunk,
             total_chunks: dto.total_chunks,
             stage: dto.stage.clone(),
+            character_id: dto.character_id.clone(),
+            character_asset_ids: dto.character_asset_ids.clone(),
             created_at: ts,
             updated_at: ts,
         }
@@ -1049,6 +1172,8 @@ pub struct TakeUpdate {
     pub chunk: Option<u32>,
     pub total_chunks: Option<u32>,
     pub stage: Option<String>,
+    pub character_id: Option<String>,
+    pub character_asset_ids: Option<Vec<String>>,
 }
 
 /// Starvation threshold in seconds: jobs waiting longer than 30 minutes are considered starving.
@@ -1139,6 +1264,12 @@ pub fn apply_take(mut t: Take, u: TakeUpdate) -> Take {
     }
     if let Some(v) = u.stage {
         t.stage = Some(v);
+    }
+    if let Some(v) = u.character_id {
+        t.character_id = Some(v);
+    }
+    if let Some(v) = u.character_asset_ids {
+        t.character_asset_ids = Some(v);
     }
     t.updated_at = now();
     t

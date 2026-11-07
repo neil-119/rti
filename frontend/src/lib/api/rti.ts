@@ -117,8 +117,67 @@ export interface Take {
   chunk?: number;
   total_chunks?: number;
   stage?: string;
+  character_id?: string;
+  character_asset_ids?: string[];
   created_at: string;
   updated_at: string;
+}
+
+export type CharacterAssetKind = 'image' | 'audio' | 'video';
+
+export interface CharacterAsset {
+  id: string;
+  kind: CharacterAssetKind;
+  name: string;
+  url: string;
+  tags: string[];
+  reference_text?: string;
+  is_default?: boolean;
+  created_at?: string;
+}
+
+export interface Character {
+  id: string;
+  tenant_id?: string;
+  project_id?: string;
+  name: string;
+  description?: string;
+  avatar_url?: string;
+  default_prompt_prefix?: string;
+  assets: CharacterAsset[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CharacterCreate {
+  project_id?: string;
+  name: string;
+  description?: string;
+  avatar_url?: string;
+  default_prompt_prefix?: string;
+}
+
+export interface CharacterUpdate {
+  name?: string;
+  description?: string;
+  avatar_url?: string;
+  default_prompt_prefix?: string;
+}
+
+export interface CharacterAssetCreate {
+  kind: CharacterAssetKind;
+  name: string;
+  url: string;
+  tags: string[];
+  reference_text?: string;
+  is_default?: boolean;
+}
+
+export interface CharacterAssetUpdate {
+  name?: string;
+  tags?: string[];
+  reference_text?: string;
+  is_default?: boolean;
 }
 
 export interface RunnerJobQueueItem {
@@ -291,6 +350,39 @@ export class RtiApiClient {
     return this.request(`/takes/${encodeURIComponent(takeId)}`, {
       method: 'DELETE',
     });
+  }
+
+  async listCharacters(projectId?: string): Promise<Character[]> {
+    const q = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    return this.request<Character[]>(`/characters${q}`);
+  }
+
+  async getCharacter(id: string): Promise<Character> {
+    return this.request<Character>(`/characters/${encodeURIComponent(id)}`);
+  }
+
+  async createCharacter(body: CharacterCreate): Promise<Character> {
+    return this.request<Character>('/characters', { method: 'POST', body: body as unknown as Record<string, unknown> });
+  }
+
+  async updateCharacter(id: string, body: CharacterUpdate): Promise<Character> {
+    return this.request<Character>(`/characters/${encodeURIComponent(id)}`, { method: 'PATCH', body: body as unknown as Record<string, unknown> });
+  }
+
+  async deleteCharacter(id: string): Promise<void> {
+    await this.request<void>(`/characters/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  async addCharacterAsset(characterId: string, body: CharacterAssetCreate): Promise<Character> {
+    return this.request<Character>(`/characters/${encodeURIComponent(characterId)}/assets`, { method: 'POST', body: body as unknown as Record<string, unknown> });
+  }
+
+  async updateCharacterAsset(characterId: string, assetId: string, body: CharacterAssetUpdate): Promise<Character> {
+    return this.request<Character>(`/characters/${encodeURIComponent(characterId)}/assets/${encodeURIComponent(assetId)}`, { method: 'PATCH', body: body as unknown as Record<string, unknown> });
+  }
+
+  async deleteCharacterAsset(characterId: string, assetId: string): Promise<Character> {
+    return this.request<Character>(`/characters/${encodeURIComponent(characterId)}/assets/${encodeURIComponent(assetId)}`, { method: 'DELETE' });
   }
 
   async prioritizeTake(takeId: string, priority = 1): Promise<Take> {

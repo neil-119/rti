@@ -298,6 +298,31 @@ impl Repository for InMemoryRepository {
         self.delete(COLL_SCENES, tenant_id, id).await
     }
 
+    async fn create_character(&self, c: &Character) -> Result<()> {
+        self.set(COLL_CHARACTERS, c).await
+    }
+    async fn get_character(&self, tenant_id: &str, id: &str) -> Result<Option<Character>> {
+        self.get(COLL_CHARACTERS, tenant_id, id).await
+    }
+    async fn list_characters(&self, tenant_id: &str, project_id: Option<&str>) -> Result<Vec<Character>> {
+        let all: Vec<Character> = self.list(COLL_CHARACTERS, tenant_id).await?;
+        Ok(all
+            .into_iter()
+            .filter(|c| match (c.project_id.as_deref(), project_id) {
+                (Some(pid), Some(target)) => pid == target,
+                (None, Some(_)) => true,
+                (Some(_), None) => true,
+                (None, None) => true,
+            })
+            .collect())
+    }
+    async fn update_character(&self, c: &Character) -> Result<Option<Character>> {
+        self.update(COLL_CHARACTERS, &c.tenant_id, &c.id, c).await
+    }
+    async fn delete_character(&self, tenant_id: &str, id: &str) -> Result<bool> {
+        self.delete(COLL_CHARACTERS, tenant_id, id).await
+    }
+
     async fn create_take(&self, t: &Take) -> Result<()> {
         self.set(COLL_TAKES, t).await
     }

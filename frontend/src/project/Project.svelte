@@ -10,6 +10,7 @@
   import TakesView from './TakesView.svelte';
   import SceneModal from './SceneModal.svelte';
   import SequencePreviewModal from './SequencePreviewModal.svelte';
+  import CharacterModal from './CharacterModal.svelte';
   import Toast from './Toast.svelte';
   import Footer from '$lib/components/Footer.svelte';
   import { initProject, state } from './state.svelte.ts';
@@ -58,4 +59,5 @@
 </div>
 <SceneModal />
 <SequencePreviewModal />
+<CharacterModal />
 <Toast />

@@ -1,4 +1,4 @@
-import type { LocalAsset, ModelDescriptor, ModelKind, Scene, Take } from './types';
+import type { Character, LocalAsset, ModelDescriptor, ModelKind, Scene, Take } from './types';
 
 export const validStates = ['empty', 'season', 'pending', 'takes'];
 
@@ -70,3 +70,102 @@ export const localAssets: LocalAsset[] = [
   { id: 'a5', name: 'Eclipse sky', image: '/assets/hero-realms.png', pos: '78% 35%', location: 'Render Node · Original' },
   { id: 'a6', name: 'Atmosphere plate', image: '/assets/scifi-city.png', pos: '34% 40%', location: 'Studio Rig · Original' },
 ];
+
+export const defaultCharacters: Character[] = [
+  {
+    id: 'char-trump',
+    name: 'Donald Trump',
+    description: 'Cartoon 90s anime aesthetic, blonde hair, blue navy suit and red tie.',
+    avatar_url: '/assets/trump_cartoon_pokemon_ref.png',
+    default_prompt_prefix: 'Cartoon 90s anime style, Donald Trump in colourful anime aesthetic',
+    assets: [
+      {
+        id: 'asset-trump-img-1',
+        kind: 'image',
+        name: 'Anime Pitch Stance',
+        url: '/assets/trump_cartoon_pokemon_ref.png',
+        tags: ['anime', 'action', 'suit', 'windup'],
+        is_default: true,
+      },
+      {
+        id: 'asset-trump-img-2',
+        kind: 'image',
+        name: 'Close-up Cel Portrait',
+        url: '/assets/trump_cartoon_pokemon_ref.png',
+        tags: ['anime', 'closeup', 'portrait', 'speaking'],
+        is_default: false,
+      },
+      {
+        id: 'asset-trump-audio-1',
+        kind: 'audio',
+        name: 'Pokemon Shout',
+        url: '/assets/trump_pokemon_8s_audio.wav',
+        tags: ['shout', 'battle', 'reference-speech'],
+        reference_text: 'I choose you! Go!',
+        is_default: true,
+      },
+      {
+        id: 'asset-trump-audio-2',
+        kind: 'audio',
+        name: 'Presidential Statement',
+        url: '/assets/trump_jayney_overwatch.wav',
+        tags: ['calm', 'dialogue', 'speech'],
+        reference_text: 'Jayney, Jayney, this is your President Trump talking.',
+        is_default: false,
+      },
+    ],
+  },
+  {
+    id: 'char-pikachu',
+    name: 'Pikachu',
+    description: 'Electric Pokémon, bright yellow fur, red cheek pouches, lightning bolt tail.',
+    avatar_url: '/assets/adventure-beast.png',
+    default_prompt_prefix: 'Cartoon 90s anime style, energetic anime Pikachu',
+    assets: [
+      {
+        id: 'asset-pika-img-1',
+        kind: 'image',
+        name: 'Battle Jump Pose',
+        url: '/assets/adventure-beast.png',
+        tags: ['anime', 'action', 'electric', 'jump'],
+        is_default: true,
+      },
+      {
+        id: 'asset-pika-audio-1',
+        kind: 'audio',
+        name: 'Pikachu Battle Cry',
+        url: '/assets/pikachu_cry.wav',
+        tags: ['shout', 'battle', 'sound-effect'],
+        reference_text: 'Pika-chuuu!',
+        is_default: true,
+      },
+    ],
+  },
+  {
+    id: 'char-mira',
+    name: 'Mira (Astronaut)',
+    description: 'Lead orbital surveyor in pressurized EVA flight suit.',
+    avatar_url: '/assets/fantasy-dragon.png',
+    default_prompt_prefix: 'Cinematic film still, Mira in orbital habitat suit',
+    assets: [
+      {
+        id: 'asset-mira-img-1',
+        kind: 'image',
+        name: 'Observatory Survey Reference',
+        url: '/assets/fantasy-dragon.png',
+        tags: ['cinematic', 'portrait', 'eva-suit'],
+        is_default: true,
+      },
+      {
+        id: 'asset-mira-audio-1',
+        kind: 'audio',
+        name: 'Radio Check',
+        url: '/assets/mira_radio.wav',
+        tags: ['whisper', 'radio', 'dialogue'],
+        reference_text: 'Command deck, do you read me? Picking up anomaly.',
+        is_default: true,
+      },
+    ],
+  },
+];
+

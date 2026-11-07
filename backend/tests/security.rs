@@ -369,6 +369,8 @@ async fn ack_marks_job_received_not_completed() {
             chunk: None,
             total_chunks: None,
             stage: None,
+            character_id: None,
+            character_asset_ids: None,
         },
     );
     take.id = "take-1".into();

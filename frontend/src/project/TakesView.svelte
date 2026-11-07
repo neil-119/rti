@@ -30,6 +30,10 @@
     setTakeReferenceAudio,
     setTakeSpeechSpeed,
     addCustomReferenceAsset,
+    toggleCharacterModal,
+    selectTakeCharacter,
+    attachCharacterAssetToTake,
+    detachCharacterAssetFromTake,
     getPreviousScene,
     updateSceneName,
   } from './state.svelte.ts';
@@ -475,6 +479,41 @@
             bind:value={customPrompt}
           ></textarea>
 
+          {#if projectState.takeGenSettings.characterId}
+            {@const char = projectState.characters.find(c => c.id === projectState.takeGenSettings.characterId)}
+            {#if char}
+              <div class="chat-intent-chip char-chips-group">
+                <button type="button" class="char-trigger-pill" onclick={() => toggleCharacterModal(true)} title="Open Character Menu">
+                  {#if char.avatar_url}
+                    <img src={char.avatar_url} alt={char.name} class="char-pill-avatar" />
+                  {:else}
+                    <span class="char-icon">👤</span>
+                  {/if}
+                  <span class="char-name"><strong>{char.name}</strong></span>
+                </button>
+
+                {#if projectState.takeGenSettings.attachedCharacterAssetIds.length > 0}
+                  <div class="attached-assets-inline">
+                    {#each projectState.takeGenSettings.attachedCharacterAssetIds as assetId}
+                      {@const asset = char.assets.find(a => a.id === assetId)}
+                      {#if asset}
+                        <span class="ref-pill char-asset-pill {asset.kind}">
+                          <span class="kind-icon">{asset.kind === 'image' ? '🖼️' : '🎙️'}</span>
+                          <span>{asset.name}</span>
+                          {#if asset.tags.length > 0}
+                            <span class="tag-hint">#{asset.tags[0]}</span>
+                          {/if}
+                          <button type="button" class="ref-pill-remove" onclick={(e) => { e.stopPropagation(); detachCharacterAssetFromTake(asset.id); }} title="Detach asset">×</button>
+                        </span>
+                      {/if}
+                    {/each}
+                  </div>
+                {/if}
+                <button type="button" class="ref-clear-all" onclick={() => selectTakeCharacter(null)} title="Clear character">Clear</button>
+              </div>
+            {/if}
+          {/if}
+
           {#if projectState.takeGenSettings.intentMode === "continuation"}
             <div class="chat-intent-chip">
               <Icon name="clapper" size={12} />
@@ -506,6 +545,27 @@
           <!-- Video Controls Toolbar -->
           <div class="prompt-chat-toolbar video-toolbar">
             <div class="toolbar-left">
+              <!-- Character Selector Button -->
+              <button
+                type="button"
+                class="toolbar-char-btn {projectState.takeGenSettings.characterId ? 'active' : ''}"
+                onclick={() => toggleCharacterModal(true)}
+                title="Select Character & Attach Reference Clips"
+              >
+                <span class="char-btn-icon">👤</span>
+                <span class="char-btn-text">
+                  {#if projectState.takeGenSettings.characterId}
+                    {@const c = projectState.characters.find(x => x.id === projectState.takeGenSettings.characterId)}
+                    {c ? c.name : 'Character'}
+                  {:else}
+                    Character Menu
+                  {/if}
+                </span>
+                {#if projectState.takeGenSettings.attachedCharacterAssetIds.length > 0}
+                  <span class="char-asset-count-pill">{projectState.takeGenSettings.attachedCharacterAssetIds.length}</span>
+                {/if}
+              </button>
+
               <!-- Creative Intent Selector -->
               <div class="toolbar-dropdown-wrap">
                 <select
@@ -1612,6 +1672,91 @@
     cursor: pointer;
     text-decoration: underline;
     padding: 0 4px;
+  }
+
+  /* Character Chips & Toolbar Styling */
+  .char-chips-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    background: rgba(168, 85, 247, 0.12) !important;
+    border: 1px solid rgba(168, 85, 247, 0.35) !important;
+  }
+  .char-trigger-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: transparent;
+    border: none;
+    color: #f1f5f9;
+    font-size: 11px;
+    cursor: pointer;
+    padding: 0;
+  }
+  .char-pill-avatar {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    object-fit: cover;
+  }
+  .attached-assets-inline {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    align-items: center;
+  }
+  .char-asset-pill {
+    background: rgba(168, 85, 247, 0.22);
+    border-color: rgba(168, 85, 247, 0.4);
+    color: #f3e8ff;
+  }
+  .char-asset-pill.audio {
+    background: rgba(59, 130, 246, 0.2);
+    border-color: rgba(59, 130, 246, 0.4);
+    color: #dbeafe;
+  }
+  .tag-hint {
+    color: #c084fc;
+    font-size: 9px;
+    opacity: 0.85;
+  }
+  .toolbar-char-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(15, 23, 42, 0.7);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #cbd5e1;
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .toolbar-char-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #f8fafc;
+    border-color: rgba(255, 255, 255, 0.25);
+  }
+  .toolbar-char-btn.active {
+    background: rgba(168, 85, 247, 0.2);
+    border-color: #a855f7;
+    color: #f3e8ff;
+    font-weight: 600;
+  }
+  .char-btn-icon {
+    font-size: 12px;
+  }
+  .char-asset-count-pill {
+    background: #a855f7;
+    color: #fff;
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 10px;
+    line-height: 1.2;
   }
   .ref-clear-all:hover {
     color: #f1f5f9;

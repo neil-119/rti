@@ -53,6 +53,51 @@ pub fn narrative_act_for_chunk(chunk_idx: usize, num_chunks: usize) -> usize {
     }
 }
 
+/// Trims leading silence from a mono reference speech recording using a 20ms sliding-window RMS
+/// detector (immune to isolated single-sample microphone clicks/pops) and measures the active
+/// speech duration `(trimmed_slice, trim_start_samples, active_speech_duration_sec)`.
+pub fn trim_reference_speech_rms(samples: &[f32], sr: u32) -> (&[f32], usize, f64) {
+    if samples.is_empty() || sr == 0 {
+        return (samples, 0, 0.0);
+    }
+    let win = ((sr as usize) / 50).max(1); // 20ms window
+    let hop = (win / 2).max(1); // 10ms hop
+    let find_onset = |rms_thresh: f32| -> Option<usize> {
+        let mut idx = 0usize;
+        while idx + win <= samples.len() {
+            let sum_sq: f32 = samples[idx..idx + win].iter().map(|&s| s * s).sum();
+            let rms = (sum_sq / win as f32).sqrt();
+            if rms >= rms_thresh {
+                return Some(idx);
+            }
+            idx += hop;
+        }
+        None
+    };
+    let onset = find_onset(0.025)
+        .or_else(|| find_onset(0.012))
+        .unwrap_or(0);
+    let preroll = ((sr as usize) / 25).min(onset); // 40ms breath pre-roll
+    let trim_start = onset - preroll;
+    let trimmed = &samples[trim_start..];
+
+    let mut offset_end = trimmed.len();
+    let mut r_idx = trimmed.len();
+    while r_idx >= win {
+        let start = r_idx - win;
+        let sum_sq: f32 = trimmed[start..r_idx].iter().map(|&s| s * s).sum();
+        let rms = (sum_sq / win as f32).sqrt();
+        if rms >= 0.020 {
+            let postroll = (sr as usize) / 25; // 40ms post-roll
+            offset_end = (r_idx + postroll).min(trimmed.len());
+            break;
+        }
+        r_idx = r_idx.saturating_sub(hop);
+    }
+    let speech_end_sec = (offset_end as f64 / sr as f64).max(0.0);
+    (trimmed, trim_start, speech_end_sec)
+}
+
 /// Builds a temporally progressed narrative sub-prompt for a storyboard window `chunk_idx in 0..num_chunks`
 /// using 100% domain-agnostic clause decomposition and universal cinematography framing rules (zero hardcoded
 /// subject/domain keywords).
@@ -556,18 +601,9 @@ pub fn generate_minimax_h3_video_chained_with_options(
                 println!("[MiniMax Lip-Sync] Loading reference speech from {:?}...", ref_path);
                 match crate::inference::ming_tts::read_wav_mono(ref_path) {
                     Ok((wav_samples, sr)) => {
-                        let first_speech_idx = wav_samples
-                            .iter()
-                            .position(|&s| s.abs() > 0.04)
-                            .or_else(|| wav_samples.iter().position(|&s| s.abs() > 0.015))
-                            .unwrap_or(0);
-                        let preroll = (sr as usize) / 20; // 50ms breath lead-in
-                        let trim_start = first_speech_idx.saturating_sub(preroll);
-                        let trimmed_wav = &wav_samples[trim_start..];
-                        let last_speech_idx = trimmed_wav.iter().rposition(|&s| s.abs() > 0.01).unwrap_or(0);
-                        let speech_end = (last_speech_idx as f64 / sr as f64).max(0.0);
+                        let (trimmed_wav, trim_start, speech_end) = trim_reference_speech_rms(&wav_samples, sr);
                         println!(
-                            "[MiniMax Lip-Sync] Trimmed {:.2}s leading silence; active speech duration: {:.2}s ({} samples @ {} Hz)",
+                            "[MiniMax Lip-Sync] Trimmed {:.2}s leading silence (20ms RMS); active speech duration: {:.2}s ({} samples @ {} Hz)",
                             trim_start as f64 / sr as f64,
                             speech_end,
                             trimmed_wav.len(),

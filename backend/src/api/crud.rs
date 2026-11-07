@@ -80,6 +80,21 @@ async fn can_modify_take(state: &AppState, tenant_id: &str, take_id: &str, uid: 
     Ok(false)
 }
 
+async fn can_modify_character(
+    state: &AppState,
+    tenant_id: &str,
+    character_id: &str,
+    uid: &str,
+) -> Result<bool> {
+    if let Some(character) = state.repo.get_character(tenant_id, character_id).await? {
+        if let Some(pid) = &character.project_id {
+            return can_modify_project(state, tenant_id, pid, uid).await;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 async fn delete_take_tree(state: &AppState, tenant_id: &str, id: &str) -> Result<bool> {
     let Some(take) = state.repo.get_take(tenant_id, id).await? else {
         return Ok(false);
@@ -126,6 +141,11 @@ async fn delete_project_tree(state: &AppState, tenant_id: &str, id: &str) -> Res
     }
     for season in state.repo.list_seasons(tenant_id, Some(id)).await? {
         delete_season_tree(state, tenant_id, &season.id).await?;
+    }
+    for character in state.repo.list_characters(tenant_id, Some(id)).await? {
+        if character.project_id.as_deref() == Some(id) {
+            let _ = state.repo.delete_character(tenant_id, &character.id).await;
+        }
     }
     state.repo.delete_project(tenant_id, id).await
 }
@@ -857,6 +877,268 @@ pub async fn delete_scene(
     } else {
         Err(ApiError::NotFound)
     }
+}
+
+// ---- characters ----
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CharacterFilter {
+    pub project_id: Option<String>,
+}
+
+pub async fn list_character(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CharacterFilter>,
+) -> Result<Json<Vec<Character>>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let items = state
+        .repo
+        .list_characters(&claims.tenant_id, q.project_id.as_deref())
+        .await?;
+    Ok(Json(items))
+}
+
+pub async fn get_character(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Character>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    let item = state
+        .repo
+        .get_character(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(item))
+}
+
+pub async fn create_character(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(dto): Json<CharacterCreate>,
+) -> Result<(StatusCode, Json<Character>)> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if let Some(pid) = &dto.project_id {
+        require_project(&state, &claims.tenant_id, pid).await?;
+        if !can_modify_project(&state, &claims.tenant_id, pid, &claims.uid).await? {
+            return Err(ApiError::Forbidden(
+                "only team members or workspace owner can create characters in this project".to_string(),
+            ));
+        }
+    }
+    let model = Character::new(&claims.tenant_id, dto);
+    state.repo.create_character(&model).await?;
+    Ok((StatusCode::CREATED, Json(model)))
+}
+
+pub async fn update_character(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(dto): Json<CharacterUpdate>,
+) -> Result<Json<Character>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_character(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can modify this character".to_string(),
+        ));
+    }
+    let mut existing = state
+        .repo
+        .get_character(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    if let Some(name) = dto.name {
+        existing.name = name;
+    }
+    if let Some(desc) = dto.description {
+        existing.description = Some(desc);
+    }
+    if let Some(avatar) = dto.avatar_url {
+        existing.avatar_url = Some(avatar);
+    }
+    if let Some(prefix) = dto.default_prompt_prefix {
+        existing.default_prompt_prefix = Some(prefix);
+    }
+    existing.updated_at = now();
+
+    let updated = state
+        .repo
+        .update_character(&existing)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(updated))
+}
+
+pub async fn delete_character(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_character(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can delete this character".to_string(),
+        ));
+    }
+    let ok = state.repo.delete_character(&claims.tenant_id, &id).await?;
+    if ok {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+pub async fn add_character_asset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(dto): Json<CharacterAssetCreate>,
+) -> Result<(StatusCode, Json<Character>)> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_character(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can add assets to this character".to_string(),
+        ));
+    }
+    let mut existing = state
+        .repo
+        .get_character(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    let is_default = dto.is_default.unwrap_or(false);
+    if is_default {
+        for a in &mut existing.assets {
+            if a.kind == dto.kind {
+                a.is_default = false;
+            }
+        }
+    }
+
+    let asset = CharacterAsset {
+        id: new_id(),
+        kind: dto.kind,
+        name: dto.name,
+        url: dto.url,
+        tags: dto.tags,
+        reference_text: dto.reference_text,
+        is_default,
+        created_at: now(),
+    };
+
+    if existing.avatar_url.is_none() && asset.kind == CharacterAssetKind::Image {
+        existing.avatar_url = Some(asset.url.clone());
+    }
+
+    existing.assets.push(asset);
+    existing.updated_at = now();
+
+    let updated = state
+        .repo
+        .update_character(&existing)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok((StatusCode::CREATED, Json(updated)))
+}
+
+pub async fn update_character_asset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, asset_id)): Path<(String, String)>,
+    Json(dto): Json<CharacterAssetUpdate>,
+) -> Result<Json<Character>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_character(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can modify assets on this character".to_string(),
+        ));
+    }
+    let mut existing = state
+        .repo
+        .get_character(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    let target_kind = existing
+        .assets
+        .iter()
+        .find(|a| a.id == asset_id)
+        .map(|a| a.kind)
+        .ok_or(ApiError::NotFound)?;
+
+    if dto.is_default == Some(true) {
+        for a in &mut existing.assets {
+            if a.kind == target_kind {
+                a.is_default = false;
+            }
+        }
+    }
+
+    let mut found = false;
+    for a in &mut existing.assets {
+        if a.id == asset_id {
+            if let Some(name) = dto.name {
+                a.name = name;
+            }
+            if let Some(tags) = dto.tags {
+                a.tags = tags;
+            }
+            if let Some(ref_text) = dto.reference_text {
+                a.reference_text = Some(ref_text);
+            }
+            if let Some(is_def) = dto.is_default {
+                a.is_default = is_def;
+            }
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Err(ApiError::NotFound);
+    }
+    existing.updated_at = now();
+
+    let updated = state
+        .repo
+        .update_character(&existing)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(updated))
+}
+
+pub async fn delete_character_asset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, asset_id)): Path<(String, String)>,
+) -> Result<Json<Character>> {
+    let claims = resolve_claims(&state, &headers).await?;
+    if !can_modify_character(&state, &claims.tenant_id, &id, &claims.uid).await? {
+        return Err(ApiError::Forbidden(
+            "only team members or workspace owner can remove assets from this character".to_string(),
+        ));
+    }
+    let mut existing = state
+        .repo
+        .get_character(&claims.tenant_id, &id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    let len_before = existing.assets.len();
+    existing.assets.retain(|a| a.id != asset_id);
+    if existing.assets.len() == len_before {
+        return Err(ApiError::NotFound);
+    }
+    existing.updated_at = now();
+
+    let updated = state
+        .repo
+        .update_character(&existing)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(updated))
 }
 
 // ---- takes: create additionally queues an idempotent runner job (receipt) ----

@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 
 use crate::error::Result;
 use crate::models::{
-    Episode, Job, OutboundMessage, Project, Runner, RunnerMessage, RunnerQueueResponse, Scene,
+    Character, Episode, Job, OutboundMessage, Project, Runner, RunnerMessage, RunnerQueueResponse, Scene,
     Season, SignalMessage, Take, Team,
 };
 
@@ -69,6 +69,13 @@ pub trait Repository: Send + Sync {
     async fn list_scenes(&self, tenant_id: &str, episode_id: Option<&str>) -> Result<Vec<Scene>>;
     async fn update_scene(&self, s: &Scene) -> Result<Option<Scene>>;
     async fn delete_scene(&self, tenant_id: &str, id: &str) -> Result<bool>;
+
+    // characters
+    async fn create_character(&self, c: &Character) -> Result<()>;
+    async fn get_character(&self, tenant_id: &str, id: &str) -> Result<Option<Character>>;
+    async fn list_characters(&self, tenant_id: &str, project_id: Option<&str>) -> Result<Vec<Character>>;
+    async fn update_character(&self, c: &Character) -> Result<Option<Character>>;
+    async fn delete_character(&self, tenant_id: &str, id: &str) -> Result<bool>;
 
     // takes
     async fn create_take(&self, t: &Take) -> Result<()>;

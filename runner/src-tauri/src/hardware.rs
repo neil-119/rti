@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -101,188 +100,233 @@ pub fn detect_hardware(enclave_dir: &Path) -> SystemSpecs {
     specs
 }
 
+#[cfg(target_os = "windows")]
+fn detect_gpu_windows() -> (String, f64) {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let class_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let mut best_gpu = ("Integrated / Software Adapter".to_string(), 0.0);
+    let mut best_vram_bytes = 0u64;
+
+    if let Ok(class_key) = hklm.open_subkey(class_path) {
+        for subkey_name in class_key.enum_keys().filter_map(|k| k.ok()) {
+            if subkey_name.starts_with('0') {
+                if let Ok(sub_key) = class_key.open_subkey(&subkey_name) {
+                    if let Ok(desc) = sub_key.get_value::<String, _>("DriverDesc") {
+                        if !desc.contains("Basic") && !desc.contains("Remote") {
+                            let mut vram_bytes: Option<u64> = None;
+                            if let Ok(val) = sub_key.get_value::<u64, _>("HardwareInformation.qwMemorySize") {
+                                if val > 0 {
+                                    vram_bytes = Some(val);
+                                }
+                            } else if let Ok(raw) = sub_key.get_raw_value("HardwareInformation.qwMemorySize") {
+                                if raw.bytes.len() >= 8 {
+                                    let val = u64::from_le_bytes(raw.bytes[0..8].try_into().unwrap_or_default());
+                                    if val > 0 {
+                                        vram_bytes = Some(val);
+                                    }
+                                }
+                            }
+                            if vram_bytes.is_none() {
+                                if let Ok(val) = sub_key.get_value::<u32, _>("HardwareInformation.MemorySize") {
+                                    if val > 0 {
+                                        vram_bytes = Some(val as u64);
+                                    }
+                                } else if let Ok(raw) = sub_key.get_raw_value("HardwareInformation.MemorySize") {
+                                    if raw.bytes.len() >= 4 {
+                                        let val = u32::from_le_bytes(raw.bytes[0..4].try_into().unwrap_or_default()) as u64;
+                                        if val > 0 {
+                                            vram_bytes = Some(val);
+                                        }
+                                    }
+                                }
+                            }
+
+                            let bytes = vram_bytes.unwrap_or(0);
+                            let vram_gb = (bytes as f64 / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
+
+                            // Prefer dedicated GPU with higher VRAM (e.g. discrete RTX over integrated APU)
+                            if bytes > best_vram_bytes || best_vram_bytes == 0 {
+                                best_vram_bytes = bytes;
+                                best_gpu = (desc, vram_gb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best_gpu
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_gpu_unix() -> (String, f64) {
+    if let Ok(content) = std::fs::read_to_string("/sys/class/drm/card0/device/mem_info_vram_total") {
+        if let Ok(bytes) = content.trim().parse::<f64>() {
+            let vram_gb = (bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
+            return ("AMD Radeon GPU (ROCm/DRM)".to_string(), vram_gb);
+        }
+    }
+    ("Integrated / Software Adapter".to_string(), 0.0)
+}
+
+#[cfg(target_os = "windows")]
+fn detect_cpu_name_windows() -> String {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    if let Ok(cpu_key) = hklm.open_subkey(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") {
+        if let Ok(name) = cpu_key.get_value::<String, _>("ProcessorNameString") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "Multi-Core Processor".to_string()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_cpu_name_unix() -> String {
+    if let Ok(content) = std::fs::read_to_string("/proc/cpuinfo") {
+        for line in content.lines() {
+            if line.starts_with("model name") {
+                if let Some((_, val)) = line.split_once(':') {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "Multi-Core Processor".to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn detect_ram_total_gb_windows() -> f64 {
+    #[allow(non_snake_case)]
+    #[repr(C)]
+    struct MEMORYSTATUSEX {
+        dwLength: u32,
+        dwMemoryLoad: u32,
+        ullTotalPhys: u64,
+        ullAvailPhys: u64,
+        ullTotalPageFile: u64,
+        ullAvailPageFile: u64,
+        ullTotalVirtual: u64,
+        ullAvailVirtual: u64,
+        ullAvailExtendedVirtual: u64,
+    }
+
+    extern "system" {
+        fn GlobalMemoryStatusEx(lpBuffer: *mut MEMORYSTATUSEX) -> i32;
+    }
+
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok != 0 && status.ullTotalPhys > 0 {
+        ((status.ullTotalPhys as f64 / 1024.0 / 1024.0 / 1024.0) * 10.0).round() / 10.0
+    } else {
+        0.0
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_ram_total_gb_unix() -> f64 {
+    if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
+        for line in content.lines() {
+            if line.starts_with("MemTotal:") {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    if let Ok(kb) = parts[1].parse::<f64>() {
+                        return (kb / 1024.0 / 1024.0 * 10.0).round() / 10.0;
+                    }
+                }
+            }
+        }
+    }
+    0.0
+}
+
+#[cfg(target_os = "windows")]
+fn detect_disk_windows(enclave_dir: &Path) -> (f64, f64) {
+    let canon = enclave_dir.canonicalize().unwrap_or_else(|_| enclave_dir.to_path_buf());
+    let path_str = canon.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let mut wide: Vec<u16> = path_str.encode_utf16().collect();
+    wide.push(0);
+
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+    }
+
+    let mut free_caller: u64 = 0;
+    let mut total: u64 = 0;
+    let mut free_total: u64 = 0;
+
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_caller,
+            &mut total,
+            &mut free_total,
+        )
+    };
+
+    if ok != 0 && total > 0 {
+        let total_gb = ((total as f64 / 1024.0 / 1024.0 / 1024.0) * 10.0).round() / 10.0;
+        let free_gb = ((free_caller as f64 / 1024.0 / 1024.0 / 1024.0) * 10.0).round() / 10.0;
+        (total_gb, free_gb)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_disk_unix(_enclave_dir: &Path) -> (f64, f64) {
+    (0.0, 0.0)
+}
+
 fn detect_hardware_internal(enclave_dir: &Path) -> SystemSpecs {
-    let mut gpu_name = "Integrated / Software Adapter".to_string();
-    let mut gpu_vram_gb = 0.0;
-
-    // 1. GPU Detection (Vendor-neutral: AMD Radeon, NVIDIA, Intel Arc, etc.)
     #[cfg(target_os = "windows")]
-    {
-        // Query WDDM display adapter driver registry directly.
-        // This is vendor-neutral and works equally across AMD Radeon, NVIDIA GeForce/RTX, and Intel Arc GPUs,
-        // reporting the exact 64-bit qwMemorySize dedicated VRAM.
-        let script = r#"Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue | Where-Object { $_.DriverDesc -and $_.DriverDesc -notlike '*Basic*' } | ForEach-Object { $mem = $_.'HardwareInformation.qwMemorySize'; if (-not $mem) { $mem = $_.'HardwareInformation.MemorySize' }; Write-Output ($_.DriverDesc + '|' + $mem) }"#;
-
-        if let Ok(output) = Command::new("powershell")
-            .args(&["-NoProfile", "-Command", script])
-            .output()
-        {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let parts: Vec<&str> = trimmed.split('|').collect();
-                    if parts.len() >= 2 {
-                        let name = parts[0].trim();
-                        let mem_str = parts[1].trim();
-                        if !name.is_empty() {
-                            gpu_name = name.to_string();
-                            if let Ok(bytes) = mem_str.parse::<f64>() {
-                                if bytes > 0.0 {
-                                    gpu_vram_gb = (bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Fallback: Win32_VideoController if registry query didn't yield a GPU name
-        if gpu_name == "Integrated / Software Adapter" {
-            if let Ok(output) = Command::new("powershell")
-                .args(&[
-                    "-NoProfile",
-                    "-Command",
-                    "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notlike '*Basic*' } | Select-Object -First 1 | ForEach-Object { \"$($_.Name)|$($_.AdapterRAM)\" }"
-                ])
-                .output()
-            {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    let parts: Vec<&str> = text.split('|').collect();
-                    if !parts.is_empty() && !parts[0].trim().is_empty() {
-                        gpu_name = parts[0].trim().to_string();
-                        if parts.len() >= 2 {
-                            if let Ok(bytes) = parts[1].trim().parse::<f64>() {
-                                if bytes > 0.0 {
-                                    gpu_vram_gb = (bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    let (gpu_name, gpu_vram_gb) = detect_gpu_windows();
     #[cfg(not(target_os = "windows"))]
-    {
-        // On Linux / Unix, inspect sysfs DRM for AMD / Intel / generic, or rocm-smi
-        // 1. Check AMD sysfs (/sys/class/drm/card0/device/mem_info_vram_total)
-        if let Ok(content) = std::fs::read_to_string("/sys/class/drm/card0/device/mem_info_vram_total") {
-            if let Ok(bytes) = content.trim().parse::<f64>() {
-                gpu_vram_gb = (bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
-                gpu_name = "AMD Radeon GPU (ROCm/DRM)".to_string();
-            }
-        }
-        // 2. Check rocm-smi if available (AMD ROCm)
-        if gpu_name == "Integrated / Software Adapter" {
-            if let Ok(output) = Command::new("rocm-smi").args(&["--showproductname"]).output() {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    for line in text.lines() {
-                        if line.contains("Card series") || line.contains("Card model") {
-                            gpu_name = line.trim().to_string();
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        // 3. Fallback lspci for any graphics card (AMD, Intel, etc.)
-        if gpu_name == "Integrated / Software Adapter" {
-            if let Ok(output) = Command::new("sh").arg("-c").arg("lspci | grep -i 'vga\\|3d' | head -n 1").output() {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if let Some(pos) = text.find(": ") {
-                        gpu_name = text[pos + 2..].trim().to_string();
-                    } else if !text.is_empty() {
-                        gpu_name = text;
-                    }
-                }
-            }
-        }
-    }
+    let (gpu_name, gpu_vram_gb) = detect_gpu_unix();
 
-    // 2. CPU
-    let mut cpu_name = "Multi-Core Processor".to_string();
-    let mut cpu_cores = std::thread::available_parallelism().map(|p| p.get() as u32).unwrap_or(8);
+    let cpu_cores = std::thread::available_parallelism().map(|p| p.get() as u32).unwrap_or(8);
+    #[cfg(target_os = "windows")]
+    let cpu_name = detect_cpu_name_windows();
+    #[cfg(not(target_os = "windows"))]
+    let cpu_name = detect_cpu_name_unix();
 
-    if let Ok(output) = Command::new("powershell")
-        .args(&[
-            "-NoProfile",
-            "-Command",
-            "Get-CimInstance Win32_Processor | Select-Object -First 1 | ForEach-Object { \"$($_.Name)|$($_.NumberOfCores)\" }"
-        ])
-        .output()
-    {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let parts: Vec<&str> = text.split('|').collect();
-            if parts.len() >= 1 && !parts[0].trim().is_empty() {
-                cpu_name = parts[0].trim().to_string();
-            }
-            if parts.len() >= 2 {
-                if let Ok(cores) = parts[1].trim().parse::<u32>() {
-                    cpu_cores = cores;
-                }
-            }
-        }
-    }
+    #[cfg(target_os = "windows")]
+    let ram_total_gb = detect_ram_total_gb_windows();
+    #[cfg(not(target_os = "windows"))]
+    let ram_total_gb = detect_ram_total_gb_unix();
 
-    // 3. RAM
-    let mut ram_total_gb = 0.0;
-    if let Ok(output) = Command::new("powershell")
-        .args(&[
-            "-NoProfile",
-            "-Command",
-            "(Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize"
-        ])
-        .output()
-    {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if let Ok(ram_kb) = text.parse::<f64>() {
-                ram_total_gb = (ram_kb / 1024.0 / 1024.0 * 10.0).round() / 10.0;
-            }
-        }
-    }
-
-    // 4. Disk
-    let mut disk_total_gb = 0.0;
-    let mut disk_free_gb = 0.0;
-    let drive_letter = enclave_dir
-        .to_str()
-        .and_then(|s| s.chars().next())
-        .filter(|c| c.is_ascii_alphabetic())
-        .unwrap_or('C')
-        .to_uppercase()
-        .to_string();
-
-    if let Ok(output) = Command::new("powershell")
-        .args(&[
-            "-NoProfile",
-            "-Command",
-            &format!("$d = Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='{}:'\"; \"$($d.Size)|$($d.FreeSpace)\"", drive_letter)
-        ])
-        .output()
-    {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let parts: Vec<&str> = text.split('|').collect();
-            if parts.len() == 2 {
-                if let (Ok(size_bytes), Ok(free_bytes)) = (parts[0].trim().parse::<f64>(), parts[1].trim().parse::<f64>()) {
-                    disk_total_gb = (size_bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
-                    disk_free_gb = (free_bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
-                }
-            }
-        }
-    }
+    #[cfg(target_os = "windows")]
+    let (disk_total_gb, disk_free_gb) = detect_disk_windows(enclave_dir);
+    #[cfg(not(target_os = "windows"))]
+    let (disk_total_gb, disk_free_gb) = detect_disk_unix(enclave_dir);
 
     let ram_formatted = if ram_total_gb > 0.0 {
         format!("{:.1} GB RAM", ram_total_gb)
@@ -321,6 +365,10 @@ fn check_model_downloaded(model_id: &str, filename: &str, models_dir: &Path) -> 
         return false;
     }
     if models_dir.join(filename).exists() {
+        return true;
+    }
+    let default_dir = crate::model_store::ModelStore::default_dir();
+    if default_dir.join(filename).exists() || default_dir.join(model_id).join(filename).exists() {
         return true;
     }
     if std::path::PathBuf::from(r"c:\repos\rti\models").join(model_id).join(filename).exists() {
@@ -1020,6 +1068,30 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
         })
     } else {
         Err(format!("Unknown model family: {}. Supported: wan-2.1, minimax-h3, ltx-video", family))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_native_hardware_detection() {
+        let temp_dir = std::env::temp_dir();
+        let specs = detect_hardware(&temp_dir);
+        println!("[test_native_hardware_detection] GPU: {} ({:.1} GB VRAM)", specs.gpu_name, specs.gpu_vram_gb);
+        println!("[test_native_hardware_detection] CPU: {} ({} cores)", specs.cpu_name, specs.cpu_cores);
+        println!("[test_native_hardware_detection] RAM: {:.1} GB", specs.ram_total_gb);
+        println!("[test_native_hardware_detection] Disk: {:.1} GB free / {:.1} GB total", specs.disk_free_gb, specs.disk_total_gb);
+
+        assert!(!specs.cpu_name.is_empty());
+        assert!(specs.cpu_cores > 0);
+        #[cfg(target_os = "windows")]
+        {
+            assert!(specs.ram_total_gb > 0.0);
+            assert!(specs.disk_total_gb > 0.0);
+            assert!(!specs.gpu_name.is_empty());
+        }
     }
 }
 

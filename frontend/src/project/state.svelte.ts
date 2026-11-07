@@ -1,10 +1,10 @@
-import { localAssets, modelCatalog, modelStateDefaults, validStates } from './data.js';
+import { defaultCharacters, localAssets, modelCatalog, modelStateDefaults, validStates } from './data.js';
 import type { ModelKind, ProjectState } from './types.js';
 import { showProjectToast } from './toasts.svelte.ts';
 import { replaceState } from '$app/navigation';
 import { resolve } from '$app/paths';
 import { SvelteSet } from 'svelte/reactivity';
-import type { Project, Season, Episode, Scene, Take } from '../lib/api/rti';
+import type { Character, CharacterAsset, CharacterAssetCreate, CharacterAssetUpdate, CharacterCreate, CharacterUpdate, Project, Season, Episode, Scene, Take } from '../lib/api/rti';
 import { createRtiApiClient, RtiApiError } from '../lib/api/rti';
 
 let projectLoadGeneration = 0;
@@ -25,11 +25,17 @@ export const state = $state({
   transition: 'Cross dissolve',
   sceneModal: null as null | 'assets' | 'scratch',
   assetSelection: new SvelteSet<string>(),
+  characters: [...defaultCharacters] as Character[],
+  selectedCharacterId: null as string | null,
+  characterModalOpen: false,
   modelState: { ...modelStateDefaults },
   loading: false,
   error: null as string | null,
   project: null as Project | null,
   takeGenSettings: {
+    characterId: null as string | null,
+    attachedCharacterAssetIds: [] as string[],
+    referenceText: null as string | null,
     enableVideo: false,
     enableSpeech: false,
     videoAmbientAudio: true,
@@ -379,6 +385,8 @@ export async function createTake(opts?: CreateTakeOptions | string): Promise<voi
       first_frame: firstFrame || undefined,
       references: references.length > 0 ? references : undefined,
       continuation: intentMode === 'continuation',
+      character_id: state.takeGenSettings.characterId || undefined,
+      character_asset_ids: state.takeGenSettings.attachedCharacterAssetIds.length > 0 ? state.takeGenSettings.attachedCharacterAssetIds : undefined,
       idempotency_key: crypto.randomUUID()
     });
     state.takes = [...state.takes, newTake];
@@ -429,6 +437,8 @@ export async function initProject(search: URLSearchParams, projectId: string): P
     state.project = project;
     state.projectId = project.id;
     state.projectName = project.name;
+    await loadCharacters(project.id);
+    if (generation !== projectLoadGeneration) return;
       
       state.seasons = await api.listSeasons(project.id);
       if (generation !== projectLoadGeneration) return;
@@ -759,4 +769,185 @@ async function pollTakeStatus(takeId: string): Promise<void> {
 
 export function toggleAssistant(): void {
   state.assistantOpen = !state.assistantOpen;
+}
+
+export function toggleCharacterModal(open?: boolean): void {
+  state.characterModalOpen = open !== undefined ? open : !state.characterModalOpen;
+}
+
+export async function loadCharacters(projectId?: string): Promise<void> {
+  try {
+    const api = createRtiApiClient();
+    const fetched = await api.listCharacters(projectId);
+    if (fetched && fetched.length > 0) {
+      state.characters = fetched;
+    } else {
+      state.characters = [...defaultCharacters];
+    }
+  } catch {
+    state.characters = [...defaultCharacters];
+  }
+}
+
+export function selectTakeCharacter(characterId: string | null): void {
+  state.selectedCharacterId = characterId;
+  state.takeGenSettings.characterId = characterId;
+  if (!characterId) {
+    state.takeGenSettings.attachedCharacterAssetIds = [];
+    showProjectToast('Character Cleared', 'Deselected character and removed character references.');
+    return;
+  }
+  const char = state.characters.find((c) => c.id === characterId);
+  if (!char) return;
+
+  // Auto-attach default character assets
+  const defaultImg = char.assets.find((a) => a.kind === 'image' && a.is_default) || char.assets.find((a) => a.kind === 'image');
+  const defaultAudio = char.assets.find((a) => a.kind === 'audio' && a.is_default) || char.assets.find((a) => a.kind === 'audio');
+
+  state.takeGenSettings.attachedCharacterAssetIds = [];
+  if (defaultImg) {
+    attachCharacterAssetToTake(char, defaultImg, false);
+  }
+  if (defaultAudio) {
+    attachCharacterAssetToTake(char, defaultAudio, false);
+  }
+
+  showProjectToast('Character Selected', `Active character set to "${char.name}".`);
+}
+
+export function attachCharacterAssetToTake(char: Character, asset: CharacterAsset, showToast = true): void {
+  if (!state.takeGenSettings.attachedCharacterAssetIds.includes(asset.id)) {
+    state.takeGenSettings.attachedCharacterAssetIds = [...state.takeGenSettings.attachedCharacterAssetIds, asset.id];
+  }
+  state.takeGenSettings.characterId = char.id;
+  state.selectedCharacterId = char.id;
+
+  if (asset.kind === 'image') {
+    state.takeGenSettings.intentMode = 'reference';
+    state.takeGenSettings.enableVideo = true;
+    if (!state.takeGenSettings.selectedReferenceAssetIds.includes(asset.url)) {
+      if (state.takeGenSettings.selectedReferenceAssetIds.length >= 4) {
+        state.takeGenSettings.selectedReferenceAssetIds = [
+          ...state.takeGenSettings.selectedReferenceAssetIds.slice(1),
+          asset.url,
+        ];
+      } else {
+        state.takeGenSettings.selectedReferenceAssetIds = [
+          ...state.takeGenSettings.selectedReferenceAssetIds,
+          asset.url,
+        ];
+      }
+      state.takeGenSettings.selectedReferenceAssetId = state.takeGenSettings.selectedReferenceAssetIds[0];
+    }
+    if (showToast) {
+      showProjectToast('Reference Image Attached', `Attached "${asset.name}" (${asset.tags.map((t) => '#' + t).join(' ')}) from ${char.name}.`);
+    }
+  } else if (asset.kind === 'audio') {
+    state.takeGenSettings.enableSpeech = true;
+    state.takeGenSettings.voiceMode = 'clone';
+    state.takeGenSettings.referenceAudio = asset.url;
+    state.takeGenSettings.referenceText = asset.reference_text || null;
+    if (asset.reference_text && !state.takeGenSettings.speechPrompt) {
+      state.takeGenSettings.speechPrompt = asset.reference_text;
+    }
+    if (showToast) {
+      showProjectToast('Reference Voice Attached', `Attached "${asset.name}" (${asset.tags.map((t) => '#' + t).join(' ')}) from ${char.name}.`);
+    }
+  }
+}
+
+export function detachCharacterAssetFromTake(assetId: string): void {
+  state.takeGenSettings.attachedCharacterAssetIds = state.takeGenSettings.attachedCharacterAssetIds.filter((id) => id !== assetId);
+  for (const c of state.characters) {
+    const a = c.assets.find((item) => item.id === assetId);
+    if (a) {
+      if (a.kind === 'image') {
+        state.takeGenSettings.selectedReferenceAssetIds = state.takeGenSettings.selectedReferenceAssetIds.filter((url) => url !== a.url);
+        state.takeGenSettings.selectedReferenceAssetId = state.takeGenSettings.selectedReferenceAssetIds[0] || null;
+      } else if (a.kind === 'audio' && state.takeGenSettings.referenceAudio === a.url) {
+        state.takeGenSettings.referenceAudio = null;
+        state.takeGenSettings.referenceText = null;
+      }
+      showProjectToast('Asset Detached', `Removed "${a.name}" from take.`);
+      break;
+    }
+  }
+}
+
+export async function saveCharacter(data: CharacterCreate | CharacterUpdate, id?: string): Promise<Character> {
+  const api = createRtiApiClient();
+  let saved: Character;
+  try {
+    if (id) {
+      saved = await api.updateCharacter(id, data as CharacterUpdate);
+      state.characters = state.characters.map((c) => (c.id === id ? saved : c));
+    } else {
+      saved = await api.createCharacter(data as CharacterCreate);
+      state.characters = [saved, ...state.characters];
+    }
+  } catch {
+    if (id) {
+      state.characters = state.characters.map((c) => (c.id === id ? { ...c, ...data } : c));
+      saved = state.characters.find((c) => c.id === id)!;
+    } else {
+      saved = {
+        id: `char-${Date.now()}`,
+        name: (data as CharacterCreate).name,
+        description: (data as CharacterCreate).description,
+        avatar_url: (data as CharacterCreate).avatar_url,
+        default_prompt_prefix: (data as CharacterCreate).default_prompt_prefix,
+        assets: [],
+        created_at: new Date().toISOString(),
+      };
+      state.characters = [saved, ...state.characters];
+    }
+  }
+  showProjectToast('Character Saved', `Character "${saved.name}" updated.`);
+  return saved;
+}
+
+export async function addAssetToCharacter(characterId: string, assetData: CharacterAssetCreate): Promise<Character> {
+  const api = createRtiApiClient();
+  try {
+    const updated = await api.addCharacterAsset(characterId, assetData);
+    state.characters = state.characters.map((c) => (c.id === characterId ? updated : c));
+    showProjectToast('Asset Added', `Added "${assetData.name}" to character.`);
+    return updated;
+  } catch {
+    const char = state.characters.find((c) => c.id === characterId);
+    if (char) {
+      const newAsset: CharacterAsset = {
+        id: `asset-${Date.now()}`,
+        ...assetData,
+        created_at: new Date().toISOString(),
+      };
+      const updated: Character = {
+        ...char,
+        assets: [...char.assets, newAsset],
+      };
+      state.characters = state.characters.map((c) => (c.id === characterId ? updated : c));
+      showProjectToast('Asset Added (Local)', `Added "${assetData.name}" to character.`);
+      return updated;
+    }
+    throw new Error('Character not found');
+  }
+}
+
+export async function deleteAssetFromCharacter(characterId: string, assetId: string): Promise<void> {
+  const api = createRtiApiClient();
+  try {
+    const updated = await api.deleteCharacterAsset(characterId, assetId);
+    state.characters = state.characters.map((c) => (c.id === characterId ? updated : c));
+  } catch {
+    const char = state.characters.find((c) => c.id === characterId);
+    if (char) {
+      const updated = {
+        ...char,
+        assets: char.assets.filter((a) => a.id !== assetId),
+      };
+      state.characters = state.characters.map((c) => (c.id === characterId ? updated : c));
+    }
+  }
+  detachCharacterAssetFromTake(assetId);
+  showProjectToast('Asset Removed', 'Removed asset from character.');
 }

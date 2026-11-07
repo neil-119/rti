@@ -779,4 +779,164 @@ mod tests {
             .unwrap();
         assert_eq!(member_del.status(), StatusCode::NO_CONTENT);
     }
+
+    #[tokio::test]
+    async fn test_character_crud_and_asset_tagging() {
+        let (app, repo) = setup_app(true).await;
+        let tenant = "tenant-char";
+        let uid = "char-user";
+        let now = chrono::Utc::now();
+
+        repo.create_tenant(&crate::models::Tenant {
+            id: tenant.into(),
+            name: "Char Tenant".into(),
+            created_at: now,
+            updated_at: now,
+        }).await.unwrap();
+
+        repo.create_membership(&crate::models::TenantMembership {
+            id: "m-char-owner".into(),
+            tenant_id: tenant.into(),
+            firebase_uid: uid.into(),
+            role: crate::models::Role::Owner,
+            created_at: now,
+            updated_at: now,
+        }).await.unwrap();
+
+        // 1. Create character
+        let create_char_body = serde_json::json!({
+            "name": "Donald Trump",
+            "description": "90s cartoon anime aesthetic",
+            "default_prompt_prefix": "Cartoon 90s anime style, Donald Trump"
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/characters")
+                    .method("POST")
+                    .header("Authorization", format!("Bearer {}:{}", tenant, uid))
+                    .header("X-RTI-Tenant-Id", tenant)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&create_char_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let char_json: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let char_id = char_json["id"].as_str().unwrap();
+        assert_eq!(char_json["name"], "Donald Trump");
+
+        // 2. Add image asset with tags
+        let add_image_body = serde_json::json!({
+            "kind": "image",
+            "name": "Anime Wind-Up Pose",
+            "url": "/assets/trump_anime_ref.png",
+            "tags": ["anime", "action", "suit", "windup"],
+            "is_default": true
+        });
+        let res2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/characters/{}/assets", char_id))
+                    .method("POST")
+                    .header("Authorization", format!("Bearer {}:{}", tenant, uid))
+                    .header("X-RTI-Tenant-Id", tenant)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&add_image_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.status(), StatusCode::CREATED);
+        let char_with_img: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res2.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(char_with_img["assets"].as_array().unwrap().len(), 1);
+        let img_asset_id = char_with_img["assets"][0]["id"].as_str().unwrap().to_string();
+
+        // 3. Add audio asset with tags and transcript
+        let add_audio_body = serde_json::json!({
+            "kind": "audio",
+            "name": "Pokemon Shout",
+            "url": "/assets/trump_pokemon_audio.wav",
+            "tags": ["shout", "reference-speech", "catchphrase"],
+            "reference_text": "I choose you! Go!",
+            "is_default": true
+        });
+        let res3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/characters/{}/assets", char_id))
+                    .method("POST")
+                    .header("Authorization", format!("Bearer {}:{}", tenant, uid))
+                    .header("X-RTI-Tenant-Id", tenant)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&add_audio_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res3.status(), StatusCode::CREATED);
+        let char_with_both: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res3.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(char_with_both["assets"].as_array().unwrap().len(), 2);
+
+        // 4. Update asset tags
+        let update_tags_body = serde_json::json!({
+            "tags": ["anime", "action", "suit", "windup", "closeup"]
+        });
+        let res4 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/characters/{}/assets/{}", char_id, img_asset_id))
+                    .method("PATCH")
+                    .header("Authorization", format!("Bearer {}:{}", tenant, uid))
+                    .header("X-RTI-Tenant-Id", tenant)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&update_tags_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res4.status(), StatusCode::OK);
+        let char_updated: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res4.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let updated_tags = char_updated["assets"][0]["tags"].as_array().unwrap();
+        assert!(updated_tags.iter().any(|t| t.as_str() == Some("closeup")));
+
+        // 5. Delete asset
+        let res5 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/characters/{}/assets/{}", char_id, img_asset_id))
+                    .method("DELETE")
+                    .header("Authorization", format!("Bearer {}:{}", tenant, uid))
+                    .header("X-RTI-Tenant-Id", tenant)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res5.status(), StatusCode::OK);
+        let char_after_del: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res5.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(char_after_del["assets"].as_array().unwrap().len(), 1);
+
+        // 6. Delete character
+        let res6 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/characters/{}", char_id))
+                    .method("DELETE")
+                    .header("Authorization", format!("Bearer {}:{}", tenant, uid))
+                    .header("X-RTI-Tenant-Id", tenant)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res6.status(), StatusCode::NO_CONTENT);
+    }
 }

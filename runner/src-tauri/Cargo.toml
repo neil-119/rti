@@ -47,5 +47,8 @@ safetensors = "0.8"
 memmap2 = "0.9"
 half = "2.7"
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
 [dev-dependencies]
 wiremock = "0.6"
