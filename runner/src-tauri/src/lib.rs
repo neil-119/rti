@@ -753,7 +753,14 @@ pub async fn login_via_browser_internal(state: &AppState, app: Option<&tauri::Ap
     let expected_state = format!("st_{}", uuid::Uuid::new_v4().simple());
 
     let frontend_url_raw = std::env::var("RTI_FRONTEND_URL")
-        .unwrap_or_else(|_| "http://localhost:3000".to_string());
+        .or_else(|_| std::env::var("RTI_BACKEND_URL"))
+        .unwrap_or_else(|_| {
+            state
+                .config
+                .as_ref()
+                .map(|c| c.backend_url.as_str().trim_end_matches('/').to_string())
+                .unwrap_or_else(|| "http://localhost:8081".to_string())
+        });
     let frontend_url = config::validate_secure_base_url(&frontend_url_raw, "RTI_FRONTEND_URL")
         .map_err(|e| format!("Invalid RTI_FRONTEND_URL: {}", e))?;
 

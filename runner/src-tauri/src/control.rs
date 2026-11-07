@@ -255,10 +255,11 @@ pub async fn process_job(
                 if crate::enclave::is_allowed_media_file(file_name) {
                     let candidates = [
                         crate::enclave::get_standalone_asset_path(cleaned),
-                        Some(std::path::PathBuf::from(r"C:\repos\rti\frontend\static\assets").join(cleaned)),
-                        Some(std::path::PathBuf::from(r"C:\repos\rti\frontend\public\assets").join(cleaned)),
-                        Some(std::path::PathBuf::from("frontend/static/assets").join(cleaned)),
-                        Some(std::path::PathBuf::from("frontend/public/assets").join(cleaned)),
+                        Some(std::path::PathBuf::from(r"C:\repos\rti\server\static\assets").join(cleaned)),
+                        Some(std::path::PathBuf::from("server/static/assets").join(cleaned)),
+                        Some(std::path::PathBuf::from(r"C:\repos\rti\sample_output").join(cleaned)),
+                        Some(std::path::PathBuf::from(r"C:\repos\rti\archive\frontend\static\assets").join(cleaned)),
+                        Some(std::path::PathBuf::from("archive/frontend/static/assets").join(cleaned)),
                     ];
                     for src in candidates.into_iter().flatten() {
                         if src.is_file() {

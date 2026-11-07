@@ -4,13 +4,12 @@
 
 .DESCRIPTION
   Local development only. Manages the Docker Compose stack for RTI:
-  - MongoDB 7 on port 27017
-  - RTI Backend (Rust Axum API) on port 8081 (mapped to 8080 internal)
-  - RTI Frontend (SvelteKit / Nginx) on port 3000 (mapped to 8080 internal)
+  - RTI Control-Plane, SQLite Store, Interactive Widgets & MCP Server (server/) on ports 8081 and 3000 (mapped to 8080 internal)
+  - Persistent SQLite volume (rti-sqlite-data mounted at /data/rti.sqlite)
 
   Actions:
-    Build   - Build backend and frontend Docker images locally.
-    Deploy  - Start/refresh the containers in detached mode (docker compose up -d).
+    Build   - Build the RTI server Docker image locally.
+    Deploy  - Start/refresh the container in detached mode (docker compose up -d --remove-orphans).
     Status  - Show container health, ports, and running status (docker compose ps).
     Logs    - View recent container logs (docker compose logs --tail=50).
     Destroy - Stop and tear down all containers and local volumes. Requires -ConfirmDestroy.
@@ -54,19 +53,18 @@ Assert-Docker
 
 switch ($Action) {
     'Build' {
-        Write-Host 'Building local Docker images (backend & frontend)...' -ForegroundColor Cyan
+        Write-Host 'Building local Docker image (server)...' -ForegroundColor Cyan
         & docker compose build
         if ($LASTEXITCODE -ne 0) { throw 'Docker build failed.' }
-        Write-Host '[ok] Local Docker images built successfully.' -ForegroundColor Green
+        Write-Host '[ok] Local Docker image built successfully.' -ForegroundColor Green
     }
     { $_ -in 'Deploy', 'Up' } {
         Write-Host 'Deploying RTI local stack via Docker Compose...' -ForegroundColor Cyan
-        & docker compose up -d
+        & docker compose up -d --remove-orphans
         if ($LASTEXITCODE -ne 0) { throw 'Docker compose up failed.' }
         Write-Host '[ok] RTI local stack running:' -ForegroundColor Green
-        Write-Host '  - Frontend: http://localhost:3000' -ForegroundColor Yellow
-        Write-Host '  - Backend:  http://localhost:8081' -ForegroundColor Yellow
-        Write-Host '  - MongoDB:  localhost:27017' -ForegroundColor Yellow
+        Write-Host '  - Control-Plane & MCP Server: http://localhost:8081 (MCP: http://localhost:8081/mcp)' -ForegroundColor Yellow
+        Write-Host '  - Sequence Stitcher Widget:   http://localhost:3000/widgets/sequence-stitcher' -ForegroundColor Yellow
     }
     'Status' {
         & docker compose ps
@@ -77,10 +75,10 @@ switch ($Action) {
     { $_ -in 'Destroy', 'Down' } {
         if (-not $ConfirmDestroy) {
             Write-Host 'Stopping containers (volumes preserved). To destroy all volumes, pass -ConfirmDestroy.' -ForegroundColor Yellow
-            & docker compose down
+            & docker compose down --remove-orphans
         } else {
-            Write-Host 'Destroying all containers and local MongoDB volumes...' -ForegroundColor Red
-            & docker compose down -v
+            Write-Host 'Destroying all containers and local SQLite volumes...' -ForegroundColor Red
+            & docker compose down -v --remove-orphans
             Write-Host '[ok] RTI local stack destroyed.' -ForegroundColor Green
         }
     }

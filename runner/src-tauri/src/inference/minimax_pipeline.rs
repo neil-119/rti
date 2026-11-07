@@ -655,7 +655,7 @@ pub fn generate_minimax_h3_video_chained_with_options(
         (None, None, None)
     };
 
-    let (all_video_latents_cpu, all_audio_latents_cpu) = {
+    let (all_video_latents_cpu, all_audio_latents_cpu, window_audio_latents_cpu) = {
         let dev2 = Device::new_cuda(cuda_device_id)?;
         let dit = MiniMaxDiT::load(&dit_path, &dev2, dtype)?;
         println!(
@@ -775,6 +775,7 @@ pub fn generate_minimax_h3_video_chained_with_options(
         let mut global_video: Option<Tensor> = None; // [1, 24, filled_latents, lat_h, lat_w]
         let mut global_audio: Option<Tensor> = None; // [1, 32, 2, filled_audio]
         let mut window_latents: Vec<(usize, Tensor)> = Vec::with_capacity(num_chunks);
+        let mut window_audio_latents: Vec<Tensor> = Vec::with_capacity(num_chunks);
         // Shared base noise across windows so all windows share a coherent spatial/style noise carrier
         // rather than re-rolling 3 completely different visual art styles per act.
         let base_noise_video = Tensor::randn(0.0f32, 1.0f32, (1, 24, lat_t, lat_h, lat_w), &dev2)?;
@@ -839,7 +840,7 @@ pub fn generate_minimax_h3_video_chained_with_options(
                 _ => None,
             };
             let audio_anchor: Option<(usize, Tensor)> = match global_audio {
-                Some(ref g) if ref_chunk_latents.is_none() => {
+                Some(ref g) if same_act_as_prev && ref_chunk_latents.is_none() => {
                     let filled = g.dim(3)?;
                     if filled > anchor_audio_start {
                         let n = (filled - anchor_audio_start).min(audio_t);
@@ -1011,6 +1012,7 @@ pub fn generate_minimax_h3_video_chained_with_options(
                 }
             });
             window_latents.push((win_start_lat, video_latents_f32.to_dtype(dtype)?.to_device(&Device::Cpu)?));
+            window_audio_latents.push(audio_latents_f32.to_device(&Device::Cpu)?);
 
             println!(
                 "[RTI Pure Rust Pipeline] Window {}/{} finished in {:.2?}!",
@@ -1037,23 +1039,25 @@ pub fn generate_minimax_h3_video_chained_with_options(
             Some(a) => Some(a.to_device(&Device::Cpu)?),
             None => None,
         };
-        (window_latents, audio_cpu)
+        (window_latents, audio_cpu, window_audio_latents)
     };
 
     // -----------------------------------------------------------------------
-    // Stage 3A: Video VAE Decoding & True 1:1 Native 24 fps Stitching (alone in VRAM)
+    // Stage 3A: Video VAE Decoding & Discrete Anime Shot Pacing (alone in VRAM)
     // -----------------------------------------------------------------------
-    // Each window decodes to `4 * (window_lat - 1) + 1 = 17` native frames at 24 fps.
-    // Within the same narrative act, overlapping boundary frames are smoothly crossfaded.
-    // At narrative act transitions (camera cuts), the new shot starts cleanly without crossfading
-    // the previous shot's subject into the new shot, and all frames play at true 1:1 native 24 fps
-    // (capped at `total_frames` max, with zero slow-motion stretching).
+    // Each window decodes to `4 * (window_lat - 1) + 1 = 17` sharp neural frames.
+    // To give each narrative act natural screen time (~1.1s-1.2s per shot instead of a rushed 0.58s-0.71s)
+    // without repeating scenes (`1` window per act) and without linear frame blending (0% ghosting),
+    // each window is paced onto a discrete nearest-frame anime cadence (16 fps cel cadence in 24 fps,
+    // matched to `speech_end_sec` for the speaking window and holding the settled final pose on the last
+    // window so the final voice/cry completes naturally).
     let vae_path = models_dir.join("minimax_h3_video_vae_int8_convrot.safetensors");
-    let video_cpu = {
+    let (video_cpu, window_frame_ranges) = {
         let dev3 = Device::new_cuda(cuda_device_id)?;
         let vae = MiniMaxH3VideoVAE::load(&vae_path, &dev3, dtype)?;
 
-        let mut all_frames: Vec<Tensor> = Vec::with_capacity(num_chunks * 17);
+        let mut all_frames: Vec<Tensor> = Vec::with_capacity(num_chunks * 28);
+        let mut frame_ranges: Vec<(usize, usize)> = Vec::with_capacity(num_chunks);
         for (chunk_idx, (_win_start_lat, vid_lat_cpu)) in all_video_latents_cpu.iter().enumerate() {
             let vid_lat_cuda = vid_lat_cpu.to_device(&dev3)?;
             let chunk_video = vae.decode(&vid_lat_cuda, &dev3)?; // [1, 3, 4 * lat_t - 3, H, W]
@@ -1063,6 +1067,7 @@ pub fn generate_minimax_h3_video_chained_with_options(
             let same_act_as_prev = chunk_idx > 0
                 && narrative_act_for_chunk(chunk_idx - 1, num_chunks)
                     == narrative_act_for_chunk(chunk_idx, num_chunks);
+            let win_out_start = all_frames.len();
             if same_act_as_prev && overlap_lat > 0 && !all_frames.is_empty() {
                 let n_overlap = (4 * overlap_lat + 1).min(all_frames.len()).min(n_frames);
                 let start_idx = all_frames.len() - n_overlap;
@@ -1089,10 +1094,39 @@ pub fn generate_minimax_h3_video_chained_with_options(
                 } else {
                     0usize
                 };
-                for f in start_f..n_frames {
-                    all_frames.push(chunk_cpu.narrow(2, f, 1)?);
+                let raw_frames: Vec<Tensor> = (start_f..n_frames)
+                    .map(|f| chunk_cpu.narrow(2, f, 1))
+                    .collect::<CandleResult<Vec<Tensor>>>()?;
+                let raw_len = raw_frames.len().max(1);
+                let base_paced = ((raw_len * 3) / 2).max(raw_len);
+                let target_paced = if chunk_idx == 0 {
+                    if let Some(sp_sec) = speech_end_sec {
+                        let sp_frames = (sp_sec * 24.0).round() as usize;
+                        sp_frames.clamp(base_paced, raw_len * 2)
+                    } else {
+                        base_paced
+                    }
+                } else {
+                    base_paced
+                };
+                for k in 0..target_paced {
+                    let src_idx = if target_paced <= 1 {
+                        0
+                    } else {
+                        (k * (raw_len - 1)) / (target_paced - 1)
+                    };
+                    all_frames.push(raw_frames[src_idx].clone());
+                }
+                if chunk_idx + 1 == num_chunks && num_chunks > 1 {
+                    if let Some(last_frame) = raw_frames.last() {
+                        for _ in 0..8 {
+                            all_frames.push(last_frame.clone());
+                        }
+                    }
                 }
             }
+            let win_out_end = all_frames.len().min(total_frames);
+            frame_ranges.push((win_out_start.min(win_out_end), win_out_end));
         }
         drop(vae);
 
@@ -1118,44 +1152,76 @@ pub fn generate_minimax_h3_video_chained_with_options(
                 stage: Some("Video VAE Decoding".into()),
             });
         }
-        full_video
+        (full_video, frame_ranges)
     };
 
     // -----------------------------------------------------------------------
-    // Stage 3B: Continuous Audio VAE Decoding / Reference Audio Preservation
+    // Stage 3B: Scene-Synchronized Audio VAE Decoding & Reference Speech Mixing
     // -----------------------------------------------------------------------
     let actual_duration = (video_cpu.dim(2)? as f64 / 24.0).min(effective_duration);
     let audio_vae_path = models_dir.join("minimax_h3_audio_vae_fp32.safetensors");
     let max_samples = (actual_duration * 32000.0).round() as usize * 2;
     let audio_pcm: Option<Vec<f32>> = if enable_audio {
-        // 1. Decode continuous action audio latents synthesized by MiniMax DiT via BigVGAN Audio Decoder
-        let gen_pcm: Option<Vec<f32>> = if let (true, Some(all_audio_cat)) = (audio_vae_path.exists(), all_audio_latents_cpu.as_ref()) {
+        // 1. Decode per-window action audio latents synthesized by MiniMax DiT via BigVGAN Audio Decoder
+        //    and align each window's audio to its visual scene span `(start_frame, end_frame)` so action
+        //    sound effects and character cries play in lockstep with their visual scenes and finish cleanly.
+        let gen_pcm: Option<Vec<f32>> = if audio_vae_path.exists() && !window_audio_latents_cpu.is_empty() {
             let dev_audio = Device::new_cuda(cuda_device_id)?;
-            let audio_latents_cuda = all_audio_cat.to_device(&dev_audio)?;
             let audio_decoder = BigVGANAudioDecoder::load(&audio_vae_path, &dev_audio)?;
-            let mut pcm = audio_decoder.decode(&audio_latents_cuda)?;
-            println!(
-                "[RTI Pure Rust Pipeline] Stage 3B Audio VAE complete! Decoded continuous {} stereo samples ({:.2}s)",
-                pcm.len() / 2,
-                (pcm.len() / 2) as f64 / 32000.0
-            );
-            drop(audio_decoder);
-            drop(audio_latents_cuda);
-
-            if pcm.len() > max_samples {
-                pcm.truncate(max_samples);
-            } else if pcm.len() < max_samples {
-                pcm.resize(max_samples, 0.0f32);
+            let mut timeline_pcm = vec![0.0f32; max_samples];
+            for (chunk_idx, win_lat_cpu) in window_audio_latents_cpu.iter().enumerate() {
+                let win_lat_cuda = win_lat_cpu.to_device(&dev_audio)?;
+                let win_stereo = audio_decoder.decode(&win_lat_cuda)?;
+                drop(win_lat_cuda);
+                let (f_start, f_end) = window_frame_ranges
+                    .get(chunk_idx)
+                    .copied()
+                    .unwrap_or((0, video_cpu.dim(2)?));
+                if f_end <= f_start || win_stereo.len() < 2 {
+                    continue;
+                }
+                let start_frame_sample = ((f_start as f64 / 24.0) * 32000.0).round() as usize;
+                let end_frame_sample = ((f_end as f64 / 24.0) * 32000.0).round() as usize;
+                let target_frames = end_frame_sample.saturating_sub(start_frame_sample).max(1);
+                let src_frames = win_stereo.len() / 2;
+                let copy_frames = src_frames.min(target_frames);
+                let fade_frames = (copy_frames / 8).clamp(1, 3200);
+                for k in 0..copy_frames {
+                    let dst_frame = start_frame_sample + k;
+                    if dst_frame * 2 + 1 >= max_samples {
+                        break;
+                    }
+                    let env = if k < 640 {
+                        (k as f32 / 640.0).min(1.0)
+                    } else if k + fade_frames > copy_frames {
+                        let rem = (copy_frames - k) as f32 / fade_frames as f32;
+                        0.5 * (1.0 - (std::f32::consts::PI * rem.clamp(0.0, 1.0)).cos())
+                    } else {
+                        1.0
+                    };
+                    timeline_pcm[dst_frame * 2] = (win_stereo[k * 2] * env).clamp(-0.99, 0.99);
+                    timeline_pcm[dst_frame * 2 + 1] = (win_stereo[k * 2 + 1] * env).clamp(-0.99, 0.99);
+                }
             }
-            Some(pcm)
+            drop(audio_decoder);
+            let _ = &all_audio_latents_cpu;
+            println!(
+                "[RTI Pure Rust Pipeline] Stage 3B Audio VAE complete! Decoded scene-synchronized {} stereo samples ({:.2}s)",
+                timeline_pcm.len() / 2,
+                (timeline_pcm.len() / 2) as f64 / 32000.0
+            );
+            Some(timeline_pcm)
         } else {
             None
         };
 
         // 2. Load clean reference speech PCM (silence-trimmed and resampled to 32 kHz stereo) for studio-grade vocal fidelity
         let direct_ref_pcm: Option<Vec<f32>> = if let Some(ref mono_32k) = trimmed_ref_32k {
+            let active_ref_samples = speech_end_sec
+                .map(|s| ((s * 32000.0).round() as usize).min(mono_32k.len()))
+                .unwrap_or(mono_32k.len());
             let mut stereo = Vec::with_capacity(max_samples);
-            for &s in mono_32k {
+            for &s in &mono_32k[..active_ref_samples] {
                 if stereo.len() + 2 > max_samples {
                     break;
                 }
@@ -1167,24 +1233,20 @@ pub fn generate_minimax_h3_video_chained_with_options(
                 stereo.resize(max_samples, 0.0f32);
             }
             println!(
-                "[RTI Pure Rust Pipeline] Stage 3B preserved silence-trimmed reference speech audio ({} stereo samples, {:.2}s @ 32 kHz)",
-                stereo.len() / 2,
-                (stereo.len() / 2) as f64 / 32000.0
+                "[RTI Pure Rust Pipeline] Stage 3B preserved silence-trimmed reference speech audio ({} active stereo samples, {:.2}s @ 32 kHz)",
+                active_ref_samples,
+                active_ref_samples as f64 / 32000.0
             );
             Some(stereo)
         } else if let Some(ref_path) = reference_audio_path {
             if ref_path.is_file() {
                 match crate::inference::ming_tts::read_wav_mono(ref_path) {
                     Ok((mono_samples, sr)) => {
-                        let first_speech_idx = mono_samples
-                            .iter()
-                            .position(|&s| s.abs() > 0.04)
-                            .or_else(|| mono_samples.iter().position(|&s| s.abs() > 0.015))
-                            .unwrap_or(0);
-                        let trim_start = first_speech_idx.saturating_sub((sr as usize) / 20);
-                        let mono_32k = crate::inference::ming_tts::resample_linear(&mono_samples[trim_start..], sr, 32000);
+                        let (trimmed_slice, _, sp_end) = trim_reference_speech_rms(&mono_samples, sr);
+                        let mono_32k = crate::inference::ming_tts::resample_linear(trimmed_slice, sr, 32000);
+                        let active_ref_samples = ((sp_end * 32000.0).round() as usize).min(mono_32k.len());
                         let mut stereo = Vec::with_capacity(max_samples);
-                        for &s in &mono_32k {
+                        for &s in &mono_32k[..active_ref_samples] {
                             if stereo.len() + 2 > max_samples {
                                 break;
                             }

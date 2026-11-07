@@ -1,0 +1,489 @@
+import { RtiDatabase, validateSafetensorsPolicy } from './db.js';
+import { resolveAssetPath, stitchVideoFiles } from './stitcher.js';
+import {
+  renderSequenceStitcherWidget,
+  renderTakeConfigWidget,
+  renderTakePlayerWidget
+} from './widgets.js';
+
+export interface McpToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export const SAFETENSORS_MODEL_CATALOG = [
+  {
+    model_id: 'minimax-h3-fl2va-int8.safetensors',
+    family: 'MiniMax H3 Video+Audio',
+    weights_format: 'safetensors',
+    quantization: 'INT8 + FP8 safetensors bundle',
+    files: [
+      'minimax_h3_dit_fl2va_int8.safetensors',
+      'minimax_h3_video_vae_int8_convrot.safetensors',
+      'minimax_h3_audio_vae_fp16.safetensors',
+      'qwen25_omni_7b_thinker_fp8.safetensors'
+    ],
+    capabilities: ['text-to-video-audio', 'first-frame-conditioning', 'reference-voice-lipsync']
+  },
+  {
+    model_id: 'sdxl-base-1.0.safetensors',
+    family: 'Stable Diffusion XL 1.0',
+    weights_format: 'safetensors',
+    quantization: 'FP16 safetensors',
+    files: ['sd_xl_base_1.0.safetensors'],
+    capabilities: ['text-to-image', 'keyframe-generation']
+  }
+];
+
+export const MCP_TOOLS: McpToolDefinition[] = [
+  {
+    name: 'rti_list_runners',
+    description:
+      'List registered local GPU desktop runners, their online/offline status, VRAM/GPU capabilities, and verified .safetensors model inventory.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenant_id: { type: 'string', description: 'Optional tenant ID filter' }
+      }
+    }
+  },
+  {
+    name: 'rti_get_model_catalog',
+    description:
+      'Return the catalog of supported .safetensors model checkpoints and quantization presets. Strictly enforces the .safetensors-only policy.',
+    inputSchema: {
+      type: 'object',
+      properties: {}
+    }
+  },
+  {
+    name: 'rti_generate_take',
+    description:
+      'Enqueue a video/audio/keyframe generation take on an available local GPU runner. Automatically validates .safetensors model policy and returns the created take_id and job_id.',
+    inputSchema: {
+      type: 'object',
+      required: ['prompt'],
+      properties: {
+        label: { type: 'string', description: 'Human-readable shot title (e.g., "Shot 1 - Opening Pitch")' },
+        prompt: {
+          type: 'string',
+          description:
+            'Detailed visual & audio prompt. Use "Act 1: ... -> Act 2: ... -> Act 3: ..." for multi-beat scenes.'
+        },
+        action: { type: 'string', description: 'Generation action (default: "Generate")' },
+        runner_id: { type: 'string', description: 'Optional specific runner ID' },
+        model_id: {
+          type: 'string',
+          description: 'Model checkpoint (.safetensors only, default: minimax-h3-fl2va-int8.safetensors)'
+        },
+        reference_image_paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional character/style reference image filenames or paths'
+        },
+        reference_audio_path: {
+          type: 'string',
+          description: 'Optional voice/lip-sync WAV filename or path'
+        },
+        first_frame_path: {
+          type: 'string',
+          description: 'Optional initial frame image/video path for seamless shot continuation'
+        },
+        duration_sec: {
+          type: 'number',
+          description: 'Optional target clip duration in seconds (up to 8.0s per take)'
+        }
+      }
+    }
+  },
+  {
+    name: 'rti_get_job_status',
+    description:
+      'Check live generation progress, current pipeline stage, step/chunk counters, ETA, and output asset_id for a job_id or take_id.',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'string', description: 'The job_id or take_id to inspect' }
+      }
+    }
+  },
+  {
+    name: 'rti_list_takes',
+    description: 'List generated and in-progress takes in the flat media library.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          description: 'Optional status filter (pending, generating, completed, failed, cancelled)'
+        }
+      }
+    }
+  },
+  {
+    name: 'rti_get_asset',
+    description:
+      'Retrieve playback URL, local file path, and interactive player widget URL for a completed take or asset_id.',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'string', description: 'A take_id or asset filename (e.g. take_xxx.mp4)' }
+      }
+    }
+  },
+  {
+    name: 'rti_stitch_takes',
+    description:
+      'Stitch an ordered list of preferred take IDs or asset filenames into a single rendered master MP4 via FFmpeg, and return the new master Take and interactive player/stitcher URLs.',
+    inputSchema: {
+      type: 'object',
+      required: ['take_ids'],
+      properties: {
+        take_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Ordered array of take IDs or asset filenames to stitch together'
+        },
+        label: {
+          type: 'string',
+          description: 'Title for the stitched master take (default: "Stitched Master Cut")'
+        },
+        transition: {
+          type: 'string',
+          enum: ['cut', 'crossfade'],
+          description: 'Transition mode between clips (default: "cut")'
+        },
+        crossfade_duration_sec: {
+          type: 'number',
+          description: 'Crossfade duration in seconds when transition is "crossfade"'
+        }
+      }
+    }
+  },
+  {
+    name: 'rti_cancel_job',
+    description: 'Cancel a queued or running generation job or take.',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'string', description: 'The job_id or take_id to cancel' }
+      }
+    }
+  },
+  {
+    name: 'rti_render_widget',
+    description:
+      'Render an interactive Generative UI HTML5 widget (take-config, take-player, or sequence-stitcher) for embedding in chat or opening in the browser.',
+    inputSchema: {
+      type: 'object',
+      required: ['widget'],
+      properties: {
+        widget: {
+          type: 'string',
+          enum: ['take-config', 'take-player', 'sequence-stitcher'],
+          description: 'Widget type to render'
+        },
+        take_id: { type: 'string', description: 'Optional take_id for take-player' },
+        take_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional pre-selected take_ids for sequence-stitcher'
+        },
+        default_prompt: { type: 'string', description: 'Optional initial prompt for take-config' }
+      }
+    }
+  }
+];
+
+export async function executeMcpTool(
+  db: RtiDatabase,
+  baseUrl: string,
+  toolName: string,
+  args: Record<string, unknown> = {},
+  tenantId = 'default-tenant'
+): Promise<unknown> {
+  switch (toolName) {
+    case 'rti_list_runners': {
+      const runners = db.listRunners(typeof args.tenant_id === 'string' ? args.tenant_id : undefined);
+      return { runners };
+    }
+
+    case 'rti_get_model_catalog': {
+      return {
+        policy: 'ONLY .safetensors model weights are permitted.',
+        models: SAFETENSORS_MODEL_CATALOG
+      };
+    }
+
+    case 'rti_generate_take': {
+      const prompt = String(args.prompt || '').trim();
+      if (!prompt) {
+        throw new Error('prompt is required');
+      }
+      const label = String(args.label || 'Take').trim();
+      const modelId = String(args.model_id || 'minimax-h3-fl2va-int8.safetensors');
+      const policyCheck = validateSafetensorsPolicy({ model_id: modelId, ...args });
+      if (!policyCheck.valid) {
+        throw new Error(policyCheck.reason);
+      }
+
+      const payload: Record<string, unknown> = {
+        model_id: modelId,
+        weights_format: 'safetensors'
+      };
+      if (Array.isArray(args.reference_image_paths)) {
+        payload.reference_image_paths = args.reference_image_paths;
+      }
+      if (typeof args.reference_audio_path === 'string') {
+        payload.reference_audio_path = args.reference_audio_path;
+      }
+      if (typeof args.first_frame_path === 'string') {
+        payload.first_frame_path = args.first_frame_path;
+      }
+      if (typeof args.duration_sec === 'number') {
+        payload.duration_sec = Math.min(8.0, Math.max(1.0, args.duration_sec));
+      }
+
+      const { take, job } = db.createTakeAndJob({
+        tenant_id: tenantId,
+        label,
+        prompt,
+        action: typeof args.action === 'string' ? args.action : 'Generate',
+        runner_id: typeof args.runner_id === 'string' ? args.runner_id : null,
+        payload
+      });
+
+      return {
+        take,
+        job,
+        player_widget_url: `${baseUrl}/widgets/take-player?take_id=${encodeURIComponent(take.id)}`,
+        sequence_stitcher_url: `${baseUrl}/widgets/sequence-stitcher`
+      };
+    }
+
+    case 'rti_get_job_status': {
+      const id = String(args.id || '');
+      const { job, take } = db.getJobByIdOrTakeId(id);
+      if (!job && !take) {
+        throw new Error(`No job or take found with id '${id}'`);
+      }
+      return {
+        job,
+        take,
+        asset_url: take?.image ? `${baseUrl}/assets/${encodeURIComponent(take.image)}` : null,
+        player_widget_url: take ? `${baseUrl}/widgets/take-player?take_id=${encodeURIComponent(take.id)}` : null
+      };
+    }
+
+    case 'rti_list_takes': {
+      const status = typeof args.status === 'string' ? args.status : undefined;
+      const takes = db.listTakes(undefined, status);
+      return {
+        takes,
+        sequence_stitcher_url: `${baseUrl}/widgets/sequence-stitcher`
+      };
+    }
+
+    case 'rti_get_asset': {
+      const id = String(args.id || '');
+      const take = db.getTake(id);
+      const assetId = take?.image || id;
+      const localPath = resolveAssetPath(assetId);
+      return {
+        take: take ?? null,
+        asset_id: assetId,
+        asset_url: `${baseUrl}/assets/${encodeURIComponent(assetId)}`,
+        local_path: localPath,
+        exists_on_disk: Boolean(localPath),
+        player_widget_url: take
+          ? `${baseUrl}/widgets/take-player?take_id=${encodeURIComponent(take.id)}`
+          : `${baseUrl}/widgets/sequence-stitcher`
+      };
+    }
+
+    case 'rti_stitch_takes': {
+      const takeIds = Array.isArray(args.take_ids) ? args.take_ids.map(String) : [];
+      if (takeIds.length === 0) {
+        throw new Error('take_ids array must contain at least one take ID or asset filename.');
+      }
+
+      const inputFiles: string[] = [];
+      const resolvedLabels: string[] = [];
+
+      for (const item of takeIds) {
+        const take = db.getTake(item);
+        const assetName = take?.image || item;
+        const resolved = resolveAssetPath(assetName);
+        if (!resolved) {
+          throw new Error(`Media file not found for take/asset '${item}' (asset '${assetName}')`);
+        }
+        inputFiles.push(resolved);
+        resolvedLabels.push(take ? take.label : assetName);
+      }
+
+      const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : 'Stitched Master Cut';
+      const transition = args.transition === 'crossfade' ? 'crossfade' : 'cut';
+      const crossfadeDurationSec =
+        typeof args.crossfade_duration_sec === 'number' ? args.crossfade_duration_sec : 0.25;
+
+      const { assetId, outputPath } = await stitchVideoFiles({
+        inputFiles,
+        transition,
+        crossfadeDurationSec
+      });
+
+      const stitchedTake = db.createCompletedTake({
+        tenant_id: tenantId,
+        label,
+        prompt: `Stitched sequence (${resolvedLabels.join(' -> ')})`,
+        action: 'Stitch',
+        image: assetId
+      });
+
+      return {
+        take: stitchedTake,
+        asset_id: assetId,
+        asset_url: `${baseUrl}/assets/${encodeURIComponent(assetId)}`,
+        local_path: outputPath,
+        player_widget_url: `${baseUrl}/widgets/take-player?take_id=${encodeURIComponent(stitchedTake.id)}`,
+        sequence_stitcher_url: `${baseUrl}/widgets/sequence-stitcher`
+      };
+    }
+
+    case 'rti_cancel_job': {
+      const id = String(args.id || '');
+      return db.cancelJobOrTake(id);
+    }
+
+    case 'rti_render_widget': {
+      const widget = String(args.widget || 'sequence-stitcher');
+      if (widget === 'take-config') {
+        const html = renderTakeConfigWidget({
+          baseUrl,
+          defaultPrompt: typeof args.default_prompt === 'string' ? args.default_prompt : ''
+        });
+        return {
+          widget: 'take-config',
+          widget_url: `${baseUrl}/widgets/take-config`,
+          html
+        };
+      }
+      if (widget === 'take-player') {
+        const takeId = typeof args.take_id === 'string' ? args.take_id : '';
+        const take = takeId ? db.getTake(takeId) : db.listTakes()[0] ?? null;
+        const html = renderTakePlayerWidget({ baseUrl, take });
+        return {
+          widget: 'take-player',
+          widget_url: `${baseUrl}/widgets/take-player${take ? `?take_id=${encodeURIComponent(take.id)}` : ''}`,
+          html
+        };
+      }
+      const takes = db.listTakes();
+      const selectedTakeIds = Array.isArray(args.take_ids) ? args.take_ids.map(String) : undefined;
+      const html = renderSequenceStitcherWidget({ baseUrl, takes, selectedTakeIds });
+      return {
+        widget: 'sequence-stitcher',
+        widget_url: `${baseUrl}/widgets/sequence-stitcher`,
+        html
+      };
+    }
+
+    default:
+      throw new Error(`Unknown MCP tool: ${toolName}`);
+  }
+}
+
+export async function handleMcpJsonRpc(
+  db: RtiDatabase,
+  baseUrl: string,
+  rpcRequest: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const id = rpcRequest.id ?? null;
+  const method = String(rpcRequest.method || '');
+  const params = (rpcRequest.params as Record<string, unknown>) || {};
+
+  try {
+    if (method === 'initialize') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: '2024-11-05',
+          capabilities: {
+            tools: { listChanged: false }
+          },
+          serverInfo: {
+            name: 'rti-mcp-server',
+            version: '1.0.0'
+          }
+        }
+      };
+    }
+
+    if (method === 'notifications/initialized' || method === 'ping') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {}
+      };
+    }
+
+    if (method === 'tools/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          tools: MCP_TOOLS
+        }
+      };
+    }
+
+    if (method === 'tools/call') {
+      const toolName = String(params.name || '');
+      const toolArgs = (params.arguments as Record<string, unknown>) || {};
+      const output = await executeMcpTool(db, baseUrl, toolName, toolArgs);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(output, null, 2)
+            }
+          ],
+          structuredContent: output,
+          isError: false
+        }
+      };
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: {
+        code: -32601,
+        message: `Method not found: ${method}`
+      }
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ error: message }, null, 2)
+          }
+        ],
+        isError: true
+      }
+    };
+  }
+}

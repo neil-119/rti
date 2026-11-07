@@ -1,0 +1,1023 @@
+import { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface RunnerInventoryItem {
+  model_id: string;
+  quantization: string;
+  size_bytes: number;
+  status: string;
+  weights_format?: string;
+}
+
+export interface RunnerRecord {
+  id: string;
+  tenant_id: string;
+  firebase_uid: string;
+  name: string;
+  status: string;
+  capabilities: Record<string, unknown>;
+  inventory: RunnerInventoryItem[];
+  auto_unload_models: boolean;
+  last_seen_at: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface TakeRecord {
+  id: string;
+  tenant_id: string;
+  scene_id: string | null;
+  character_id: string | null;
+  label: string;
+  prompt: string;
+  action: string;
+  status: string;
+  image: string | null;
+  progress: number;
+  step: number | null;
+  total_steps: number | null;
+  chunk: number | null;
+  total_chunks: number | null;
+  stage: string | null;
+  eta_seconds: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface JobRecord {
+  id: string;
+  tenant_id: string;
+  runner_id: string | null;
+  take_id: string | null;
+  job_type: string;
+  status: string;
+  priority: number;
+  payload: Record<string, unknown>;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface OutboundMessageRecord {
+  id: string;
+  tenant_id: string;
+  runner_id: string;
+  kind: string;
+  payload: Record<string, unknown>;
+  acked: boolean;
+  created_at: number;
+}
+
+export interface RunnerMessageReceiptRecord {
+  id: string;
+  tenant_id: string;
+  runner_id: string;
+  client_message_id: string;
+  kind: string;
+  payload: Record<string, unknown>;
+  created_at: number;
+}
+
+export interface MembershipRecord {
+  id: string;
+  tenant_id: string;
+  firebase_uid: string;
+  role: string;
+  tenant_name: string;
+}
+
+const PROHIBITED_WEIGHT_EXTENSIONS = ['.ckpt', '.pt', '.bin', '.pth', '.pickle', '.pkl'];
+
+/**
+ * Enforces the RTI Model Weight File Format Policy:
+ * ONLY `.safetensors` is permitted across all model discovery, quantization catalogs,
+ * runner downloads, and runtime model loading.
+ */
+export function validateSafetensorsPolicy(input: unknown): { valid: boolean; reason?: string } {
+  const serialized = typeof input === 'string' ? input : JSON.stringify(input ?? {});
+  const lower = serialized.toLowerCase();
+  for (const ext of PROHIBITED_WEIGHT_EXTENSIONS) {
+    // Match extension at end of string or before quote/whitespace/punctuation
+    const regex = new RegExp(`\\${ext}(?:["'\\s,}\\]?]|$)`, 'i');
+    if (regex.test(lower)) {
+      return {
+        valid: false,
+        reason: `Model Weight File Format Policy violation: prohibited legacy format '${ext}' detected. Only '.safetensors' is permitted.`
+      };
+    }
+  }
+  return { valid: true };
+}
+
+export class RtiDatabase {
+  public readonly db: DatabaseSync;
+  private inboxListeners = new Map<string, Set<() => void>>();
+
+  constructor(sqlitePath?: string) {
+    const resolvedPath = sqlitePath || process.env.RTI_SQLITE_PATH || ':memory:';
+    if (resolvedPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(resolvedPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS tenants (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS memberships (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        firebase_uid TEXT NOT NULL,
+        role TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE(tenant_id, firebase_uid)
+      );
+
+      CREATE TABLE IF NOT EXISTS runner_codes (
+        code TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        firebase_uid TEXT NOT NULL,
+        code_challenge TEXT,
+        state TEXT,
+        expires_at INTEGER NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS runners (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        firebase_uid TEXT NOT NULL,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'online',
+        capabilities_json TEXT NOT NULL DEFAULT '{}',
+        inventory_json TEXT NOT NULL DEFAULT '[]',
+        auto_unload_models INTEGER NOT NULL DEFAULT 0,
+        last_seen_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS takes (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        scene_id TEXT,
+        character_id TEXT,
+        label TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        action TEXT NOT NULL DEFAULT 'Generate',
+        status TEXT NOT NULL DEFAULT 'pending',
+        image TEXT,
+        progress INTEGER NOT NULL DEFAULT 0,
+        step INTEGER,
+        total_steps INTEGER,
+        chunk INTEGER,
+        total_chunks INTEGER,
+        stage TEXT,
+        eta_seconds INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        runner_id TEXT,
+        take_id TEXT,
+        job_type TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        priority INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS outbound_messages (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        runner_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        acked INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS runner_messages (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        runner_id TEXT NOT NULL,
+        client_message_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        UNIQUE(runner_id, client_message_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS signal_messages (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        from_peer TEXT NOT NULL,
+        to_peer TEXT NOT NULL,
+        msg_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  public nowEpochSeconds(): number {
+    return Math.floor(Date.now() / 1000);
+  }
+
+  public notifyRunnerInbox(runnerId?: string | null): void {
+    if (runnerId) {
+      const set = this.inboxListeners.get(runnerId);
+      if (set) {
+        for (const fn of set) fn();
+      }
+    }
+    const wildcard = this.inboxListeners.get('*');
+    if (wildcard) {
+      for (const fn of wildcard) fn();
+    }
+  }
+
+  public subscribeRunnerInbox(runnerId: string, cb: () => void): () => void {
+    let set = this.inboxListeners.get(runnerId);
+    if (!set) {
+      set = new Set();
+      this.inboxListeners.set(runnerId, set);
+    }
+    set.add(cb);
+    let wild = this.inboxListeners.get('*');
+    if (!wild) {
+      wild = new Set();
+      this.inboxListeners.set('*', wild);
+    }
+    wild.add(cb);
+    return () => {
+      set?.delete(cb);
+      wild?.delete(cb);
+    };
+  }
+
+  public ensureUserSession(uid: string, preferredTenantId?: string): MembershipRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT m.id, m.tenant_id, m.firebase_uid, m.role, t.name AS tenant_name
+         FROM memberships m
+         JOIN tenants t ON t.id = m.tenant_id
+         WHERE m.firebase_uid = ?`
+      )
+      .all(uid) as unknown as MembershipRecord[];
+
+    if (rows.length > 0) {
+      if (preferredTenantId && !rows.some((r) => r.tenant_id === preferredTenantId)) {
+        return [this.ensureTenantMembership(uid, preferredTenantId), ...rows];
+      }
+      return rows;
+    }
+
+    const defaultTenantId = preferredTenantId || 'default-tenant';
+    return [this.ensureTenantMembership(uid, defaultTenantId)];
+  }
+
+  public ensureTenantMembership(uid: string, tenantId: string, tenantName = 'RTI Local Workspace'): MembershipRecord {
+    const now = this.nowEpochSeconds();
+    this.db
+      .prepare(`INSERT OR IGNORE INTO tenants (id, name, created_at) VALUES (?, ?, ?)`)
+      .run(tenantId, tenantName, now);
+
+    const existing = this.db
+      .prepare(
+        `SELECT m.id, m.tenant_id, m.firebase_uid, m.role, t.name AS tenant_name
+         FROM memberships m
+         JOIN tenants t ON t.id = m.tenant_id
+         WHERE m.tenant_id = ? AND m.firebase_uid = ?`
+      )
+      .get(tenantId, uid) as unknown as MembershipRecord | undefined;
+
+    if (existing) {
+      return existing;
+    }
+
+    const id = crypto.randomUUID();
+    this.db
+      .prepare(`INSERT INTO memberships (id, tenant_id, firebase_uid, role, created_at) VALUES (?, ?, ?, 'owner', ?)`)
+      .run(id, tenantId, uid, now);
+
+    return {
+      id,
+      tenant_id: tenantId,
+      firebase_uid: uid,
+      role: 'owner',
+      tenant_name: tenantName
+    };
+  }
+
+  public createRunnerCode(
+    tenantId: string,
+    uid: string,
+    codeChallenge?: string,
+    state?: string
+  ): string {
+    const code = crypto.randomBytes(24).toString('base64url');
+    const expiresAt = this.nowEpochSeconds() + 600;
+    this.db
+      .prepare(
+        `INSERT INTO runner_codes (code, tenant_id, firebase_uid, code_challenge, state, expires_at, used)
+         VALUES (?, ?, ?, ?, ?, ?, 0)`
+      )
+      .run(code, tenantId, uid, codeChallenge ?? null, state ?? null, expiresAt);
+    return code;
+  }
+
+  public exchangeRunnerCode(
+    code: string,
+    codeVerifier?: string,
+    state?: string
+  ): { tenant_id: string; firebase_uid: string } | null {
+    const row = this.db
+      .prepare(`SELECT * FROM runner_codes WHERE code = ?`)
+      .get(code) as
+      | {
+          code: string;
+          tenant_id: string;
+          firebase_uid: string;
+          code_challenge: string | null;
+          state: string | null;
+          expires_at: number;
+          used: number;
+        }
+      | undefined;
+
+    if (!row || row.used !== 0 || row.expires_at < this.nowEpochSeconds()) {
+      return null;
+    }
+
+    if (row.state && state && row.state !== state) {
+      return null;
+    }
+
+    if (row.code_challenge) {
+      if (!codeVerifier) return null;
+      const computedChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+      if (computedChallenge !== row.code_challenge && codeVerifier !== row.code_challenge) {
+        return null;
+      }
+    }
+
+    this.db.prepare(`UPDATE runner_codes SET used = 1 WHERE code = ?`).run(code);
+    return {
+      tenant_id: row.tenant_id,
+      firebase_uid: row.firebase_uid
+    };
+  }
+
+  private mapRunnerRow(row: Record<string, unknown>): RunnerRecord {
+    return {
+      id: String(row.id),
+      tenant_id: String(row.tenant_id),
+      firebase_uid: String(row.firebase_uid),
+      name: String(row.name),
+      status: String(row.status),
+      capabilities: JSON.parse(String(row.capabilities_json || '{}')),
+      inventory: JSON.parse(String(row.inventory_json || '[]')),
+      auto_unload_models: Boolean(row.auto_unload_models),
+      last_seen_at: Number(row.last_seen_at),
+      created_at: Number(row.created_at),
+      updated_at: Number(row.updated_at)
+    };
+  }
+
+  public listRunners(tenantId?: string): RunnerRecord[] {
+    const rows = tenantId
+      ? (this.db
+          .prepare(`SELECT * FROM runners WHERE tenant_id = ? ORDER BY updated_at DESC`)
+          .all(tenantId) as Record<string, unknown>[])
+      : (this.db.prepare(`SELECT * FROM runners ORDER BY updated_at DESC`).all() as Record<string, unknown>[]);
+    return rows.map((r) => this.mapRunnerRow(r));
+  }
+
+  public getRunner(id: string): RunnerRecord | null {
+    const row = this.db.prepare(`SELECT * FROM runners WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapRunnerRow(row) : null;
+  }
+
+  public registerRunner(params: {
+    tenant_id: string;
+    firebase_uid: string;
+    name: string;
+    capabilities?: Record<string, unknown>;
+    inventory?: RunnerInventoryItem[];
+  }): RunnerRecord {
+    const check = validateSafetensorsPolicy(params.inventory ?? []);
+    if (!check.valid) {
+      throw new Error(check.reason);
+    }
+
+    const now = this.nowEpochSeconds();
+    const existing = this.db
+      .prepare(`SELECT * FROM runners WHERE tenant_id = ? AND name = ?`)
+      .get(params.tenant_id, params.name) as Record<string, unknown> | undefined;
+
+    if (existing) {
+      const id = String(existing.id);
+      const capabilities = params.capabilities ?? JSON.parse(String(existing.capabilities_json || '{}'));
+      const inventory = params.inventory ?? JSON.parse(String(existing.inventory_json || '[]'));
+      this.db
+        .prepare(
+          `UPDATE runners
+           SET status = 'online',
+               capabilities_json = ?,
+               inventory_json = ?,
+               last_seen_at = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(JSON.stringify(capabilities), JSON.stringify(inventory), now, now, id);
+      return this.getRunner(id)!;
+    }
+
+    const id = crypto.randomUUID();
+    const capabilities = params.capabilities ?? {};
+    const inventory = (params.inventory ?? []).map((item) => ({
+      ...item,
+      weights_format: 'safetensors'
+    }));
+
+    this.db
+      .prepare(
+        `INSERT INTO runners (
+          id, tenant_id, firebase_uid, name, status,
+          capabilities_json, inventory_json, auto_unload_models,
+          last_seen_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'online', ?, ?, 0, ?, ?, ?)`
+      )
+      .run(
+        id,
+        params.tenant_id,
+        params.firebase_uid,
+        params.name,
+        JSON.stringify(capabilities),
+        JSON.stringify(inventory),
+        now,
+        now,
+        now
+      );
+
+    return this.getRunner(id)!;
+  }
+
+  public updateRunner(
+    id: string,
+    patch: {
+      name?: string;
+      status?: string;
+      capabilities?: Record<string, unknown>;
+      inventory?: RunnerInventoryItem[];
+      auto_unload_models?: boolean;
+    }
+  ): RunnerRecord | null {
+    const existing = this.getRunner(id);
+    if (!existing) return null;
+
+    if (patch.inventory) {
+      const check = validateSafetensorsPolicy(patch.inventory);
+      if (!check.valid) {
+        throw new Error(check.reason);
+      }
+    }
+
+    const now = this.nowEpochSeconds();
+    const name = patch.name ?? existing.name;
+    const status = patch.status ?? existing.status;
+    const capabilities = patch.capabilities ?? existing.capabilities;
+    const inventory = (patch.inventory ?? existing.inventory).map((item) => ({
+      ...item,
+      weights_format: 'safetensors'
+    }));
+    const autoUnload = patch.auto_unload_models ?? existing.auto_unload_models;
+
+    this.db
+      .prepare(
+        `UPDATE runners
+         SET name = ?,
+             status = ?,
+             capabilities_json = ?,
+             inventory_json = ?,
+             auto_unload_models = ?,
+             last_seen_at = ?,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        name,
+        status,
+        JSON.stringify(capabilities),
+        JSON.stringify(inventory),
+        autoUnload ? 1 : 0,
+        now,
+        now,
+        id
+      );
+
+    return this.getRunner(id);
+  }
+
+  public touchRunnerHeartbeat(id: string, status = 'online'): RunnerRecord | null {
+    const now = this.nowEpochSeconds();
+    this.db
+      .prepare(`UPDATE runners SET status = ?, last_seen_at = ?, updated_at = ? WHERE id = ?`)
+      .run(status, now, now, id);
+    return this.getRunner(id);
+  }
+
+  public deleteRunner(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM runners WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  private mapTakeRow(row: Record<string, unknown>): TakeRecord {
+    return {
+      id: String(row.id),
+      tenant_id: String(row.tenant_id),
+      scene_id: row.scene_id ? String(row.scene_id) : null,
+      character_id: row.character_id ? String(row.character_id) : null,
+      label: String(row.label),
+      prompt: String(row.prompt),
+      action: String(row.action),
+      status: String(row.status),
+      image: row.image ? String(row.image) : null,
+      progress: Number(row.progress ?? 0),
+      step: row.step != null ? Number(row.step) : null,
+      total_steps: row.total_steps != null ? Number(row.total_steps) : null,
+      chunk: row.chunk != null ? Number(row.chunk) : null,
+      total_chunks: row.total_chunks != null ? Number(row.total_chunks) : null,
+      stage: row.stage != null ? String(row.stage) : null,
+      eta_seconds: row.eta_seconds != null ? Number(row.eta_seconds) : null,
+      created_at: Number(row.created_at),
+      updated_at: Number(row.updated_at)
+    };
+  }
+
+  public listTakes(tenantId?: string, statusFilter?: string): TakeRecord[] {
+    let sql = `SELECT * FROM takes`;
+    const conditions: string[] = [];
+    const args: (string | number)[] = [];
+    if (tenantId) {
+      conditions.push(`tenant_id = ?`);
+      args.push(tenantId);
+    }
+    if (statusFilter) {
+      conditions.push(`status = ?`);
+      args.push(statusFilter);
+    }
+    if (conditions.length > 0) {
+      sql += ` WHERE ` + conditions.join(' AND ');
+    }
+    sql += ` ORDER BY created_at DESC`;
+    const rows = this.db.prepare(sql).all(...args) as Record<string, unknown>[];
+    return rows.map((r) => this.mapTakeRow(r));
+  }
+
+  public getTake(id: string): TakeRecord | null {
+    const row = this.db.prepare(`SELECT * FROM takes WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapTakeRow(row) : null;
+  }
+
+  public createTakeAndJob(params: {
+    tenant_id: string;
+    label: string;
+    prompt: string;
+    action?: string;
+    runner_id?: string | null;
+    priority?: number;
+    payload?: Record<string, unknown>;
+  }): { take: TakeRecord; job: JobRecord } {
+    const check = validateSafetensorsPolicy(params.payload ?? {});
+    if (!check.valid) {
+      throw new Error(check.reason);
+    }
+
+    const now = this.nowEpochSeconds();
+    const takeId = crypto.randomUUID();
+    const jobId = crypto.randomUUID();
+    const action = params.action || 'Generate';
+
+    this.db
+      .prepare(
+        `INSERT INTO takes (
+          id, tenant_id, scene_id, character_id, label, prompt, action,
+          status, image, progress, created_at, updated_at
+        ) VALUES (?, ?, NULL, NULL, ?, ?, ?, 'pending', NULL, 0, ?, ?)`
+      )
+      .run(takeId, params.tenant_id, params.label, params.prompt, action, now, now);
+
+    const jobPayload: Record<string, unknown> = {
+      ...(params.payload ?? {}),
+      take_id: takeId,
+      label: params.label,
+      prompt: params.prompt,
+      action,
+      weights_format: 'safetensors'
+    };
+
+    this.db
+      .prepare(
+        `INSERT INTO jobs (
+          id, tenant_id, runner_id, take_id, job_type, status, priority,
+          payload_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'generate_take', 'queued', ?, ?, ?, ?)`
+      )
+      .run(
+        jobId,
+        params.tenant_id,
+        params.runner_id ?? null,
+        takeId,
+        params.priority ?? 0,
+        JSON.stringify(jobPayload),
+        now,
+        now
+      );
+
+    this.notifyRunnerInbox(params.runner_id);
+    return {
+      take: this.getTake(takeId)!,
+      job: this.getJob(jobId)!
+    };
+  }
+
+  public createCompletedTake(params: {
+    tenant_id: string;
+    label: string;
+    prompt: string;
+    action?: string;
+    image: string;
+  }): TakeRecord {
+    const now = this.nowEpochSeconds();
+    const takeId = crypto.randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO takes (
+          id, tenant_id, scene_id, character_id, label, prompt, action,
+          status, image, progress, stage, created_at, updated_at
+        ) VALUES (?, ?, NULL, NULL, ?, ?, ?, 'completed', ?, 100, 'Complete', ?, ?)`
+      )
+      .run(takeId, params.tenant_id, params.label, params.prompt, params.action || 'Stitch', params.image, now, now);
+    return this.getTake(takeId)!;
+  }
+
+  public updateTake(
+    id: string,
+    patch: Partial<{
+      label: string;
+      prompt: string;
+      action: string;
+      status: string;
+      image: string | null;
+      progress: number;
+      step: number | null;
+      total_steps: number | null;
+      chunk: number | null;
+      total_chunks: number | null;
+      stage: string | null;
+      eta_seconds: number | null;
+    }>
+  ): TakeRecord | null {
+    const existing = this.getTake(id);
+    if (!existing) return null;
+    const now = this.nowEpochSeconds();
+    this.db
+      .prepare(
+        `UPDATE takes
+         SET label = ?,
+             prompt = ?,
+             action = ?,
+             status = ?,
+             image = ?,
+             progress = ?,
+             step = ?,
+             total_steps = ?,
+             chunk = ?,
+             total_chunks = ?,
+             stage = ?,
+             eta_seconds = ?,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.label ?? existing.label,
+        patch.prompt ?? existing.prompt,
+        patch.action ?? existing.action,
+        patch.status ?? existing.status,
+        patch.image !== undefined ? patch.image : existing.image,
+        patch.progress ?? existing.progress,
+        patch.step !== undefined ? patch.step : existing.step,
+        patch.total_steps !== undefined ? patch.total_steps : existing.total_steps,
+        patch.chunk !== undefined ? patch.chunk : existing.chunk,
+        patch.total_chunks !== undefined ? patch.total_chunks : existing.total_chunks,
+        patch.stage !== undefined ? patch.stage : existing.stage,
+        patch.eta_seconds !== undefined ? patch.eta_seconds : existing.eta_seconds,
+        now,
+        id
+      );
+    return this.getTake(id);
+  }
+
+  public deleteTake(id: string): boolean {
+    this.db.prepare(`DELETE FROM jobs WHERE take_id = ?`).run(id);
+    const res = this.db.prepare(`DELETE FROM takes WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  private mapJobRow(row: Record<string, unknown>): JobRecord {
+    return {
+      id: String(row.id),
+      tenant_id: String(row.tenant_id),
+      runner_id: row.runner_id ? String(row.runner_id) : null,
+      take_id: row.take_id ? String(row.take_id) : null,
+      job_type: String(row.job_type),
+      status: String(row.status),
+      priority: Number(row.priority ?? 0),
+      payload: JSON.parse(String(row.payload_json || '{}')),
+      created_at: Number(row.created_at),
+      updated_at: Number(row.updated_at)
+    };
+  }
+
+  public getJob(id: string): JobRecord | null {
+    const row = this.db.prepare(`SELECT * FROM jobs WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapJobRow(row) : null;
+  }
+
+  public getJobByIdOrTakeId(idOrTakeId: string): { job: JobRecord | null; take: TakeRecord | null } {
+    const job = this.getJob(idOrTakeId);
+    if (job) {
+      const take = job.take_id ? this.getTake(job.take_id) : null;
+      return { job, take };
+    }
+    const take = this.getTake(idOrTakeId);
+    if (take) {
+      const jobRow = this.db
+        .prepare(`SELECT * FROM jobs WHERE take_id = ? ORDER BY created_at DESC LIMIT 1`)
+        .get(take.id) as Record<string, unknown> | undefined;
+      return { job: jobRow ? this.mapJobRow(jobRow) : null, take };
+    }
+    return { job: null, take: null };
+  }
+
+  public listRunnerJobs(runnerId: string, tenantId?: string): JobRecord[] {
+    const runner = this.getRunner(runnerId);
+    const tId = tenantId || runner?.tenant_id;
+    const rows = tId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM jobs
+             WHERE tenant_id = ? AND (runner_id = ? OR runner_id IS NULL)
+             ORDER BY priority DESC, created_at ASC`
+          )
+          .all(tId, runnerId) as Record<string, unknown>[])
+      : (this.db
+          .prepare(`SELECT * FROM jobs WHERE runner_id = ? OR runner_id IS NULL ORDER BY priority DESC, created_at ASC`)
+          .all(runnerId) as Record<string, unknown>[]);
+    return rows.map((r) => this.mapJobRow(r));
+  }
+
+  public fetchRunnerInbox(runnerId: string): { jobs: JobRecord[]; messages: OutboundMessageRecord[] } {
+    const runner = this.getRunner(runnerId);
+    const tenantId = runner?.tenant_id;
+    const jobRows = tenantId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM jobs
+             WHERE status = 'queued' AND tenant_id = ? AND (runner_id = ? OR runner_id IS NULL)
+             ORDER BY priority DESC, created_at ASC`
+          )
+          .all(tenantId, runnerId) as Record<string, unknown>[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM jobs
+             WHERE status = 'queued' AND (runner_id = ? OR runner_id IS NULL)
+             ORDER BY priority DESC, created_at ASC`
+          )
+          .all(runnerId) as Record<string, unknown>[]);
+
+    const msgRows = this.db
+      .prepare(`SELECT * FROM outbound_messages WHERE runner_id = ? AND acked = 0 ORDER BY created_at ASC`)
+      .all(runnerId) as Record<string, unknown>[];
+
+    return {
+      jobs: jobRows.map((r) => this.mapJobRow(r)),
+      messages: msgRows.map((m) => ({
+        id: String(m.id),
+        tenant_id: String(m.tenant_id),
+        runner_id: String(m.runner_id),
+        kind: String(m.kind),
+        payload: JSON.parse(String(m.payload_json || '{}')),
+        acked: Boolean(m.acked),
+        created_at: Number(m.created_at)
+      }))
+    };
+  }
+
+  public ackRunnerInbox(
+    runnerId: string,
+    jobIds: string[],
+    messageIds: string[]
+  ): { jobs_acked: number; messages_acked: number } {
+    const now = this.nowEpochSeconds();
+    let jobsAcked = 0;
+    let messagesAcked = 0;
+
+    for (const jobId of jobIds) {
+      const job = this.getJob(jobId);
+      if (!job) continue;
+      const res = this.db
+        .prepare(`UPDATE jobs SET status = 'running', runner_id = ?, updated_at = ? WHERE id = ? AND status = 'queued'`)
+        .run(runnerId, now, jobId);
+      if (Number(res.changes) > 0) {
+        jobsAcked++;
+        if (job.take_id) {
+          this.updateTake(job.take_id, { status: 'generating', stage: 'Starting...' });
+        }
+      }
+    }
+
+    for (const msgId of messageIds) {
+      const res = this.db
+        .prepare(`UPDATE outbound_messages SET acked = 1 WHERE id = ? AND runner_id = ?`)
+        .run(msgId, runnerId);
+      if (Number(res.changes) > 0) {
+        messagesAcked++;
+      }
+    }
+
+    return { jobs_acked: jobsAcked, messages_acked: messagesAcked };
+  }
+
+  public enqueueOutboundMessage(params: {
+    tenant_id: string;
+    runner_id: string;
+    kind: string;
+    payload: Record<string, unknown>;
+  }): OutboundMessageRecord {
+    const id = crypto.randomUUID();
+    const now = this.nowEpochSeconds();
+    this.db
+      .prepare(
+        `INSERT INTO outbound_messages (id, tenant_id, runner_id, kind, payload_json, acked, created_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?)`
+      )
+      .run(id, params.tenant_id, params.runner_id, params.kind, JSON.stringify(params.payload), now);
+    this.notifyRunnerInbox(params.runner_id);
+    return {
+      id,
+      tenant_id: params.tenant_id,
+      runner_id: params.runner_id,
+      kind: params.kind,
+      payload: params.payload,
+      acked: false,
+      created_at: now
+    };
+  }
+
+  public cancelJobOrTake(idOrTakeId: string): { cancelled: boolean; job: JobRecord | null; take: TakeRecord | null } {
+    const { job, take } = this.getJobByIdOrTakeId(idOrTakeId);
+    if (!job && !take) {
+      return { cancelled: false, job: null, take: null };
+    }
+    const now = this.nowEpochSeconds();
+    if (job) {
+      this.db.prepare(`UPDATE jobs SET status = 'cancelled', updated_at = ? WHERE id = ?`).run(now, job.id);
+      if (job.runner_id) {
+        this.enqueueOutboundMessage({
+          tenant_id: job.tenant_id,
+          runner_id: job.runner_id,
+          kind: 'cancel_job',
+          payload: { job_id: job.id, take_id: job.take_id }
+        });
+      }
+    }
+    if (take) {
+      this.updateTake(take.id, { status: 'cancelled', stage: 'Cancelled' });
+    }
+    return {
+      cancelled: true,
+      job: job ? this.getJob(job.id) : null,
+      take: take ? this.getTake(take.id) : null
+    };
+  }
+
+  public recordRunnerMessage(params: {
+    runner_id: string;
+    client_message_id: string;
+    kind: string;
+    payload: Record<string, unknown>;
+  }): { id: string; client_message_id: string; created: boolean } {
+    const existing = this.db
+      .prepare(`SELECT id, client_message_id FROM runner_messages WHERE runner_id = ? AND client_message_id = ?`)
+      .get(params.runner_id, params.client_message_id) as { id: string; client_message_id: string } | undefined;
+
+    if (existing) {
+      return {
+        id: existing.id,
+        client_message_id: existing.client_message_id,
+        created: false
+      };
+    }
+
+    const runner = this.getRunner(params.runner_id);
+    const tenantId = runner?.tenant_id ?? 'default-tenant';
+    const id = crypto.randomUUID();
+    const now = this.nowEpochSeconds();
+
+    this.db
+      .prepare(
+        `INSERT INTO runner_messages (id, tenant_id, runner_id, client_message_id, kind, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, tenantId, params.runner_id, params.client_message_id, params.kind, JSON.stringify(params.payload), now);
+
+    this.touchRunnerHeartbeat(params.runner_id, 'online');
+
+    // Side-effects on job & take state matching `archive/backend/src/api/runners.rs`
+    const p = params.payload;
+    const jobId = typeof p.job_id === 'string' ? p.job_id : null;
+    const takeIdFromJob = jobId ? this.getJob(jobId)?.take_id ?? null : null;
+    const takeId = typeof p.take_id === 'string' ? p.take_id : takeIdFromJob;
+
+    if (params.kind === 'job_progress') {
+      if (jobId) {
+        this.db.prepare(`UPDATE jobs SET status = 'running', updated_at = ? WHERE id = ?`).run(now, jobId);
+      }
+      if (takeId) {
+        this.updateTake(takeId, {
+          status: 'generating',
+          progress: typeof p.progress === 'number' ? Math.max(0, Math.min(99, Math.round(p.progress))) : undefined,
+          step: typeof p.step === 'number' ? p.step : undefined,
+          total_steps: typeof p.total_steps === 'number' ? p.total_steps : undefined,
+          chunk: typeof p.chunk === 'number' ? p.chunk : undefined,
+          total_chunks: typeof p.total_chunks === 'number' ? p.total_chunks : undefined,
+          stage: typeof p.stage === 'string' ? p.stage : undefined,
+          eta_seconds: typeof p.eta_seconds === 'number' ? p.eta_seconds : undefined
+        });
+      }
+    } else if (params.kind === 'job_complete') {
+      if (jobId) {
+        this.db.prepare(`UPDATE jobs SET status = 'completed', updated_at = ? WHERE id = ?`).run(now, jobId);
+      }
+      if (takeId) {
+        const assetId = typeof p.asset_id === 'string' ? p.asset_id : typeof p.image === 'string' ? p.image : null;
+        this.updateTake(takeId, {
+          status: 'completed',
+          image: assetId,
+          progress: 100,
+          stage: 'Complete',
+          eta_seconds: 0
+        });
+      }
+    } else if (params.kind === 'job_failed') {
+      if (jobId) {
+        this.db.prepare(`UPDATE jobs SET status = 'failed', updated_at = ? WHERE id = ?`).run(now, jobId);
+      }
+      if (takeId) {
+        const errStage = typeof p.error === 'string' ? `Failed: ${p.error}` : 'Failed';
+        this.updateTake(takeId, {
+          status: 'failed',
+          stage: errStage
+        });
+      }
+    }
+
+    return {
+      id,
+      client_message_id: params.client_message_id,
+      created: true
+    };
+  }
+
+  public listRunnerReceipts(runnerId: string): RunnerMessageReceiptRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM runner_messages WHERE runner_id = ? ORDER BY created_at DESC LIMIT 100`)
+      .all(runnerId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      runner_id: String(r.runner_id),
+      client_message_id: String(r.client_message_id),
+      kind: String(r.kind),
+      payload: JSON.parse(String(r.payload_json || '{}')),
+      created_at: Number(r.created_at)
+    }));
+  }
+}
