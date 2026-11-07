@@ -1,8 +1,16 @@
+import os from 'node:os';
+import path from 'node:path';
 import readline from 'node:readline';
 import { RtiDatabase } from './db.js';
 import { handleMcpJsonRpc } from './mcp.js';
 
-const db = new RtiDatabase(process.env.RTI_SQLITE_PATH || '/data/rti.sqlite');
+const defaultDbPath =
+  process.env.RTI_SQLITE_PATH ||
+  (process.platform === 'win32'
+    ? path.join(os.homedir(), '.rti', 'rti.sqlite')
+    : '/data/rti.sqlite');
+
+const db = new RtiDatabase(defaultDbPath);
 const baseUrl = process.env.RTI_SERVER_URL || 'http://localhost:8081';
 
 const rl = readline.createInterface({

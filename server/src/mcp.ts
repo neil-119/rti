@@ -1,5 +1,5 @@
 import { RtiDatabase, validateSafetensorsPolicy } from './db.js';
-import { resolveAssetPath, stitchVideoFiles } from './stitcher.js';
+import { ClipTrimOptions, resolveAssetPath, stitchVideoFiles } from './stitcher.js';
 import {
   renderSequenceStitcherWidget,
   renderTakeConfigWidget,
@@ -10,6 +10,13 @@ export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+}
+
+export interface McpResourceDefinition {
+  uri: string;
+  name: string;
+  description: string;
+  mimeType: string;
 }
 
 export const SAFETENSORS_MODEL_CATALOG = [
@@ -27,12 +34,57 @@ export const SAFETENSORS_MODEL_CATALOG = [
     capabilities: ['text-to-video-audio', 'first-frame-conditioning', 'reference-voice-lipsync']
   },
   {
+    model_id: 'minimax-h3-fastvideo-8step.safetensors',
+    family: 'FastVideo FastH3 8-Step Distilled',
+    weights_format: 'safetensors',
+    quantization: 'INT8 Distilled safetensors',
+    files: ['fastvideo_fasth3_8step_int8.safetensors'],
+    capabilities: ['fast-text-to-video-audio', 'rapid-prototyping']
+  },
+  {
+    model_id: 'wan-2.1-t2v-14b-fp8.safetensors',
+    family: 'Wan 2.1 14B Cinema',
+    weights_format: 'safetensors',
+    quantization: 'FP8 Scaled safetensors',
+    files: ['wan2.1_t2v_14B_fp8_e4m3fn.safetensors'],
+    capabilities: ['high-resolution-video', 'complex-motion']
+  },
+  {
+    model_id: 'ming-3.0-tts-0.5b.safetensors',
+    family: 'Ming 3.0 TTS Voice Synth',
+    weights_format: 'safetensors',
+    quantization: 'FP16 safetensors',
+    files: ['ming3.0_tts_0.5b.safetensors', 'campplus.safetensors'],
+    capabilities: ['zero-shot-voice-cloning', '44.1khz-speech-synthesis']
+  },
+  {
     model_id: 'sdxl-base-1.0.safetensors',
     family: 'Stable Diffusion XL 1.0',
     weights_format: 'safetensors',
     quantization: 'FP16 safetensors',
     files: ['sd_xl_base_1.0.safetensors'],
     capabilities: ['text-to-image', 'keyframe-generation']
+  }
+];
+
+export const MCP_RESOURCES: McpResourceDefinition[] = [
+  {
+    uri: 'rti://runners',
+    name: 'Active GPU Runners',
+    description: 'List of active local GPU runners, VRAM metrics, and verified .safetensors model inventory.',
+    mimeType: 'application/json'
+  },
+  {
+    uri: 'rti://takes',
+    name: 'Takes Library',
+    description: 'Flat media library of all generated and in-progress takes, prompts, and output asset links.',
+    mimeType: 'application/json'
+  },
+  {
+    uri: 'rti://catalog',
+    name: 'Model Weights Catalog',
+    description: 'Supported .safetensors model checkpoints and quantization profiles.',
+    mimeType: 'application/json'
   }
 ];
 
@@ -76,6 +128,16 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         model_id: {
           type: 'string',
           description: 'Model checkpoint (.safetensors only, default: minimax-h3-fl2va-int8.safetensors)'
+        },
+        aspect_ratio: {
+          type: 'string',
+          enum: ['16:9', '9:16', '1:1', '2.39:1'],
+          description: 'Aspect ratio framing (default: "16:9")'
+        },
+        camera_movement: {
+          type: 'string',
+          enum: ['static', 'pan_right', 'pan_left', 'zoom_in', 'tracking'],
+          description: 'Camera framing & movement preset (default: "static")'
         },
         reference_image_paths: {
           type: 'array',
@@ -140,12 +202,24 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       'Stitch an ordered list of preferred take IDs or asset filenames into a single rendered master MP4 via FFmpeg, and return the new master Take and interactive player/stitcher URLs.',
     inputSchema: {
       type: 'object',
-      required: ['take_ids'],
       properties: {
         take_ids: {
           type: 'array',
           items: { type: 'string' },
           description: 'Ordered array of take IDs or asset filenames to stitch together'
+        },
+        clips: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              take_id: { type: 'string' },
+              asset_id: { type: 'string' },
+              trim_start: { type: 'number' },
+              trim_end: { type: 'number' }
+            }
+          },
+          description: 'Optional array of clips with per-clip trim in/out handles'
         },
         label: {
           type: 'string',
@@ -193,7 +267,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           items: { type: 'string' },
           description: 'Optional pre-selected take_ids for sequence-stitcher'
         },
-        default_prompt: { type: 'string', description: 'Optional initial prompt for take-config' }
+        default_prompt: { type: 'string', description: 'Optional initial prompt for take-config' },
+        first_frame_path: { type: 'string', description: 'Optional continuation frame for take-config' }
       }
     }
   }
@@ -235,6 +310,12 @@ export async function executeMcpTool(
         model_id: modelId,
         weights_format: 'safetensors'
       };
+      if (typeof args.aspect_ratio === 'string') {
+        payload.aspect_ratio = args.aspect_ratio;
+      }
+      if (typeof args.camera_movement === 'string') {
+        payload.camera_movement = args.camera_movement;
+      }
       if (Array.isArray(args.reference_image_paths)) {
         payload.reference_image_paths = args.reference_image_paths;
       }
@@ -261,7 +342,7 @@ export async function executeMcpTool(
         take,
         job,
         player_widget_url: `${baseUrl}/widgets/take-player?take_id=${encodeURIComponent(take.id)}`,
-        sequence_stitcher_url: `${baseUrl}/widgets/sequence-stitcher`
+        config_widget_url: `${baseUrl}/widgets/take-config`
       };
     }
 
@@ -269,34 +350,33 @@ export async function executeMcpTool(
       const id = String(args.id || '');
       const { job, take } = db.getJobByIdOrTakeId(id);
       if (!job && !take) {
-        throw new Error(`No job or take found with id '${id}'`);
+        throw new Error(`Job or Take not found for ID: ${id}`);
       }
       return {
         job,
         take,
         asset_url: take?.image ? `${baseUrl}/assets/${encodeURIComponent(take.image)}` : null,
-        player_widget_url: take ? `${baseUrl}/widgets/take-player?take_id=${encodeURIComponent(take.id)}` : null
+        player_widget_url: take
+          ? `${baseUrl}/widgets/take-player?take_id=${encodeURIComponent(take.id)}`
+          : null
       };
     }
 
     case 'rti_list_takes': {
       const status = typeof args.status === 'string' ? args.status : undefined;
-      const takes = db.listTakes(undefined, status);
-      return {
-        takes,
-        sequence_stitcher_url: `${baseUrl}/widgets/sequence-stitcher`
-      };
+      const takes = db.listTakes(status);
+      return { takes, count: takes.length };
     }
 
     case 'rti_get_asset': {
       const id = String(args.id || '');
       const take = db.getTake(id);
-      const assetId = take?.image || id;
-      const localPath = resolveAssetPath(assetId);
+      const assetName = take?.image || id;
+      const localPath = resolveAssetPath(assetName);
       return {
-        take: take ?? null,
-        asset_id: assetId,
-        asset_url: `${baseUrl}/assets/${encodeURIComponent(assetId)}`,
+        asset_id: assetName,
+        take_id: take?.id || null,
+        url: `${baseUrl}/assets/${encodeURIComponent(assetName)}`,
         local_path: localPath,
         exists_on_disk: Boolean(localPath),
         player_widget_url: take
@@ -306,23 +386,41 @@ export async function executeMcpTool(
     }
 
     case 'rti_stitch_takes': {
+      const clipsInput = Array.isArray(args.clips) ? (args.clips as Array<Record<string, unknown>>) : [];
       const takeIds = Array.isArray(args.take_ids) ? args.take_ids.map(String) : [];
-      if (takeIds.length === 0) {
-        throw new Error('take_ids array must contain at least one take ID or asset filename.');
-      }
 
-      const inputFiles: string[] = [];
+      const stitchClips: ClipTrimOptions[] = [];
       const resolvedLabels: string[] = [];
 
-      for (const item of takeIds) {
-        const take = db.getTake(item);
-        const assetName = take?.image || item;
-        const resolved = resolveAssetPath(assetName);
-        if (!resolved) {
-          throw new Error(`Media file not found for take/asset '${item}' (asset '${assetName}')`);
+      if (clipsInput.length > 0) {
+        for (const c of clipsInput) {
+          const item = String(c.take_id || c.asset_id || '');
+          const take = db.getTake(item);
+          const assetName = take?.image || item;
+          const resolved = resolveAssetPath(assetName);
+          if (!resolved) {
+            throw new Error(`Media file not found for clip '${item}' (asset '${assetName}')`);
+          }
+          stitchClips.push({
+            file: resolved,
+            trimStartSec: typeof c.trim_start === 'number' ? c.trim_start : undefined,
+            trimEndSec: typeof c.trim_end === 'number' ? c.trim_end : undefined
+          });
+          resolvedLabels.push(take ? take.label : assetName);
         }
-        inputFiles.push(resolved);
-        resolvedLabels.push(take ? take.label : assetName);
+      } else if (takeIds.length > 0) {
+        for (const item of takeIds) {
+          const take = db.getTake(item);
+          const assetName = take?.image || item;
+          const resolved = resolveAssetPath(assetName);
+          if (!resolved) {
+            throw new Error(`Media file not found for take/asset '${item}' (asset '${assetName}')`);
+          }
+          stitchClips.push({ file: resolved });
+          resolvedLabels.push(take ? take.label : assetName);
+        }
+      } else {
+        throw new Error('Either take_ids or clips array must contain at least one take ID or asset.');
       }
 
       const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : 'Stitched Master Cut';
@@ -331,7 +429,7 @@ export async function executeMcpTool(
         typeof args.crossfade_duration_sec === 'number' ? args.crossfade_duration_sec : 0.25;
 
       const { assetId, outputPath } = await stitchVideoFiles({
-        inputFiles,
+        clips: stitchClips,
         transition,
         crossfadeDurationSec
       });
@@ -364,7 +462,8 @@ export async function executeMcpTool(
       if (widget === 'take-config') {
         const html = renderTakeConfigWidget({
           baseUrl,
-          defaultPrompt: typeof args.default_prompt === 'string' ? args.default_prompt : ''
+          defaultPrompt: typeof args.default_prompt === 'string' ? args.default_prompt : '',
+          firstFramePath: typeof args.first_frame_path === 'string' ? args.first_frame_path : ''
         });
         return {
           widget: 'take-config',
@@ -414,7 +513,8 @@ export async function handleMcpJsonRpc(
         result: {
           protocolVersion: '2024-11-05',
           capabilities: {
-            tools: { listChanged: false }
+            tools: { listChanged: false },
+            resources: { listChanged: false, subscribe: false }
           },
           serverInfo: {
             name: 'rti-mcp-server',
@@ -460,6 +560,106 @@ export async function handleMcpJsonRpc(
           isError: false
         }
       };
+    }
+
+    // -------------------------------------------------------------------------
+    // MCP Resources Support
+    // -------------------------------------------------------------------------
+    if (method === 'resources/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          resources: MCP_RESOURCES
+        }
+      };
+    }
+
+    if (method === 'resources/read') {
+      const uri = String(params.uri || '').trim();
+      if (!uri) {
+        throw new Error('params.uri is required for resources/read');
+      }
+
+      if (uri === 'rti://runners') {
+        const runners = db.listRunners();
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            contents: [
+              {
+                uri,
+                mimeType: 'application/json',
+                text: JSON.stringify(runners, null, 2)
+              }
+            ]
+          }
+        };
+      }
+
+      if (uri === 'rti://takes') {
+        const takes = db.listTakes();
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            contents: [
+              {
+                uri,
+                mimeType: 'application/json',
+                text: JSON.stringify(takes, null, 2)
+              }
+            ]
+          }
+        };
+      }
+
+      if (uri === 'rti://catalog') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            contents: [
+              {
+                uri,
+                mimeType: 'application/json',
+                text: JSON.stringify(
+                  {
+                    policy: 'ONLY .safetensors model weights are permitted.',
+                    models: SAFETENSORS_MODEL_CATALOG
+                  },
+                  null,
+                  2
+                )
+              }
+            ]
+          }
+        };
+      }
+
+      if (uri.startsWith('rti://takes/')) {
+        const takeId = uri.slice('rti://takes/'.length);
+        const take = db.getTake(takeId);
+        if (!take) {
+          throw new Error(`Take not found: ${takeId}`);
+        }
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            contents: [
+              {
+                uri,
+                mimeType: 'application/json',
+                text: JSON.stringify(take, null, 2)
+              }
+            ]
+          }
+        };
+      }
+
+      throw new Error(`Unknown resource URI: ${uri}`);
     }
 
     return {

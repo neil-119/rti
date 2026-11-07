@@ -6,8 +6,8 @@ import { fileURLToPath } from 'node:url';
 import express, { Request, Response } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { RtiDatabase, validateSafetensorsPolicy } from './db.js';
-import { executeMcpTool, handleMcpJsonRpc, MCP_TOOLS, SAFETENSORS_MODEL_CATALOG } from './mcp.js';
-import { getStitchedOutputDir, resolveAssetPath, stitchVideoFiles } from './stitcher.js';
+import { executeMcpTool, handleMcpJsonRpc, MCP_RESOURCES, MCP_TOOLS, SAFETENSORS_MODEL_CATALOG } from './mcp.js';
+import { extractLastFrame, getStitchedOutputDir, resolveAssetPath, stitchVideoFiles } from './stitcher.js';
 import {
   renderSequenceStitcherWidget,
   renderTakeConfigWidget,
@@ -424,22 +424,48 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
   // ---------------------------------------------------------------------------
   // 5. Enclave & Media Asset Streaming (Range Request Support)
   // ---------------------------------------------------------------------------
-  app.put(
-    '/runners/:id/assets/:asset_id',
-    express.raw({ type: '*/*', limit: '250mb' }),
-    (req, res) => {
-      const safeName = path.basename(req.params.asset_id);
-      const outDir = getStitchedOutputDir();
-      const targetPath = path.join(outDir, safeName);
-      const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
-      fs.writeFileSync(targetPath, bodyBuf);
-      res.status(201).json({
-        asset_id: safeName,
-        size_bytes: bodyBuf.length,
-        url: `${getBaseUrl(req)}/assets/${encodeURIComponent(safeName)}`
-      });
+  const handleAssetUpload = (req: Request, res: Response) => {
+    const safeName = path.basename(req.params.asset_id);
+    const outDir = getStitchedOutputDir();
+    const targetPath = path.join(outDir, safeName);
+    const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+    fs.writeFileSync(targetPath, bodyBuf);
+    res.status(201).json({
+      asset_id: safeName,
+      size_bytes: bodyBuf.length,
+      url: `${getBaseUrl(req)}/assets/${encodeURIComponent(safeName)}`
+    });
+  };
+
+  app.put('/runners/:id/assets/:asset_id', express.raw({ type: '*/*', limit: '250mb' }), handleAssetUpload);
+  app.put('/assets/:asset_id', express.raw({ type: '*/*', limit: '250mb' }), handleAssetUpload);
+
+  app.post('/takes/:id/last-frame', async (req, res) => {
+    const take = db.getTake(req.params.id);
+    if (!take) {
+      res.status(404).json({ error: `Take '${req.params.id}' not found` });
+      return;
     }
-  );
+    if (!take.image) {
+      res.status(400).json({ error: `Take '${req.params.id}' has no completed output asset` });
+      return;
+    }
+    const videoPath = resolveAssetPath(take.image);
+    if (!videoPath) {
+      res.status(404).json({ error: `Media asset '${take.image}' not found on server` });
+      return;
+    }
+    try {
+      const result = await extractLastFrame(videoPath);
+      res.json({
+        asset_id: result.assetId,
+        path: result.outputPath,
+        url: `${getBaseUrl(req)}/assets/${encodeURIComponent(result.assetId)}`
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
 
   app.get('/assets/:asset_id', (req, res) => {
     const filePath = resolveAssetPath(req.params.asset_id);
@@ -491,8 +517,19 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
     res.type('html').send(
       renderTakeConfigWidget({
         baseUrl: getBaseUrl(req),
-        defaultPrompt: typeof req.query.prompt === 'string' ? req.query.prompt : '',
-        defaultLabel: typeof req.query.label === 'string' ? req.query.label : 'Take 1'
+        defaultPrompt:
+          typeof req.query.prompt === 'string'
+            ? req.query.prompt
+            : typeof req.query.default_prompt === 'string'
+            ? req.query.default_prompt
+            : '',
+        defaultLabel: typeof req.query.label === 'string' ? req.query.label : 'Take 1',
+        firstFramePath: typeof req.query.first_frame_path === 'string' ? req.query.first_frame_path : '',
+        referenceImagePath: typeof req.query.ref_img === 'string' ? req.query.ref_img : '',
+        referenceAudioPath: typeof req.query.ref_audio === 'string' ? req.query.ref_audio : '',
+        aspectRatio: typeof req.query.aspect_ratio === 'string' ? req.query.aspect_ratio : undefined,
+        cameraMovement: typeof req.query.camera === 'string' ? req.query.camera : undefined,
+        durationSec: req.query.duration ? parseFloat(String(req.query.duration)) : undefined
       })
     );
   });
@@ -563,22 +600,64 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
   });
 
   // ---------------------------------------------------------------------------
-  // 8. Model Context Protocol (MCP) Server Endpoints (HTTP JSON-RPC & Info)
+  // 8. Model Context Protocol (MCP) Server Endpoints (HTTP JSON-RPC & SSE)
   // ---------------------------------------------------------------------------
+  const sseSessions = new Map<string, Response>();
+
   app.get('/mcp', (req, res) => {
     res.json({
       name: 'rti-mcp-server',
       version: '1.0.0',
       protocolVersion: '2024-11-05',
       safetensors_policy: 'ONLY .safetensors model weights are permitted.',
+      capabilities: {
+        tools: { listChanged: false },
+        resources: { listChanged: false, subscribe: false }
+      },
       tools: MCP_TOOLS,
+      resources: MCP_RESOURCES,
       models: SAFETENSORS_MODEL_CATALOG,
+      sse_url: `${getBaseUrl(req)}/mcp/sse`,
       widgets: {
         take_config: `${getBaseUrl(req)}/widgets/take-config`,
         take_player: `${getBaseUrl(req)}/widgets/take-player`,
         sequence_stitcher: `${getBaseUrl(req)}/widgets/sequence-stitcher`
       }
     });
+  });
+
+  app.get('/mcp/sse', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const sessionId = crypto.randomUUID();
+    sseSessions.set(sessionId, res);
+
+    const postEndpoint = `${getBaseUrl(req)}/mcp/messages?sessionId=${sessionId}`;
+    res.write(`event: endpoint\ndata: ${postEndpoint}\n\n`);
+
+    req.on('close', () => {
+      sseSessions.delete(sessionId);
+    });
+  });
+
+  app.post('/mcp/messages', async (req, res) => {
+    const sessionId = String(req.query.sessionId || '');
+    const sseRes = sseSessions.get(sessionId);
+    const baseUrl = getBaseUrl(req);
+    const body = req.body;
+
+    const response = await handleMcpJsonRpc(db, baseUrl, (body || {}) as Record<string, unknown>);
+
+    if (sseRes && !sseRes.writableEnded) {
+      sseRes.write(`event: message\ndata: ${JSON.stringify(response)}\n\n`);
+      res.status(202).json({ status: 'accepted' });
+    } else {
+      res.json(response);
+    }
   });
 
   app.post('/mcp', async (req, res) => {

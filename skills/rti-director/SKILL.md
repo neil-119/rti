@@ -19,17 +19,23 @@ Use this skill whenever the user wants to generate anime/video/audio shots, insp
 
 ---
 
-## 2. Available MCP Tools (`http://localhost:8081/mcp` or STDIO)
+## 2. Available MCP Tools & Resources (`http://localhost:8081/mcp`, `/mcp/sse`, or STDIO)
 
+### MCP Resources
+- `rti://runners`: Active GPU runners, VRAM stats, and verified model inventory.
+- `rti://takes`: Flat media library of all generated takes.
+- `rti://catalog`: Supported `.safetensors` model weights and quantization profiles.
+
+### MCP Tools
 | Tool Name | Purpose |
 | :--- | :--- |
 | `rti_list_runners` | List online local GPU runners, VRAM capabilities, and verified `.safetensors` model inventory. |
 | `rti_get_model_catalog` | Retrieve available `.safetensors` checkpoints (`minimax-h3-fl2va-int8.safetensors`, `sdxl-base-1.0.safetensors`). |
-| `rti_generate_take` | Queue a video/audio or keyframe take on the local GPU runner. Returns `take`, `job`, and widget URLs. |
+| `rti_generate_take` | Queue a video/audio or keyframe take on the local GPU runner. Accepts `prompt`, `aspect_ratio` (`16:9`, `9:16`, `1:1`, `2.39:1`), `camera_movement` (`static`, `pan_right`, `pan_left`, `zoom_in`, `tracking`), reference assets, and continuation frame. Returns `take`, `job`, and widget URLs. |
 | `rti_get_job_status` | Poll live progress (`progress`, `stage`, `step`/`total_steps`, `chunk`/`total_chunks`, `eta_seconds`) and output `asset_url`. |
 | `rti_list_takes` | List generated and in-progress takes in the flat media library. |
 | `rti_get_asset` | Resolve the HTTP streaming URL (`/assets/:asset_id`) and local file path for any take or asset. |
-| `rti_stitch_takes` | Concatenate or crossfade an ordered list of `take_ids` into a single master MP4 via FFmpeg. |
+| `rti_stitch_takes` | Concatenate or crossfade an ordered list of `take_ids` or `clips` with per-clip `trim_start` and `trim_end` handles into a single master MP4 via FFmpeg. |
 | `rti_cancel_job` | Cancel a queued or running take/job. |
 | `rti_render_widget` | Render self-contained HTML5 Generative UI widgets (`take-config`, `take-player`, `sequence-stitcher`). |
 
