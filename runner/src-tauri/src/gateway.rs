@@ -44,6 +44,20 @@ pub trait ControlPlane: Send + Sync {
     fn auto_unload_models(&self) -> bool {
         false
     }
+    async fn download_asset(
+        &self,
+        _asset_ref: &str,
+        _dest_dir: &std::path::Path,
+    ) -> Result<std::path::PathBuf, ControlError> {
+        Err(ControlError::Rejected(501))
+    }
+    async fn upload_asset(
+        &self,
+        _local_path: &std::path::Path,
+        _asset_id: &str,
+    ) -> Result<(), ControlError> {
+        Ok(())
+    }
 }
 
 pub struct HttpControlPlane {
@@ -191,5 +205,177 @@ impl ControlPlane for HttpControlPlane {
 
     fn auto_unload_models(&self) -> bool {
         self.auto_unload_models.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn download_asset(
+        &self,
+        asset_ref: &str,
+        dest_dir: &std::path::Path,
+    ) -> Result<std::path::PathBuf, ControlError> {
+        let raw_file_name = parse_authorized_asset_filename(&self.base_url, asset_ref)?;
+        let dest_path = crate::enclave::resolve_safe_path(dest_dir, &raw_file_name)
+            .map_err(|e| ControlError::InvalidMetadata(e.to_string()))?;
+        if dest_path.is_file() {
+            return Ok(dest_path);
+        }
+
+        let mut asset_url = self.base_url.clone();
+        {
+            let mut segs = asset_url
+                .path_segments_mut()
+                .map_err(|_| ControlError::InvalidEndpoint)?;
+            segs.pop_if_empty();
+            segs.push("assets");
+            segs.push(&raw_file_name);
+        }
+
+        let token = self.bearer().await?;
+        let response = self
+            .client
+            .get(asset_url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(
+                HeaderName::from_static("x-rti-tenant-id"),
+                self.tenant_id.as_str(),
+            )
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|_| ControlError::Request)?;
+        let ok_resp = Self::response_ok(response).await?;
+        let bytes = ok_resp.bytes().await.map_err(|_| ControlError::Response)?;
+        if bytes.is_empty() || bytes.len() > 250 * 1024 * 1024 {
+            return Err(ControlError::Response);
+        }
+
+        let tmp_name = format!(".dl_{}_{}", uuid::Uuid::new_v4().simple(), raw_file_name);
+        let tmp_path = crate::enclave::resolve_safe_path(dest_dir, &tmp_name)
+            .map_err(|e| ControlError::InvalidMetadata(e.to_string()))?;
+        std::fs::write(&tmp_path, &bytes).map_err(|_| ControlError::Persistence)?;
+        if std::fs::rename(&tmp_path, &dest_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ControlError::Persistence);
+        }
+        Ok(dest_path)
+    }
+
+    async fn upload_asset(
+        &self,
+        local_path: &std::path::Path,
+        asset_id: &str,
+    ) -> Result<(), ControlError> {
+        let safe_name = std::path::Path::new(asset_id)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .trim();
+        if safe_name.is_empty() || !crate::enclave::is_allowed_media_file(safe_name) {
+            return Err(ControlError::InvalidMetadata(format!(
+                "Disallowed upload asset filename: {}",
+                asset_id
+            )));
+        }
+
+        let mut upload_url = self.base_url.clone();
+        {
+            let mut segs = upload_url
+                .path_segments_mut()
+                .map_err(|_| ControlError::InvalidEndpoint)?;
+            segs.pop_if_empty();
+            segs.push("runners");
+            segs.push(&self.runner_id);
+            segs.push("assets");
+            segs.push(safe_name);
+        }
+
+        let bytes = tokio::fs::read(local_path)
+            .await
+            .map_err(|_| ControlError::Persistence)?;
+        if bytes.is_empty() || bytes.len() > 250 * 1024 * 1024 {
+            return Err(ControlError::InvalidMetadata(format!(
+                "Asset size out of bounds ({} bytes) for upload",
+                bytes.len()
+            )));
+        }
+
+        let token = self.bearer().await?;
+        let response = self
+            .client
+            .put(upload_url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(
+                HeaderName::from_static("x-rti-tenant-id"),
+                self.tenant_id.as_str(),
+            )
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|_| ControlError::Request)?;
+        let _ = Self::response_ok(response).await?;
+        Ok(())
+    }
+}
+
+/// Validates and extracts a safe media basename from an asset path or HTTP URL,
+/// enforcing same-origin/port constraints against `base_url` to block SSRF.
+pub fn parse_authorized_asset_filename(base_url: &Url, asset_ref: &str) -> Result<String, ControlError> {
+    let trimmed = asset_ref.trim();
+    let path_part = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = Url::parse(trimmed).map_err(|_| ControlError::InvalidEndpoint)?;
+        if parsed.scheme() != base_url.scheme() {
+            return Err(ControlError::InvalidEndpoint);
+        }
+        let expected_host = base_url.host_str().unwrap_or("");
+        let incoming_host = parsed.host_str().unwrap_or("");
+        let is_same_loopback = matches!(expected_host, "localhost" | "127.0.0.1")
+            && matches!(incoming_host, "localhost" | "127.0.0.1");
+        if incoming_host != expected_host && !is_same_loopback {
+            return Err(ControlError::InvalidEndpoint);
+        }
+        if parsed.port_or_known_default() != base_url.port_or_known_default() {
+            return Err(ControlError::InvalidEndpoint);
+        }
+        parsed.path().to_string()
+    } else {
+        if trimmed.contains("..") {
+            return Err(ControlError::InvalidMetadata(
+                "Path traversal rejected in asset reference".into(),
+            ));
+        }
+        trimmed.split('?').next().unwrap_or(trimmed).to_string()
+    };
+
+    let raw_file_name = path_part.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if raw_file_name.is_empty() || !crate::enclave::is_allowed_media_file(raw_file_name) {
+        return Err(ControlError::InvalidMetadata(format!(
+            "Disallowed or invalid media asset reference: {}",
+            raw_file_name
+        )));
+    }
+    Ok(raw_file_name.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_authorized_asset_filename_blocks_ssrf_and_traversal() {
+        let base = Url::parse("http://localhost:8081").unwrap();
+        assert_eq!(
+            parse_authorized_asset_filename(&base, "http://127.0.0.1:8081/assets/frame_1.png").unwrap(),
+            "frame_1.png"
+        );
+        assert_eq!(
+            parse_authorized_asset_filename(&base, "/data/stitched/tail_2.wav").unwrap(),
+            "tail_2.wav"
+        );
+        assert!(parse_authorized_asset_filename(&base, "http://evil.example/assets/frame_1.png").is_err());
+        assert!(parse_authorized_asset_filename(&base, "https://localhost:8081/assets/frame_1.png").is_err());
+        assert!(parse_authorized_asset_filename(&base, "http://localhost:9000/assets/frame_1.png").is_err());
+        assert!(parse_authorized_asset_filename(&base, "../secrets/frame_1.png").is_err());
+        assert!(parse_authorized_asset_filename(&base, "payload.exe").is_err());
     }
 }

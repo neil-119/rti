@@ -276,8 +276,9 @@ impl Wan2_1Pipeline {
             u64::from_le_bytes(digest[0..8].try_into().unwrap_or([0x21; 8]))
         };
 
-        // Attempt execution via RTI Wan 2.1 Real Neural Inference Engine on RTX 5090
+        // Attempt execution via RTI Wan 2.1 Real Neural Inference Engine on CUDA
         let models_candidates = [
+            crate::model_store::ModelStore::default_dir().join("wan-2.1"),
             std::path::PathBuf::from(r"c:\repos\rti\models\wan-2.1"),
             output_dir.join("models").join("wan-2.1"),
             self.manifest.directory.join("models").join("wan-2.1"),

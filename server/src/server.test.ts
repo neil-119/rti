@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { WebSocket } from 'ws';
 import { RtiDatabase, validateSafetensorsPolicy } from './db.js';
 import { createRtiServer } from './index.js';
 import { getStitchedOutputDir } from './stitcher.js';
@@ -395,38 +396,428 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
     const json = (await stitchRes.json()) as {
       take: { id: string; label: string; image: string };
       asset_id: string;
-      player_widget_url: string;
+      asset_url: string;
+      player_widget_url?: string;
     };
     assert.equal(json.take.label, 'Episode 1 Stitched Master');
     assert.ok(json.asset_id.endsWith('.mp4'));
-    assert.ok(json.player_widget_url.includes(json.take.id));
+    assert.ok(json.asset_url.includes(json.asset_id));
+    assert.equal(json.player_widget_url, undefined);
   });
 
-  it('serves updated interactive Generative UI widgets with enhanced pills, waveform, and controls', async () => {
-    // Take config widget includes aspect-ratio pills, camera pills, duration pills
-    const configRes = await fetch(`${baseUrl}/widgets/take-config?prompt=TestPrompt&label=TestShot&first_frame_path=frame.png`);
-    assert.equal(configRes.status, 200);
-    const configHtml = await configRes.text();
+  it('keeps workflow in chat/MCP (no custom /widgets/* web UI pages or Extend/Variation tab links)', async () => {
+    // 1. Root returns JSON status instead of custom HTML dashboard
+    const rootRes = await fetch(`${baseUrl}/`);
+    assert.equal(rootRes.status, 200);
+    const rootJson = (await rootRes.json()) as { mode: string };
+    assert.equal(rootJson.mode, 'chat-first-mcp');
+
+    // 2. Custom /widgets/* HTTP web pages are removed
+    for (const widgetPath of ['/widgets/take-config', '/widgets/take-player', '/widgets/sequence-stitcher']) {
+      const res = await fetch(`${baseUrl}${widgetPath}`);
+      assert.equal(res.status, 404);
+    }
+
+    // 3. rti_render_widget still returns chat-embeddable HTML without tab-opening links
+    const callWidget = async (args: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'tools/call',
+          params: { name: 'rti_render_widget', arguments: args }
+        })
+      });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { result: { structuredContent: { html: string; widget_url?: string } } };
+      assert.equal(body.result.structuredContent.widget_url, undefined);
+      return body.result.structuredContent.html;
+    };
+
+    const configHtml = await callWidget({
+      widget: 'take-config',
+      default_prompt: 'TestPrompt',
+      first_frame_path: 'frame.png'
+    });
     assert.ok(configHtml.includes('16:9 Cinema / Widescreen'));
-    assert.ok(configHtml.includes('Dynamic Action Tracking'));
-    assert.ok(configHtml.includes('Drop Character Reference Image'));
     assert.ok(configHtml.includes('Shot Extension Active'));
+    assert.ok(!configHtml.includes('/widgets/'));
 
-    // Take player widget includes waveform visualizer and action buttons
-    const playerRes = await fetch(`${baseUrl}/widgets/take-player?take_id=${testTakeId}`);
-    assert.equal(playerRes.status, 200);
-    const playerHtml = await playerRes.text();
+    const playerHtml = await callWidget({ widget: 'take-player', take_id: testTakeId });
     assert.ok(playerHtml.includes('visualizerCanvas'));
-    assert.ok(playerHtml.includes('Extend Take (Next Scene)'));
-    assert.ok(playerHtml.includes('Create Shot Variation'));
+    assert.ok(!playerHtml.includes('Extend Take'));
+    assert.ok(!playerHtml.includes('Create Shot Variation'));
+    assert.ok(!playerHtml.includes('/widgets/'));
 
-    // Sequence stitcher widget includes trim handles and master title
-    const stitcherRes = await fetch(`${baseUrl}/widgets/sequence-stitcher`);
-    assert.equal(stitcherRes.status, 200);
-    const stitcherHtml = await stitcherRes.text();
+    const stitcherHtml = await callWidget({ widget: 'sequence-stitcher' });
     assert.ok(stitcherHtml.includes('Sequence Stitcher Timeline'));
     assert.ok(stitcherHtml.includes('Trim In:'));
-    assert.ok(stitcherHtml.includes('Trim Out:'));
-    assert.ok(stitcherHtml.includes('Smooth Crossfade (0.25s xfade)'));
+    assert.ok(stitcherHtml.indexOf('value="cut"') < stitcherHtml.indexOf('value="crossfade"'));
+    assert.ok(!stitcherHtml.includes('/widgets/'));
+  });
+
+  it('supports RFC-compliant prefix/suffix byte ranges, HEAD probes, and PNA CORS on /assets/:asset_id', async () => {
+    const assetId = `range_test_${Date.now()}.mp4`;
+    const payload = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ');
+    const putRes = await fetch(`${baseUrl}/runners/local/assets/${assetId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'video/mp4' },
+      body: payload
+    });
+    assert.equal(putRes.status, 201);
+
+    // 1. Prefix probe bytes=0-3
+    const prefixRes = await fetch(`${baseUrl}/assets/${assetId}`, {
+      headers: { Range: 'bytes=0-3' }
+    });
+    assert.equal(prefixRes.status, 206);
+    assert.equal(prefixRes.headers.get('content-range'), `bytes 0-3/${payload.length}`);
+    assert.equal(prefixRes.headers.get('access-control-allow-origin'), '*');
+    assert.equal(prefixRes.headers.get('access-control-allow-private-network'), 'true');
+    assert.equal(await prefixRes.text(), '0123');
+
+    // 2. Suffix range bytes=-6 (previously broke with NaN)
+    const suffixRes = await fetch(`${baseUrl}/assets/${assetId}`, {
+      headers: { Range: 'bytes=-6' }
+    });
+    assert.equal(suffixRes.status, 206);
+    assert.equal(
+      suffixRes.headers.get('content-range'),
+      `bytes ${payload.length - 6}-${payload.length - 1}/${payload.length}`
+    );
+    assert.equal(await suffixRes.text(), 'UVWXYZ');
+
+    // 3. HEAD request
+    const headRes = await fetch(`${baseUrl}/assets/${assetId}`, { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get('accept-ranges'), 'bytes');
+    assert.equal(headRes.headers.get('content-length'), String(payload.length));
+
+    // 4. Out-of-bounds range -> 416
+    const oobRes = await fetch(`${baseUrl}/assets/${assetId}`, {
+      headers: { Range: `bytes=${payload.length + 10}-` }
+    });
+    assert.equal(oobRes.status, 416);
+
+    // 5. ?download=1 adds Content-Disposition attachment header
+    const dlRes = await fetch(`${baseUrl}/assets/${assetId}?download=1`);
+    assert.equal(dlRes.status, 200);
+    assert.equal(dlRes.headers.get('content-disposition'), `attachment; filename="${assetId}"`);
+  });
+
+  it('stamps from_peer and routes WebRTC STUN signaling between widget and runner without base64', async () => {
+    // 1. Issue tickets for runner and browser client
+    const runnerTicketRes = await fetch(`${baseUrl}/api/v1/signal/ticket`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runner_id: testRunnerId })
+    });
+    assert.equal(runnerTicketRes.status, 200);
+    const runnerTicket = (await runnerTicketRes.json()) as { ticket: string; peer_id: string };
+    assert.equal(runnerTicket.peer_id, testRunnerId);
+
+    const browserTicketRes = await fetch(`${baseUrl}/api/v1/signal/ticket`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    assert.equal(browserTicketRes.status, 200);
+    const browserTicket = (await browserTicketRes.json()) as { ticket: string; uid: string; peer_id: string };
+
+    const wsBase = baseUrl.replace('http://', 'ws://');
+    const runnerWs = new WebSocket(`${wsBase}/api/v1/signal/ws?ticket=${encodeURIComponent(runnerTicket.ticket)}`);
+    const browserWs = new WebSocket(`${wsBase}/api/v1/signal/ws?ticket=${encodeURIComponent(browserTicket.ticket)}`);
+
+    await Promise.all([
+      new Promise<void>((resolve, reject) => {
+        runnerWs.once('open', () => resolve());
+        runnerWs.once('error', reject);
+      }),
+      new Promise<void>((resolve, reject) => {
+        browserWs.once('open', () => resolve());
+        browserWs.once('error', reject);
+      })
+    ]);
+
+    const runnerReceivedPromise = new Promise<Record<string, unknown>>((resolve) => {
+      runnerWs.once('message', (raw) => resolve(JSON.parse(raw.toString()) as Record<string, unknown>));
+    });
+    const browserReceivedPromise = new Promise<Record<string, unknown>>((resolve) => {
+      browserWs.once('message', (raw) => resolve(JSON.parse(raw.toString()) as Record<string, unknown>));
+    });
+
+    // Browser sends offer attempting to spoof from_peer -> server must override with authenticated uid
+    browserWs.send(
+      JSON.stringify({
+        target_peer: testRunnerId,
+        from_peer: 'spoofed-peer',
+        type: 'offer',
+        payload: { type: 'offer', sdp: 'v=0' }
+      })
+    );
+    const offerAtRunner = await runnerReceivedPromise;
+    assert.equal(offerAtRunner.from_peer, browserTicket.uid);
+    assert.equal(offerAtRunner.target_peer, testRunnerId);
+
+    // Runner replies with answer -> server stamps from_peer = runner_id
+    runnerWs.send(
+      JSON.stringify({
+        target_peer: String(offerAtRunner.from_peer),
+        type: 'answer',
+        payload: { type: 'answer', sdp: 'v=0' }
+      })
+    );
+    const answerAtBrowser = await browserReceivedPromise;
+    assert.equal(answerAtBrowser.from_peer, testRunnerId);
+    assert.equal(answerAtBrowser.type, 'answer');
+
+    runnerWs.close();
+    browserWs.close();
+
+    // 2. Verify take-player widget uses STUN-only WebRTC DataChannel (no TURN, no Base64) and download endpoint
+    const widgetRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'tools/call',
+        params: { name: 'rti_render_widget', arguments: { widget: 'take-player', take_id: testTakeId } }
+      })
+    });
+    assert.equal(widgetRes.status, 200);
+    const widgetBody = (await widgetRes.json()) as { result: { structuredContent: { html: string } } };
+    const html = widgetBody.result.structuredContent.html;
+    assert.ok(html.includes('stun:stun.cloudflare.com:3478'));
+    assert.ok(html.includes("createDataChannel('asset_channel'"));
+    assert.ok(html.includes(testRunnerId));
+    assert.ok(html.includes('?download=1'));
+    assert.ok(!html.includes('turn:'));
+    assert.ok(!html.includes('data:video/mp4;base64'));
+  });
+
+  it('extracts visual+audio continuation state and stitches trimmed/mixed-audio cuts seamlessly', async () => {
+    const outDir = getStitchedOutputDir();
+    const vidWithAudio = path.join(outDir, `cont_av_${Date.now()}.mp4`);
+    const vidNoAudio = path.join(outDir, `cont_vo_${Date.now()}.mp4`);
+    let hasFfmpeg = true;
+
+    try {
+      execFileSync('ffmpeg', [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'testsrc=duration=1.5:size=320x240:rate=24',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=440:duration=1.5',
+        '-c:v',
+        'libx264',
+        '-c:a',
+        'aac',
+        vidWithAudio
+      ]);
+      execFileSync('ffmpeg', [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'testsrc2=duration=1.2:size=640x480:rate=24',
+        '-c:v',
+        'libx264',
+        vidNoAudio
+      ]);
+    } catch {
+      hasFfmpeg = false;
+    }
+
+    if (!hasFfmpeg) {
+      return;
+    }
+
+    const createdFiles: string[] = [vidWithAudio, vidNoAudio];
+    try {
+      const avTake = db.createCompletedTake({
+        tenant_id: 'default-tenant',
+        label: 'Continuity AV Source',
+        prompt: 'Continuation AV',
+        action: 'Generate',
+        image: path.basename(vidWithAudio)
+      });
+      const voTake = db.createCompletedTake({
+        tenant_id: 'default-tenant',
+        label: 'Continuity Video-Only Source',
+        prompt: 'Continuation VO',
+        action: 'Generate',
+        image: path.basename(vidNoAudio)
+      });
+
+      // 1. REST POST /takes/:id/continuation extracts PNG frame + WAV audio tail
+      const contHttpRes = await fetch(`${baseUrl}/takes/${avTake.id}/continuation`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tail_audio_sec: 0.25 })
+      });
+      assert.equal(contHttpRes.status, 200);
+      const contHttpJson = (await contHttpRes.json()) as {
+        frame_asset_id: string;
+        frame_path: string;
+        audio_tail_asset_id: string | null;
+        audio_tail_path: string | null;
+      };
+      assert.ok(contHttpJson.frame_asset_id.endsWith('.png'));
+      assert.ok(contHttpJson.audio_tail_asset_id?.endsWith('.wav'));
+      createdFiles.push(contHttpJson.frame_path);
+      if (contHttpJson.audio_tail_path) createdFiles.push(contHttpJson.audio_tail_path);
+
+      // 2. MCP rti_extract_continuation works cleanly for both AV and video-only takes
+      const mcpContRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 201,
+          method: 'tools/call',
+          params: { name: 'rti_extract_continuation', arguments: { take_id: voTake.id } }
+        })
+      });
+      assert.equal(mcpContRes.status, 200);
+      const mcpContBody = (await mcpContRes.json()) as {
+        result: {
+          structuredContent: {
+            frame_asset_id: string;
+            frame_path: string;
+            audio_tail_asset_id: string | null;
+          };
+        };
+      };
+      assert.ok(mcpContBody.result.structuredContent.frame_asset_id.endsWith('.png'));
+      assert.equal(mcpContBody.result.structuredContent.audio_tail_asset_id, null);
+      createdFiles.push(mcpContBody.result.structuredContent.frame_path);
+
+      // 3. Normalized cut stitch concatenates mixed-resolution / trimmed AV + video-only clips cleanly
+      const stitchCutRes = await fetch(`${baseUrl}/takes/stitch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clips: [
+            { take_id: avTake.id, trim_start: 0.1, trim_end: 1.2 },
+            { take_id: voTake.id, trim_start: 0.0, trim_end: 0.8 }
+          ],
+          label: 'Normalized Cut Master',
+          transition: 'cut'
+        })
+      });
+      assert.equal(stitchCutRes.status, 201);
+      const cutJson = (await stitchCutRes.json()) as {
+        asset_id: string;
+        local_path: string;
+      };
+      assert.ok(cutJson.asset_id.endsWith('.mp4'));
+      assert.ok(fs.existsSync(cutJson.local_path));
+      createdFiles.push(cutJson.local_path);
+
+      // 4. Verify rti_generate_take forwards seed, reference_audio_tail_path, and enable_scene_cuts
+      const genRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 202,
+          method: 'tools/call',
+          params: {
+            name: 'rti_generate_take',
+            arguments: {
+              prompt: 'Continuous camera tracking shot',
+              seed: 777,
+              first_frame_path: contHttpJson.frame_asset_id,
+              reference_audio_tail_path: contHttpJson.audio_tail_asset_id,
+              enable_scene_cuts: false,
+              duration_sec: 8.0
+            }
+          }
+        })
+      });
+      assert.equal(genRes.status, 200);
+      const genBody = (await genRes.json()) as {
+        result: {
+          structuredContent: {
+            job: { payload: Record<string, unknown> };
+          };
+        };
+      };
+      const payload = genBody.result.structuredContent.job.payload;
+      assert.equal(payload.seed, 777);
+      assert.equal(payload.reference_audio_tail_path, contHttpJson.audio_tail_asset_id);
+      assert.equal(payload.enable_scene_cuts, false);
+      assert.equal(payload.duration, 8);
+    } finally {
+      for (const f of createdFiles) {
+        try {
+          if (fs.existsSync(f)) fs.unlinkSync(f);
+        } catch {
+          // ignore cleanup
+        }
+      }
+    }
+  });
+
+  it('enforces safetensors policy on /models-cache, forwards TTS flags, and expires stale online runners', async () => {
+    const staleId = db.registerRunner({
+      tenant_id: 'default-tenant',
+      firebase_uid: 'local-user',
+      name: 'stale-test-runner',
+      inventory: []
+    }).id;
+    db.db.prepare(`UPDATE runners SET last_seen_at = ? WHERE id = ?`).run(Math.floor(Date.now() / 1000) - 300, staleId);
+
+    const runnersRes = await fetch(`${baseUrl}/runners`);
+    assert.equal(runnersRes.status, 200);
+    const runners = (await runnersRes.json()) as Array<{ id: string; status: string }>;
+    const staleRow = runners.find((r) => r.id === staleId);
+    assert.ok(staleRow);
+    assert.equal(staleRow.status, 'offline');
+
+    const badExtRes = await fetch(`${baseUrl}/models-cache/foo/model.ckpt`);
+    assert.equal(badExtRes.status, 400);
+
+    const traversalRes = await fetch(`${baseUrl}/models-cache/foo/..%2Fbar.safetensors`);
+    assert.ok(traversalRes.status === 400 || traversalRes.status === 403 || traversalRes.status === 404);
+
+    const ttsRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 203,
+        method: 'tools/call',
+        params: {
+          name: 'rti_generate_take',
+          arguments: {
+            prompt: 'Hello world',
+            model_id: 'ming-3.0-tts-0.5b',
+            enable_video: false,
+            enable_speech: true,
+            speech_prompt: 'Speak clearly',
+            voice_description: 'Deep broadcaster',
+            quant: 'bf16'
+          }
+        }
+      })
+    });
+    assert.equal(ttsRes.status, 200);
+    const ttsBody = (await ttsRes.json()) as {
+      result: { structuredContent: { job: { payload: Record<string, unknown> } } };
+    };
+    const p = ttsBody.result.structuredContent.job.payload;
+    assert.equal(p.enable_video, false);
+    assert.equal(p.enable_speech, true);
+    assert.equal(p.speech_prompt, 'Speak clearly');
+    assert.equal(p.voice_description, 'Deep broadcaster');
+    assert.equal(p.quant, 'bf16');
   });
 });

@@ -75,8 +75,12 @@ pub async fn poll_once(plane: &dyn ControlPlane) -> Result<PollOutcome, ControlE
     }
 
     for job in &inbox.jobs {
-        crate::model::validate_metadata(&job.payload)
-            .map_err(|e| ControlError::InvalidMetadata(e))?;
+        if serde_json::to_vec(&job.payload)
+            .map_err(|_| ControlError::InvalidMetadata("Job payload cannot serialize".into()))?
+            .len() > 256 * 1024
+        {
+            return Err(ControlError::InvalidMetadata("Job payload exceeds 256 KiB".into()));
+        }
     }
     for message in &inbox.messages {
         crate::model::validate_metadata(&message.payload)
@@ -111,7 +115,7 @@ pub async fn process_job(
     plane: &dyn ControlPlane,
     job: &crate::model::Job,
 ) -> Result<(), ControlError> {
-    if job.job_type == "take_generate" {
+    if job.job_type == "take_generate" || job.job_type == "generate_take" {
         let take_id = job
             .payload
             .get("take_id")
@@ -124,21 +128,32 @@ pub async fn process_job(
             .and_then(|v| v.as_str())
             .unwrap_or("Cinematic scene")
             .to_string();
+        let aspect_ratio = job
+            .payload
+            .get("aspect_ratio")
+            .and_then(|v| v.as_str())
+            .unwrap_or("16:9");
+        let (default_w, default_h) = match aspect_ratio {
+            "9:16" => (480, 704),
+            "1:1" => (576, 576),
+            "2.39:1" => (768, 352),
+            _ => (704, 480),
+        };
         let width = job
             .payload
             .get("width")
             .and_then(|v| v.as_u64())
-            .unwrap_or(1280) as usize;
+            .unwrap_or(default_w) as usize;
         let height = job
             .payload
             .get("height")
             .and_then(|v| v.as_u64())
-            .unwrap_or(720) as usize;
+            .unwrap_or(default_h) as usize;
         let steps = job
             .payload
             .get("steps")
             .and_then(|v| v.as_u64())
-            .unwrap_or(16) as usize;
+            .unwrap_or(20) as usize;
         let guidance_scale = job
             .payload
             .get("guidance_scale")
@@ -172,24 +187,47 @@ pub async fn process_job(
         } else {
             "minimax-h3".to_string()
         };
+        let store_model_id = match safe_model_id.as_str() {
+            m if m == "minimax-h3"
+                || m.starts_with("minimax-h3-fl2va")
+                || m.starts_with("minimax-h3-ref2va")
+                || m == "minimax-h3-fl2va-int8.safetensors"
+                || m == "minimax-h3-ref2va-int8.safetensors" =>
+            {
+                "minimax-h3"
+            }
+            m if m.starts_with("minimax-h3-fastvideo") || m.contains("fastvideo") => "minimax-h3-fastvideo",
+            m if m.starts_with("ming-3.0-tts") || m == "ming-tts" => "ming-3.0-tts-0.5b",
+            m if m.starts_with("wan-2.1") => "wan-2.1",
+            m if m.starts_with("ltx-video") => "ltx-video",
+            other => other,
+        };
         let model_id = safe_model_id.as_str();
 
-        let manifest = if let Ok(mut discovered) = store.inspect_model(&safe_model_id) {
+        let manifest = if let Ok(mut discovered) = store.inspect_model(store_model_id) {
             if let Some(target_q) = quant_id {
                 discovered.safetensor_files = discovered.files_for_quant(Some(target_q));
                 discovered.active_quant = Some(target_q.to_string());
             }
             discovered
         } else {
-            let filename = if safe_model_id.contains("ming") || safe_model_id.contains("tts") {
+            let filename = if store_model_id.contains("ming") || store_model_id.contains("tts") {
                 "model.safetensors"
+            } else if safe_model_id.contains("ref2va") {
+                "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
             } else {
                 "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
             };
-            let model_file = std::path::PathBuf::from(format!(
-                r"C:\repos\rti\models\{}\{}",
-                safe_model_id, filename
-            ));
+            let default_dir = crate::model_store::ModelStore::default_dir();
+            let candidate_env_dir = default_dir.join(store_model_id);
+            let candidate_env = candidate_env_dir.join(filename);
+            let (resolved_dir, model_file) = if candidate_env.exists() {
+                (candidate_env_dir, candidate_env)
+            } else {
+                let repo_dir = std::path::PathBuf::from(format!(r"C:\repos\rti\models\{}", store_model_id));
+                let repo_file = repo_dir.join(filename);
+                (repo_dir, repo_file)
+            };
             let safetensor_files = if model_file.exists() {
                 vec![model_file]
             } else {
@@ -197,8 +235,8 @@ pub async fn process_job(
             };
 
             crate::model_store::ModelManifest {
-                model_id: safe_model_id.clone(),
-                directory: enclave_dir.clone(),
+                model_id: store_model_id.to_string(),
+                directory: resolved_dir,
                 safetensor_files,
                 total_bytes: 0,
                 available_quants: vec![],
@@ -207,8 +245,15 @@ pub async fn process_job(
             }
         };
 
-        let resolve_enclave_asset = |raw: &str| -> Option<String> {
+        async fn resolve_enclave_asset(
+            plane: &dyn ControlPlane,
+            enclave_dir: &std::path::Path,
+            raw: &str,
+        ) -> Option<String> {
             let raw_trimmed = raw.trim();
+            if raw_trimmed.is_empty() {
+                return None;
+            }
 
             // 1. Direct Base64 Data URI from web browser upload
             if raw_trimmed.starts_with("data:image/") {
@@ -230,7 +275,7 @@ pub async fn process_job(
                             use sha2::{Digest, Sha256};
                             let hash = format!("{:x}", Sha256::digest(&bytes));
                             let safe_name = format!("upload_{}.{}", &hash[..16], ext);
-                            if let Ok(dest_path) = crate::enclave::resolve_safe_path(&enclave_dir, &safe_name) {
+                            if let Ok(dest_path) = crate::enclave::resolve_safe_path(enclave_dir, &safe_name) {
                                 if !dest_path.exists() {
                                     let _ = std::fs::write(&dest_path, &bytes);
                                 }
@@ -241,29 +286,47 @@ pub async fn process_job(
                         }
                     }
                 }
+                return None;
             }
 
-            // 2. Named asset resolution within enclave_dir or staging from project static assets
-            let cleaned = raw_trimmed.strip_prefix("/assets/").unwrap_or(raw_trimmed);
-            if let Ok(safe_path) = crate::enclave::resolve_safe_path(&enclave_dir, cleaned) {
-                if safe_path.is_file() {
-                    return Some(safe_path.to_string_lossy().to_string());
-                }
+            let is_http = raw_trimmed.starts_with("http://") || raw_trimmed.starts_with("https://");
+            if !is_http && raw_trimmed.contains("..") {
+                return None;
+            }
 
-                // If not yet present in enclave_dir, stage from bundled static assets
-                let file_name = safe_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if crate::enclave::is_allowed_media_file(file_name) {
-                    let candidates = [
-                        crate::enclave::get_standalone_asset_path(cleaned),
-                        Some(std::path::PathBuf::from(r"C:\repos\rti\server\static\assets").join(cleaned)),
-                        Some(std::path::PathBuf::from("server/static/assets").join(cleaned)),
-                        Some(std::path::PathBuf::from(r"C:\repos\rti\sample_output").join(cleaned)),
-                        Some(std::path::PathBuf::from(r"C:\repos\rti\archive\frontend\static\assets").join(cleaned)),
-                        Some(std::path::PathBuf::from("archive/frontend/static/assets").join(cleaned)),
-                    ];
-                    for src in candidates.into_iter().flatten() {
-                        if src.is_file() {
-                            if std::fs::copy(&src, &safe_path).is_ok() {
+            let cleaned = raw_trimmed
+                .strip_prefix("/assets/")
+                .unwrap_or(raw_trimmed)
+                .split('?')
+                .next()
+                .unwrap_or(raw_trimmed);
+            let file_name = std::path::Path::new(cleaned)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+
+            // 2. Named asset resolution within enclave_dir or staging from project static assets
+            for candidate_rel in [cleaned, file_name] {
+                if candidate_rel.is_empty() {
+                    continue;
+                }
+                if let Ok(safe_path) = crate::enclave::resolve_safe_path(enclave_dir, candidate_rel) {
+                    if safe_path.is_file() {
+                        return Some(safe_path.to_string_lossy().to_string());
+                    }
+
+                    let candidate_file = safe_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if crate::enclave::is_allowed_media_file(candidate_file) {
+                        let candidates = [
+                            crate::enclave::get_standalone_asset_path(candidate_rel),
+                            Some(std::path::PathBuf::from(r"C:\repos\rti\server\static\assets").join(candidate_rel)),
+                            Some(std::path::PathBuf::from("server/static/assets").join(candidate_rel)),
+                            Some(std::path::PathBuf::from(r"C:\repos\rti\sample_output").join(candidate_rel)),
+                            Some(std::path::PathBuf::from(r"C:\repos\rti\archive\frontend\static\assets").join(candidate_rel)),
+                            Some(std::path::PathBuf::from("archive/frontend/static/assets").join(candidate_rel)),
+                        ];
+                        for src in candidates.into_iter().flatten() {
+                            if src.is_file() && std::fs::copy(&src, &safe_path).is_ok() {
                                 println!("[Runner Enclave] Staged bundled asset {:?} -> {:?}", src, safe_path);
                                 return Some(safe_path.to_string_lossy().to_string());
                             }
@@ -271,26 +334,46 @@ pub async fn process_job(
                     }
                 }
             }
-            None
-        };
 
-        let first_frame = job
+            // 3. Fallback: download server-side / Docker container asset via authenticated ControlPlane
+            if crate::enclave::is_allowed_media_file(file_name) {
+                if let Ok(downloaded) = plane.download_asset(raw_trimmed, enclave_dir).await {
+                    println!(
+                        "[Runner Enclave] Downloaded server asset '{}' -> {:?}",
+                        raw_trimmed, downloaded
+                    );
+                    return Some(downloaded.to_string_lossy().to_string());
+                }
+            }
+
+            None
+        }
+
+        let first_frame = match job
             .payload
             .get("first_frame")
+            .or_else(|| job.payload.get("first_frame_path"))
             .and_then(|v| v.as_str())
-            .and_then(resolve_enclave_asset);
+        {
+            Some(s) => resolve_enclave_asset(plane, &enclave_dir, s).await,
+            None => None,
+        };
 
-        let reference_frames: Vec<String> = job
+        let mut reference_frames: Vec<String> = Vec::new();
+        if let Some(arr) = job
             .payload
             .get("references")
+            .or_else(|| job.payload.get("reference_image_paths"))
             .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .take(16)
-                    .filter_map(|item| item.as_str().and_then(resolve_enclave_asset))
-                    .collect()
-            })
-            .unwrap_or_default();
+        {
+            for item in arr.iter().take(16) {
+                if let Some(s) = item.as_str() {
+                    if let Some(resolved) = resolve_enclave_asset(plane, &enclave_dir, s).await {
+                        reference_frames.push(resolved);
+                    }
+                }
+            }
+        }
 
         let continuation = job
             .payload
@@ -342,6 +425,7 @@ pub async fn process_job(
         let duration = job
             .payload
             .get("duration")
+            .or_else(|| job.payload.get("duration_sec"))
             .and_then(|v| v.as_f64());
 
         let voice_id = job.payload.get("voice_id").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -350,7 +434,33 @@ pub async fn process_job(
         let pitch = job.payload.get("pitch").and_then(|v| v.as_f64()).map(|f| f as f32);
         let emotion = job.payload.get("emotion").and_then(|v| v.as_str()).map(|s| s.to_string());
         let tts_seed = job.payload.get("seed").and_then(|v| v.as_u64());
-        let reference_audio = job.payload.get("reference_audio").and_then(|v| v.as_str()).and_then(resolve_enclave_asset);
+        let camera_movement = job
+            .payload
+            .get("camera_movement")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let enable_scene_cuts = job
+            .payload
+            .get("enable_scene_cuts")
+            .and_then(|v| v.as_bool());
+        let reference_audio = match job
+            .payload
+            .get("reference_audio")
+            .or_else(|| job.payload.get("reference_audio_path"))
+            .and_then(|v| v.as_str())
+        {
+            Some(s) => resolve_enclave_asset(plane, &enclave_dir, s).await,
+            None => None,
+        };
+        let reference_audio_tail = match job
+            .payload
+            .get("reference_audio_tail")
+            .or_else(|| job.payload.get("reference_audio_tail_path"))
+            .and_then(|v| v.as_str())
+        {
+            Some(s) => resolve_enclave_asset(plane, &enclave_dir, s).await,
+            None => None,
+        };
         let reference_text = job.payload.get("reference_text").and_then(|v| v.as_str()).map(|s| s.to_string());
         let lip_sync = job.payload.get("lip_sync").and_then(|v| v.as_bool()).unwrap_or(true);
 
@@ -371,7 +481,7 @@ pub async fn process_job(
         let req = crate::inference::GenerationRequest {
             prompt: prompt.to_string(),
             negative_prompt: None,
-            seed: None,
+            seed: tts_seed,
             num_frames: Some(num_frames),
             width: Some(width),
             height: Some(height),
@@ -387,6 +497,9 @@ pub async fn process_job(
             duration,
             reference_audio: reference_audio.clone(),
             lip_sync: Some(lip_sync),
+            camera_movement,
+            reference_audio_tail,
+            enable_scene_cuts,
             progress_callback: Some(progress_callback),
         };
 
@@ -395,7 +508,16 @@ pub async fn process_job(
         let model_id_owned = model_id.to_string();
 
         let ming_manifest = store.inspect_model("ming-3.0-tts-0.5b").unwrap_or_else(|_| {
-            let model_file = std::path::PathBuf::from(r"C:\repos\rti\models\ming-3.0-tts-0.5b\model.safetensors");
+            let ming_dir = crate::model_store::ModelStore::default_dir().join("ming-3.0-tts-0.5b");
+            let env_file = ming_dir.join("model.safetensors");
+            let (resolved_dir, model_file) = if env_file.exists() {
+                (ming_dir, env_file)
+            } else {
+                (
+                    std::path::PathBuf::from(r"C:\repos\rti\models\ming-3.0-tts-0.5b"),
+                    std::path::PathBuf::from(r"C:\repos\rti\models\ming-3.0-tts-0.5b\model.safetensors"),
+                )
+            };
             let safetensor_files = if model_file.exists() {
                 vec![model_file]
             } else {
@@ -403,7 +525,7 @@ pub async fn process_job(
             };
             crate::model_store::ModelManifest {
                 model_id: "ming-3.0-tts-0.5b".to_string(),
-                directory: std::path::PathBuf::from(r"C:\repos\rti\models\ming-3.0-tts-0.5b"),
+                directory: resolved_dir,
                 safetensor_files,
                 total_bytes: 0,
                 available_quants: vec![],
@@ -413,7 +535,16 @@ pub async fn process_job(
         });
 
         let mut gen_handle = tokio::task::spawn_blocking(move || {
-            let dev = candle_core::Device::new_cuda(0).unwrap_or(candle_core::Device::Cpu);
+            let dev = match candle_core::Device::new_cuda(0) {
+                Ok(cuda_dev) => {
+                    println!("[Inference] Selected compute device: CUDA:0 (model='{}')", model_id_owned);
+                    cuda_dev
+                }
+                Err(err) => {
+                    eprintln!("[Inference Warn] CUDA init failed ({}), falling back to CPU (model='{}')", err, model_id_owned);
+                    candle_core::Device::Cpu
+                }
+            };
 
             // Case 1: Pure Speech Take (Audio Only)
             if !enable_video && enable_speech {
@@ -453,10 +584,10 @@ pub async fn process_job(
                 });
             }
 
-            // If dual modality (Video + Speech), synthesize speech first so it can condition video lip sync
+            // Only silent-video models (`wan-2.1`, `ltx-video`) synthesize separate Ming TTS dialogue for overlay;
+            // MiniMax H3 synthesizes synchronized dialogue and audio natively.
             let synthesized_speech: Option<crate::inference::AudioGenerationResult> = if (enable_speech || speech_prompt.is_some())
-                && !model_id_owned.contains("ming")
-                && !model_id_owned.contains("tts")
+                && (model_id_owned.starts_with("wan-2.1") || model_id_owned.starts_with("ltx-video"))
             {
                 let speech_text = speech_prompt
                     .as_deref()
@@ -608,8 +739,21 @@ pub async fn process_job(
 
             let mut final_video = video_res?;
 
-            // If speech was synthesized, mix/mux with generated video
+            // Skip redundant FFmpeg TTS `amix` when MiniMax H3 natively synchronized vocal + ambient SFX in Stage 3B.
+            let is_minimax_engine = !model_id_owned.starts_with("wan-2.1")
+                && !model_id_owned.starts_with("ltx-video")
+                && !model_id_owned.contains("ming");
+            let minimax_native_conditioned = is_minimax_engine
+                && req_clone.reference_audio.is_some()
+                && req_clone.audio.unwrap_or(true);
+
+            // If speech was synthesized for an engine/config that did not natively mix it, mux with generated video
             if let Some(speech_res) = synthesized_speech {
+                if minimax_native_conditioned {
+                    let speech_wav_path = enclave_clone.join(&speech_res.asset_filename);
+                    let _ = std::fs::remove_file(&speech_wav_path);
+                    println!("[Control] Skipping redundant FFmpeg TTS amix; MiniMax Stage 3B already synchronized vocal + SFX.");
+                } else {
                 let raw_video_path = enclave_clone.join(&final_video.asset_filename);
                 let speech_wav_path = enclave_clone.join(&speech_res.asset_filename);
                 let muxed_filename = format!("take_mixed_{}.mp4", uuid::Uuid::new_v4());
@@ -683,6 +827,7 @@ pub async fn process_job(
                     let _ = std::fs::remove_file(&raw_video_path);
                     final_video.asset_filename = muxed_filename;
                 }
+                }
             }
 
             Ok(final_video)
@@ -719,6 +864,16 @@ pub async fn process_job(
 
         match gen_result {
             Ok(gen_res) => {
+                if let Ok(local_out) = crate::enclave::resolve_safe_path(&enclave_dir, &gen_res.asset_filename) {
+                    if local_out.is_file() {
+                        if let Err(err) = plane.upload_asset(&local_out, &gen_res.asset_filename).await {
+                            eprintln!(
+                                "[Runner Warning] Failed to upload asset {} to control plane: {:?}",
+                                gen_res.asset_filename, err
+                            );
+                        }
+                    }
+                }
                 let msg = RunnerMessageRequest {
                     client_message_id: format!("done-{}", job.id),
                     kind: "job_complete".to_string(),
@@ -726,10 +881,13 @@ pub async fn process_job(
                         "job_id": job.id,
                         "take_id": take_id,
                         "asset_id": gen_res.asset_filename,
+                        "duration_seconds": gen_res.duration_seconds,
                         "status": "completed",
                     }),
                 };
-                let _ = post_metadata(plane, msg).await;
+                if let Err(err) = post_metadata(plane, msg).await {
+                    eprintln!("[Runner Error] Failed to post job_complete for {}: {:?}", job.id, err);
+                }
             }
             Err(e) => {
                 let msg = RunnerMessageRequest {
@@ -742,7 +900,9 @@ pub async fn process_job(
                         "error": e.to_string(),
                     }),
                 };
-                let _ = post_metadata(plane, msg).await;
+                if let Err(err) = post_metadata(plane, msg).await {
+                    eprintln!("[Runner Error] Failed to post job_failed for {}: {:?}", job.id, err);
+                }
             }
         }
 

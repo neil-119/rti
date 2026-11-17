@@ -11,8 +11,33 @@ use candle_core::{DType, Device, Result as CandleResult, Tensor};
 use crate::inference::hadamard::{build_hadamard_matrix, rotate_activation};
 use crate::inference::safetensors_loader::SafeTensorsFile;
 
-const FRAME_PER_TOKEN: [f64; 5] = [1.0, 4.0, 4.0, 4.0, 4.0];
-const FRAME_RESCALE: f64 = 5.0 / 3.0;
+pub const FRAME_PER_TOKEN: [f64; 5] = [1.0, 4.0, 4.0, 4.0, 4.0];
+pub const FRAME_RESCALE: f64 = 5.0 / 3.0;
+pub const VISUAL_COND_TIMESTEP: f64 = 0.999;
+pub const AUDIO_COND_TIMESTEP: f64 = 1.0;
+
+/// Keyframe conditioning entry (`fl2va` / `MiniMaxH3AddGuide`) anchored at `resolved_frame_index`.
+#[derive(Clone)]
+pub struct MiniMaxKeyframeCond {
+    pub resolved_frame_index: usize,
+    pub video_latent: Option<Tensor>,
+    pub audio_latent: Option<Tensor>,
+}
+
+/// Reference conditioning entry (`ref2va`) packed ahead of the target timeline.
+#[derive(Clone)]
+pub enum MiniMaxRefCond {
+    Image { latent: Tensor },
+    Audio { audio_latent: Tensor },
+}
+
+/// Complete conditioning payload for `PackedLayout` in `MiniMaxDiT::forward_step_packed`.
+#[derive(Clone, Default)]
+pub struct MiniMaxPackedConditioning {
+    pub text_token_tags: Option<Vec<usize>>,
+    pub keyframes: Vec<MiniMaxKeyframeCond>,
+    pub refs: Vec<MiniMaxRefCond>,
+}
 
 /// Linear time shift for flow-matching sigmas
 pub fn time_shift_sigma(sigma: f64, from_shift: f64, to_shift: f64) -> f64 {
@@ -93,12 +118,16 @@ fn frame_grid(h: usize, w: usize) -> (Vec<[f64; 2]>, (f64, f64)) {
     (grid, w_bounds)
 }
 
-fn video_t_grid(vt: usize, origin: f64) -> Vec<f64> {
+pub fn video_t_spans(n: usize) -> Vec<f64> {
+    (0..n).map(|k| FRAME_RESCALE * FRAME_PER_TOKEN[k % 5]).collect()
+}
+
+pub fn video_t_grid(vt: usize, origin: f64) -> Vec<f64> {
     let mut grid = Vec::with_capacity(vt);
     let mut cumsum = 0.0;
     for k in 0..vt {
         grid.push(origin + cumsum);
-        let frames_for_token = if k == 0 { FRAME_PER_TOKEN[0] } else { FRAME_PER_TOKEN[1] };
+        let frames_for_token = FRAME_PER_TOKEN[k % 5];
         let span = FRAME_RESCALE * frames_for_token;
         cumsum += span;
     }
@@ -321,14 +350,41 @@ pub struct TokenRefinerBlockWeights {
     pub fc2_w: Tensor,
 }
 
+/// Returns true when the host/unified-memory pool has >= 64 GiB RAM (e.g. 128 GB DGX Spark GB10)
+/// so the 50-block DiT can keep pre-converted signed BF16 weights (`~38.5 GB`) resident in memory
+/// instead of re-allocating and converting 200 INT8 weight matrices (`~135 GB` of temporary buffers)
+/// on every single ODE denoising step.
+fn should_preconvert_bf16_weights() -> bool {
+    if let Ok(val) = std::env::var("RTI_PREDEQUANT_BF16") {
+        let v = val.trim().to_ascii_lowercase();
+        if v == "1" || v == "true" || v == "yes" {
+            return true;
+        }
+        if v == "0" || v == "false" || v == "no" {
+            return false;
+        }
+    }
+    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<u64>() {
+                        // >= 64 GiB unified/system memory (DGX Spark GB10 has ~120 GiB)
+                        return kb >= 64 * 1024 * 1024;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// INT8 ConvRot linear weight kept resident on the GPU as raw two's-complement bytes (`U8 [out, in]`)
-/// with its per-output-channel FP32 scale (`[1, out]`).
-///
-/// The 50-block DiT holds ~19.3B quantized parameters: ~19.3 GB as INT8 but ~38.5 GB as BF16, which
-/// exceeds a 32 GB RTX 5090 and forces the driver to page weights over PCIe on every step. Keeping the
-/// weights INT8-resident and dequantizing one matrix at a time keeps the whole model in VRAM.
+/// on 32 GB discrete GPUs, or pre-converted once to signed `BF16` (`[out, in]`) on >=64 GB unified-memory
+/// systems (such as the 128 GB NVIDIA GB10 on DGX Spark) to eliminate ~135 GB/step of temporary dequantization traffic.
 pub struct Int8Linear {
-    pub w_u8: Tensor,
+    pub w_u8: Option<Tensor>,
+    pub w_signed_bf16: Option<Tensor>,
     pub scale_row: Tensor,
 }
 
@@ -337,7 +393,25 @@ impl Int8Linear {
         let w_u8 = sf.load_raw_u8(w_key, device)?;
         let out_features = w_u8.dim(0)?;
         let scale_row = sf.load_tensor(s_key, device, DType::F32)?.reshape((1, out_features))?;
-        Ok(Self { w_u8, scale_row })
+        if should_preconvert_bf16_weights() {
+            let w_bf16 = w_u8.to_dtype(DType::BF16)?;
+            let is_neg = w_u8.ge(128u8)?;
+            drop(w_u8);
+            let w_signed = is_neg.where_cond(&w_bf16.affine(1.0, -256.0)?, &w_bf16)?;
+            drop(w_bf16);
+            drop(is_neg);
+            Ok(Self {
+                w_u8: None,
+                w_signed_bf16: Some(w_signed),
+                scale_row,
+            })
+        } else {
+            Ok(Self {
+                w_u8: Some(w_u8),
+                w_signed_bf16: None,
+                scale_row,
+            })
+        }
     }
 
     /// Computes `x @ (W_int8 * scale)^T` for 2D `x: [N, in]`.
@@ -345,12 +419,24 @@ impl Int8Linear {
     /// on integer-valued BF16 weights, and the per-output-channel scale is applied to the FP32 output.
     pub fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
         let dtype = x.dtype();
-        let w = self.w_u8.to_dtype(dtype)?;
-        let is_neg = self.w_u8.ge(128u8)?;
-        let w_signed = is_neg.where_cond(&w.affine(1.0, -256.0)?, &w)?;
-        drop(w);
-        let out = x.matmul(&w_signed.t()?)?;
-        drop(w_signed);
+        let out = if let Some(ref w_signed) = self.w_signed_bf16 {
+            if w_signed.dtype() == dtype {
+                x.matmul(&w_signed.t()?)?
+            } else {
+                let w_cast = w_signed.to_dtype(dtype)?;
+                x.matmul(&w_cast.t()?)?
+            }
+        } else if let Some(ref w_u8) = self.w_u8 {
+            let w = w_u8.to_dtype(dtype)?;
+            let is_neg = w_u8.ge(128u8)?;
+            let w_signed = is_neg.where_cond(&w.affine(1.0, -256.0)?, &w)?;
+            drop(w);
+            let res = x.matmul(&w_signed.t()?)?;
+            drop(w_signed);
+            res
+        } else {
+            return Err(candle_core::Error::Msg("Int8Linear missing weights".into()));
+        };
         out.to_dtype(DType::F32)?.broadcast_mul(&self.scale_row)?.to_dtype(dtype)
     }
 }
@@ -564,97 +650,46 @@ impl MiniMaxDiT {
         )
     }
 
-    /// Executes one flow-matching forward denoising step with explicit audio sigma override
-    /// (used for reference speech lip-sync conditioning where audio tokens are near-clean).
-    pub fn forward_step_with_audio_sigma(
-        &self,
-        video_latents: &Tensor,
-        audio_latents: &Tensor,
-        sigma_val: f64,
-        audio_sigma_override: Option<f64>,
-        refined_text: &Tensor,
-        time_offset: f64,
-        device: &Device,
-    ) -> CandleResult<(Tensor, Tensor)> {
-        let dtype = video_latents.dtype();
-        let dims = video_latents.dims();
-        let (_b, _c, t_lat, h_lat, w_lat) = (dims[0], dims[1], dims[2], dims[3], dims[4]);
-        let audio_t = audio_latents.dim(candle_core::D::Minus1)?;
-
-        // 1. Embed video patches in FP32 then cast to BF16
-        let video_patches = patchify_video(&video_latents.to_dtype(DType::F32)?)?;
-        let vp_wt = self.video_patch_proj_w.t()?.contiguous()?;
-        let video_embed = video_patches
-            .matmul(&vp_wt)?
-            .broadcast_add(&self.video_patch_proj_b)?
-            .to_dtype(dtype)?;
-
-        // 2. Embed audio patches in FP32 then cast to BF16
-        let audio_rows = pack_audio(&audio_latents.to_dtype(DType::F32)?)?;
-        let ap_wt = self.audio_patch_proj_w.t()?.contiguous()?;
-        let audio_embed = audio_rows
-            .matmul(&ap_wt)?
-            .broadcast_add(&self.audio_patch_proj_b)?
-            .to_dtype(dtype)?;
-
-        // 3. Layout: [text | audio | video]
-        let s_text = refined_text.dim(1)?;
-        let s_audio = audio_embed.dim(0)?;
-        let s_video = video_embed.dim(0)?;
-        let total_seq = s_text + s_audio + s_video;
-
-        let text_flat = refined_text.get(0)?; // [S_text, 5376]
-        let mut h = Tensor::cat(&[&text_flat, &audio_embed, &video_embed], 0)?;
-
-        // 4. 3D Coordinates and RoPE
-        let (_, w_bounds) = frame_grid(h_lat, w_lat);
-        let pos_ids = build_position_ids_with_offset(s_text, audio_t, w_bounds, t_lat, h_lat, w_lat, time_offset, device)?;
-        let (cos, sin) = build_3d_rope_table(&pos_ids, &self.inv_freq, dtype)?;
-
-        // 5. Timestep embeddings
-        let shift_v = 12.0f64;
-        let shift_a = 3.0f64;
-        let sigma_v = sigma_val.max(1e-6);
-        let t_v = 1.0 - sigma_v;
-        let sigma_a = audio_sigma_override
-            .unwrap_or_else(|| time_shift_sigma(sigma_v, shift_v, shift_a))
-            .clamp(0.0, 1.0);
-        let t_a = 1.0 - sigma_a;
-
-        let unique_t = if (t_v - t_a).abs() < 1e-6 {
-            vec![t_v]
-        } else if t_v < t_a {
-            vec![t_v, t_a]
-        } else {
-            vec![t_a, t_v]
-        };
-
-        let t_row_v = unique_t.iter().position(|&x| (x - t_v).abs() < 1e-6).unwrap_or(0);
-        let t_row_a = unique_t.iter().position(|&x| (x - t_a).abs() < 1e-6).unwrap_or(0);
-
+    /// Interpolates the low-rank AdaLN timestep curve `adaln_t_table` for each unique normalized timestep `t = 1 - sigma`.
+    fn interpolate_time_embeddings(&self, unique_t: &[f64]) -> CandleResult<Tensor> {
         let table_rows = self.adaln_t_table.dim(0)?;
         let mut t_embs = Vec::with_capacity(unique_t.len());
-        for &t_val in &unique_t {
+        for &t_val in unique_t {
             let pos_curve = (t_val.clamp(0.0, 1.0) * (table_rows - 1) as f64) as f32;
             let i0 = (pos_curve.floor() as usize).min(table_rows - 2);
             let frac = pos_curve - i0 as f32;
-
             let row0 = self.adaln_t_table.get(i0)?;
             let row1 = self.adaln_t_table.get(i0 + 1)?;
-            // lerp: row0 + frac * (row1 - row0)
             let diff = (&row1 - &row0)?;
-            let lerped = (&row0 + (diff * frac as f64)?)?;
-            t_embs.push(lerped);
+            t_embs.push((&row0 + (diff * frac as f64)?)?);
         }
-        let t_emb_all = Tensor::stack(&t_embs, 0)?; // [M, 5376]
+        Tensor::stack(&t_embs, 0)
+    }
 
-        let mod_segments = [
-            (0, s_text, t_row_v * 3 + 1),                      // Text
-            (s_text, s_text + s_audio, t_row_a * 3 + 2),       // Audio
-            (s_text + s_audio, total_seq, t_row_v * 3 + 0),   // Video
-        ];
+    /// Evaluates the 50 DiT blocks and FinalLayer over a packed sequence `[S, 5376]`, returning `(v_pred_video, v_pred_audio)`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_blocks_and_final(
+        &self,
+        mut h: Tensor,
+        pos_ids: &Tensor,
+        t_emb_all: &Tensor,
+        unique_t_len: usize,
+        mod_segments: &[(usize, usize, usize)],
+        video_seg_start: usize,
+        s_video: usize,
+        t_row_v: usize,
+        audio_seg_start: usize,
+        s_audio: usize,
+        t_row_a: usize,
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        audio_t: usize,
+        dtype: DType,
+    ) -> CandleResult<(Tensor, Tensor)> {
+        let total_seq = h.dim(0)?;
+        let (cos, sin) = build_3d_rope_table(pos_ids, &self.inv_freq, dtype)?;
 
-        // 6. 50 DiT blocks
         let heads = 56;
         let head_dim = 128;
         let scale = 1.0 / (head_dim as f64).sqrt();
@@ -674,19 +709,16 @@ impl MiniMaxDiT {
             let scale_mlp = adaln_out.get_on_dim(1, 4)?;
             let gate_mlp = adaln_out.get_on_dim(1, 5)?;
 
-            // Norm 1 & modulation
             let h_norm1 = rms_norm(&h, &block.norm1_w, 1e-5)?;
             let mut h_mod_vec = Vec::with_capacity(mod_segments.len());
-            for &(start, end, row) in &mod_segments {
+            for &(start, end, mod_row) in mod_segments {
                 let seg = h_norm1.narrow(0, start, end - start)?;
-                let sc = scale_msa.get(row)?;
-                let sh = shift_msa.get(row)?;
-                let modulated = seg.broadcast_mul(&(sc + 1.0)?)?.broadcast_add(&sh)?;
-                h_mod_vec.push(modulated);
+                let sc = scale_msa.get(mod_row)?;
+                let sh = shift_msa.get(mod_row)?;
+                h_mod_vec.push(seg.broadcast_mul(&(sc + 1.0)?)?.broadcast_add(&sh)?);
             }
             let h_mod = Tensor::cat(&h_mod_vec.iter().collect::<Vec<_>>(), 0)?;
 
-            // QKV projection via Hadamard rotation + pre-dequantized BF16 matmul
             let qkv_rot = rotate_activation(&h_mod, &self.h_256, 256)?;
             let qkv = block.qkv.forward(&qkv_rot)?;
             let q_raw = qkv.narrow(1, 0, heads * head_dim)?;
@@ -696,47 +728,44 @@ impl MiniMaxDiT {
             let (q_rot, k_rot) = apply_split_half_rope(&q_raw, &k_raw, &cos, &sin, &block.q_norm_w, &block.k_norm_w)?;
             let v = v_raw.reshape((total_seq, heads, head_dim))?;
 
-            let q_t = q_rot.transpose(0, 1)?.contiguous()?.unsqueeze(0)?; // [1, 56, S, 128]
-            let k_t = k_rot.transpose(0, 1)?.contiguous()?.unsqueeze(0)?; // [1, 56, S, 128]
-            let v_t = v.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;     // [1, 56, S, 128]
+            let q_t = q_rot.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
+            let k_t = k_rot.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
+            let v_t = v.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
 
-            // Scaled dot-product attention with FP32 softmax accumulation to prevent BF16 sum stagnation.
-            // Queries are processed in blocks so the [56, q_block, S] FP32 score buffer stays bounded
-            // (~1 GiB) for long multi-second windows instead of materializing the full [56, S, S] matrix.
             let q_scaled = (q_t * scale)?.contiguous()?;
             let k_trans = k_t.transpose(2, 3)?.contiguous()?;
-            let attn_out = blocked_attention(&q_scaled, &k_trans, &v_t, heads, total_seq, dtype)?; // [1, 56, S, 128]
-            let attn_flat = attn_out.squeeze(0)?.transpose(0, 1)?.contiguous()?.reshape((total_seq, heads * head_dim))?;
+            let attn_out = blocked_attention(&q_scaled, &k_trans, &v_t, heads, total_seq, dtype)?;
+            let attn_flat = attn_out
+                .squeeze(0)?
+                .transpose(0, 1)?
+                .contiguous()?
+                .reshape((total_seq, heads * head_dim))?;
 
             let attn_rot = rotate_activation(&attn_flat, &self.h_256, 256)?;
             let attn_proj = block.out.forward(&attn_rot)?;
 
             let mut h_attn_vec = Vec::with_capacity(mod_segments.len());
-            for &(start, end, row) in &mod_segments {
+            for &(start, end, mod_row) in mod_segments {
                 let x_seg = h.narrow(0, start, end - start)?;
                 let proj_seg = attn_proj.narrow(0, start, end - start)?;
-                let g = gate_msa.get(row)?;
-                let res = (x_seg + proj_seg.broadcast_mul(&g)?)?;
-                h_attn_vec.push(res);
+                let g = gate_msa.get(mod_row)?;
+                h_attn_vec.push((x_seg + proj_seg.broadcast_mul(&g)?)?);
             }
             h = Tensor::cat(&h_attn_vec.iter().collect::<Vec<_>>(), 0)?;
 
-            // Norm 2 & MLP
             let h_norm2 = rms_norm(&h, &block.norm2_w, 1e-5)?;
             let mut h_mlp_vec = Vec::with_capacity(mod_segments.len());
-            for &(start, end, row) in &mod_segments {
+            for &(start, end, mod_row) in mod_segments {
                 let seg = h_norm2.narrow(0, start, end - start)?;
-                let sc = scale_mlp.get(row)?;
-                let sh = shift_mlp.get(row)?;
-                let modulated = seg.broadcast_mul(&(sc + 1.0)?)?.broadcast_add(&sh)?;
-                h_mlp_vec.push(modulated);
+                let sc = scale_mlp.get(mod_row)?;
+                let sh = shift_mlp.get(mod_row)?;
+                h_mlp_vec.push(seg.broadcast_mul(&(sc + 1.0)?)?.broadcast_add(&sh)?);
             }
             let h_mlp_mod = Tensor::cat(&h_mlp_vec.iter().collect::<Vec<_>>(), 0)?;
 
             let fc1_rot = rotate_activation(&h_mlp_mod, &self.h_256, 256)?;
             let fc1_out = block.fc1.forward(&fc1_rot)?;
-            let fc1_features = fc1_out.dim(1)?;
-            let inner_dim = fc1_features / 2;
+            let inner_dim = fc1_out.dim(1)? / 2;
             let gate = fc1_out.narrow(1, 0, inner_dim)?;
             let up = fc1_out.narrow(1, inner_dim, inner_dim)?;
             let mlp_act = (silu(&gate)? * up)?;
@@ -745,45 +774,413 @@ impl MiniMaxDiT {
             let mlp_out = block.fc2.forward(&fc2_rot)?;
 
             let mut h_final_vec = Vec::with_capacity(mod_segments.len());
-            for &(start, end, row) in &mod_segments {
+            for &(start, end, mod_row) in mod_segments {
                 let x_seg = h.narrow(0, start, end - start)?;
                 let out_seg = mlp_out.narrow(0, start, end - start)?;
-                let g = gate_mlp.get(row)?;
-                let res = (x_seg + out_seg.broadcast_mul(&g)?)?;
-                h_final_vec.push(res);
+                let g = gate_mlp.get(mod_row)?;
+                h_final_vec.push((x_seg + out_seg.broadcast_mul(&g)?)?);
             }
             h = Tensor::cat(&h_final_vec.iter().collect::<Vec<_>>(), 0)?;
         }
 
-        // 7. Final video and audio layers evaluated in FP32 for exact velocity prediction
-        let fin_adaln = linear_2d(&t_emb_all, &self.final_adaln_w, Some(&self.final_adaln_b))?
-            .reshape((unique_t.len(), 2, 5376))?;
-
+        let fin_adaln = linear_2d(t_emb_all, &self.final_adaln_w, Some(&self.final_adaln_b))?
+            .reshape((unique_t_len, 2, 5376))?;
         let shift = fin_adaln.get_on_dim(1, 0)?;
         let scale = fin_adaln.get_on_dim(1, 1)?;
 
-        // Video velocity prediction
-        let video_h = h.narrow(0, s_text + s_audio, s_video)?;
+        let video_h = h.narrow(0, video_seg_start, s_video)?;
         let video_norm = rms_norm(&video_h, &self.final_norm_w, 1e-5)?.to_dtype(DType::F32)?;
-
         let sc_v = scale.get(t_row_v)?;
         let sh_v = shift.get(t_row_v)?;
         let h_fin_v = video_norm.broadcast_mul(&(sc_v + 1.0)?)?.broadcast_add(&sh_v)?;
-
         let video_out = linear_2d(&h_fin_v, &self.final_video_out_w, Some(&self.final_video_out_b))?;
         let v_pred_video = unpatchify_video(&video_out, t_lat, h_lat / 2, w_lat / 2, 24)?.to_dtype(dtype)?;
 
-        // Audio velocity prediction
-        let audio_h = h.narrow(0, s_text, s_audio)?;
+        let audio_h = h.narrow(0, audio_seg_start, s_audio)?;
         let audio_norm = rms_norm(&audio_h, &self.final_norm_w, 1e-5)?.to_dtype(DType::F32)?;
-
         let sc_a = scale.get(t_row_a)?;
         let sh_a = shift.get(t_row_a)?;
         let h_fin_a = audio_norm.broadcast_mul(&(sc_a + 1.0)?)?.broadcast_add(&sh_a)?;
-
         let audio_out = linear_2d(&h_fin_a, &self.final_audio_out_w, Some(&self.final_audio_out_b))?;
         let v_pred_audio = unpack_audio(&audio_out, 2, audio_t, 32)?.to_dtype(dtype)?;
 
         Ok((v_pred_video, v_pred_audio))
+    }
+
+    /// Executes one flow-matching forward denoising step with explicit audio sigma override.
+    pub fn forward_step_with_audio_sigma(
+        &self,
+        video_latents: &Tensor,
+        audio_latents: &Tensor,
+        sigma_val: f64,
+        audio_sigma_override: Option<f64>,
+        refined_text: &Tensor,
+        time_offset: f64,
+        device: &Device,
+    ) -> CandleResult<(Tensor, Tensor)> {
+        let dtype = video_latents.dtype();
+        let dims = video_latents.dims();
+        let (_b, _c, t_lat, h_lat, w_lat) = (dims[0], dims[1], dims[2], dims[3], dims[4]);
+        let audio_t = audio_latents.dim(candle_core::D::Minus1)?;
+
+        let video_patches = patchify_video(&video_latents.to_dtype(DType::F32)?)?;
+        let vp_wt = self.video_patch_proj_w.t()?.contiguous()?;
+        let video_embed = video_patches
+            .matmul(&vp_wt)?
+            .broadcast_add(&self.video_patch_proj_b)?
+            .to_dtype(dtype)?;
+
+        let audio_rows = pack_audio(&audio_latents.to_dtype(DType::F32)?)?;
+        let ap_wt = self.audio_patch_proj_w.t()?.contiguous()?;
+        let audio_embed = audio_rows
+            .matmul(&ap_wt)?
+            .broadcast_add(&self.audio_patch_proj_b)?
+            .to_dtype(dtype)?;
+
+        let s_text = refined_text.dim(1)?;
+        let s_audio = audio_embed.dim(0)?;
+        let s_video = video_embed.dim(0)?;
+
+        let text_flat = refined_text.get(0)?;
+        let h = Tensor::cat(&[&text_flat, &audio_embed, &video_embed], 0)?;
+
+        let (_, w_bounds) = frame_grid(h_lat, w_lat);
+        let pos_ids = build_position_ids_with_offset(s_text, audio_t, w_bounds, t_lat, h_lat, w_lat, time_offset, device)?;
+
+        let shift_v = 12.0f64;
+        let shift_a = 3.0f64;
+        let sigma_v = sigma_val.max(1e-6);
+        let t_v = 1.0 - sigma_v;
+        let sigma_a = audio_sigma_override
+            .unwrap_or_else(|| time_shift_sigma(sigma_v, shift_v, shift_a))
+            .clamp(0.0, 1.0);
+        let t_a = 1.0 - sigma_a;
+
+        let unique_t = if (t_v - t_a).abs() < 1e-6 {
+            vec![t_v]
+        } else if t_v < t_a {
+            vec![t_v, t_a]
+        } else {
+            vec![t_a, t_v]
+        };
+
+        let t_row_v = unique_t.iter().position(|&x| (x - t_v).abs() < 1e-6).unwrap_or(0);
+        let t_row_a = unique_t.iter().position(|&x| (x - t_a).abs() < 1e-6).unwrap_or(0);
+        let t_emb_all = self.interpolate_time_embeddings(&unique_t)?;
+
+        let mod_segments = [
+            (0, s_text, t_row_v * 3 + 1),
+            (s_text, s_text + s_audio, t_row_a * 3 + 2),
+            (s_text + s_audio, s_text + s_audio + s_video, t_row_v * 3 + 0),
+        ];
+
+        self.run_blocks_and_final(
+            h,
+            &pos_ids,
+            &t_emb_all,
+            unique_t.len(),
+            &mod_segments,
+            s_text + s_audio,
+            s_video,
+            t_row_v,
+            s_text,
+            s_audio,
+            t_row_a,
+            t_lat,
+            h_lat,
+            w_lat,
+            audio_t,
+            dtype,
+        )
+    }
+
+    /// Executes one flow-matching forward step using the full upstream `PackedLayout`
+    /// (`[text | cond / cond_audio / ref_img / ref_audio | audio | video]`) from `comfy/ldm/minimax/model.py`.
+    /// Keyframe and reference condition rows are pinned at `VISUAL_COND_TIMESTEP = 0.999` (`SEG_TAG = 0`)
+    /// and `AUDIO_COND_TIMESTEP = 1.0` (`SEG_TAG = 2`) and are never denoised or overwritten.
+    pub fn forward_step_packed(
+        &self,
+        video_latents: &Tensor,
+        audio_latents: &Tensor,
+        sigma_val: f64,
+        refined_text: &Tensor,
+        cond: &MiniMaxPackedConditioning,
+        device: &Device,
+    ) -> CandleResult<(Tensor, Tensor)> {
+        if cond.keyframes.is_empty() && cond.refs.is_empty() && cond.text_token_tags.is_none() {
+            return self.forward_step(video_latents, audio_latents, sigma_val, refined_text, device);
+        }
+
+        let dtype = video_latents.dtype();
+        let dims = video_latents.dims();
+        let (_b, _c, t_lat, h_lat, w_lat) = (dims[0], dims[1], dims[2], dims[3], dims[4]);
+        let audio_t = audio_latents.dim(candle_core::D::Minus1)?;
+        let s_text = refined_text.dim(1)?;
+
+        let vp_wt = self.video_patch_proj_w.t()?.contiguous()?;
+        let ap_wt = self.audio_patch_proj_w.t()?.contiguous()?;
+
+        let project_video_patches = |patches: &Tensor| -> CandleResult<Tensor> {
+            patches
+                .matmul(&vp_wt)?
+                .broadcast_add(&self.video_patch_proj_b)?
+                .to_dtype(dtype)
+        };
+        let project_video = |lat: &Tensor| -> CandleResult<Tensor> {
+            let patches = patchify_video(&lat.to_dtype(DType::F32)?)?;
+            project_video_patches(&patches)
+        };
+        let project_cond_video = |lat: &Tensor| -> CandleResult<Tensor> {
+            let patches = patchify_video(&lat.to_dtype(DType::F32)?)?;
+            // Match upstream `_cond_video_rows` condition noise augmentation (`VISUAL_COND_TIMESTEP = 0.999`)
+            let noise = Tensor::randn(0.0f32, 1.0f32, patches.dims(), device)?;
+            let aug_patches = ((&patches * VISUAL_COND_TIMESTEP)? + (&noise * (1.0 - VISUAL_COND_TIMESTEP))?)?;
+            project_video_patches(&aug_patches)
+        };
+        let project_audio = |lat: &Tensor| -> CandleResult<Tensor> {
+            let rows = pack_audio(&lat.to_dtype(DType::F32)?)?;
+            rows.matmul(&ap_wt)?
+                .broadcast_add(&self.audio_patch_proj_b)?
+                .to_dtype(dtype)
+        };
+
+        let (f_grid, w_bounds) = frame_grid(h_lat, w_lat);
+        let frame_rows = f_grid.len();
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SegKind {
+            Text,
+            Cond,
+            CondAudio,
+            RefImg,
+            RefAudio,
+            Audio,
+            Video,
+        }
+        impl SegKind {
+            fn tag(self) -> usize {
+                match self {
+                    SegKind::Text => 1,
+                    SegKind::Cond | SegKind::RefImg | SegKind::Video => 0,
+                    SegKind::CondAudio | SegKind::RefAudio | SegKind::Audio => 2,
+                }
+            }
+        }
+
+        let mut h_pieces: Vec<Tensor> = Vec::new();
+        let mut segments: Vec<(usize, usize, SegKind)> = Vec::new();
+        let mut coords: Vec<f32> = Vec::new();
+        let mut row = 0usize;
+
+        // 1. Text segment
+        h_pieces.push(refined_text.get(0)?);
+        segments.push((row, row + s_text, SegKind::Text));
+        for i in 0..s_text {
+            coords.push(i as f32);
+            coords.push(0.0f32);
+            coords.push(0.0f32);
+        }
+        row += s_text;
+
+        // Reference span sum determines where target `cursor` begins
+        let mut cursor = s_text as f64;
+        for r in &cond.refs {
+            match r {
+                MiniMaxRefCond::Image { .. } => cursor += 1.0,
+                MiniMaxRefCond::Audio { audio_latent } => {
+                    cursor += audio_latent.dim(candle_core::D::Minus1)? as f64;
+                }
+            }
+        }
+
+        // 2. Keyframe segments (`fl2va` / `AddGuide`) anchored on target `cursor` timeline
+        for kf in &cond.keyframes {
+            let cond_t = cursor + FRAME_RESCALE * (kf.resolved_frame_index as f64);
+            if let Some(ref v_lat) = kf.video_latent {
+                let vt = v_lat.dim(2)?;
+                let n = vt * frame_rows;
+                h_pieces.push(project_cond_video(v_lat)?);
+                segments.push((row, row + n, SegKind::Cond));
+                for t_val in video_t_grid(vt, cond_t) {
+                    for patch in &f_grid {
+                        coords.push(t_val as f32);
+                        coords.push(patch[0] as f32);
+                        coords.push(patch[1] as f32);
+                    }
+                }
+                row += n;
+            }
+            if let Some(ref a_lat) = kf.audio_latent {
+                let rt = a_lat.dim(candle_core::D::Minus1)?;
+                if rt > 0 {
+                    let n = rt * 2;
+                    h_pieces.push(project_audio(a_lat)?);
+                    segments.push((row, row + n, SegKind::CondAudio));
+                    for i in 0..rt {
+                        coords.push((cond_t + i as f64) as f32);
+                        coords.push(0.0f32);
+                        coords.push(w_bounds.0 as f32);
+                    }
+                    for i in 0..rt {
+                        coords.push((cond_t + i as f64) as f32);
+                        coords.push(0.0f32);
+                        coords.push(w_bounds.1 as f32);
+                    }
+                    row += n;
+                }
+            }
+        }
+
+        // 3. Reference segments (`ref2va`) packed from `s_text` up to `cursor`
+        let mut ref_cursor = s_text as f64;
+        for r in &cond.refs {
+            match r {
+                MiniMaxRefCond::Image { latent } => {
+                    let r_h = latent.dim(3)?;
+                    let r_w = latent.dim(4)?;
+                    let (r_frame, _) = frame_grid(r_h, r_w);
+                    let n = r_frame.len();
+                    h_pieces.push(project_cond_video(latent)?);
+                    segments.push((row, row + n, SegKind::RefImg));
+                    for patch in &r_frame {
+                        coords.push(ref_cursor as f32);
+                        coords.push(patch[0] as f32);
+                        coords.push(patch[1] as f32);
+                    }
+                    row += n;
+                    ref_cursor += 1.0;
+                }
+                MiniMaxRefCond::Audio { audio_latent } => {
+                    let rt = audio_latent.dim(candle_core::D::Minus1)?;
+                    if rt > 0 {
+                        let n = rt * 2;
+                        h_pieces.push(project_audio(audio_latent)?);
+                        segments.push((row, row + n, SegKind::RefAudio));
+                        for i in 0..rt {
+                            coords.push((ref_cursor + i as f64) as f32);
+                            coords.push(0.0f32);
+                            coords.push(w_bounds.0 as f32);
+                        }
+                        for i in 0..rt {
+                            coords.push((ref_cursor + i as f64) as f32);
+                            coords.push(0.0f32);
+                            coords.push(w_bounds.1 as f32);
+                        }
+                        row += n;
+                    }
+                    ref_cursor += rt as f64;
+                }
+            }
+        }
+
+        // 4. Target audio segment
+        let audio_seg_start = row;
+        let s_audio = audio_t * 2;
+        h_pieces.push(project_audio(audio_latents)?);
+        segments.push((row, row + s_audio, SegKind::Audio));
+        for i in 0..audio_t {
+            coords.push((cursor + i as f64) as f32);
+            coords.push(0.0f32);
+            coords.push(w_bounds.0 as f32);
+        }
+        for i in 0..audio_t {
+            coords.push((cursor + i as f64) as f32);
+            coords.push(0.0f32);
+            coords.push(w_bounds.1 as f32);
+        }
+        row += s_audio;
+
+        // 5. Target video segment
+        let video_seg_start = row;
+        let s_video = t_lat * frame_rows;
+        h_pieces.push(project_video(video_latents)?);
+        segments.push((row, row + s_video, SegKind::Video));
+        for t_val in video_t_grid(t_lat, cursor) {
+            for patch in &f_grid {
+                coords.push(t_val as f32);
+                coords.push(patch[0] as f32);
+                coords.push(patch[1] as f32);
+            }
+        }
+        row += s_video;
+
+        let total_seq = row;
+        let h_refs: Vec<&Tensor> = h_pieces.iter().collect();
+        let h = Tensor::cat(&h_refs, 0)?;
+        let pos_ids = Tensor::from_vec(coords, (total_seq, 3), device)?;
+
+        let shift_v = 12.0f64;
+        let shift_a = 3.0f64;
+        let sigma_v = sigma_val.max(1e-6);
+        let t_v = 1.0 - sigma_v;
+        let sigma_a = time_shift_sigma(sigma_v, shift_v, shift_a).clamp(0.0, 1.0);
+        let t_a = 1.0 - sigma_a;
+        let t_cond_v = t_v.max(VISUAL_COND_TIMESTEP);
+        let t_cond_a = t_a.max(AUDIO_COND_TIMESTEP);
+
+        let seg_time = |k: SegKind| -> f64 {
+            match k {
+                SegKind::Text | SegKind::Video => t_v,
+                SegKind::Audio => t_a,
+                SegKind::Cond | SegKind::RefImg => t_cond_v,
+                SegKind::CondAudio | SegKind::RefAudio => t_cond_a,
+            }
+        };
+
+        let mut unique_t: Vec<f64> = vec![t_v, t_a];
+        for &(_a, _b, k) in &segments {
+            let tv = seg_time(k);
+            if !unique_t.iter().any(|&u| (u - tv).abs() < 1e-6) {
+                unique_t.push(tv);
+            }
+        }
+        unique_t.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let find_t_row = |tv: f64| -> usize {
+            unique_t
+                .iter()
+                .position(|&x| (x - tv).abs() < 1e-6)
+                .unwrap_or(0)
+        };
+        let t_emb_all = self.interpolate_time_embeddings(&unique_t)?;
+
+        let mut mod_segments: Vec<(usize, usize, usize)> = Vec::new();
+        for &(a, b, kind) in &segments {
+            let row_base = find_t_row(seg_time(kind)) * 3;
+            if kind == SegKind::Text {
+                if let Some(ref tags) = cond.text_token_tags {
+                    if tags.len() == b - a && !tags.is_empty() {
+                        let mut run_start = 0usize;
+                        for i in 1..=(b - a) {
+                            if i == b - a || tags[i] != tags[run_start] {
+                                let tag = tags[run_start].min(2);
+                                mod_segments.push((a + run_start, a + i, row_base + tag));
+                                run_start = i;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            mod_segments.push((a, b, row_base + kind.tag()));
+        }
+
+        self.run_blocks_and_final(
+            h,
+            &pos_ids,
+            &t_emb_all,
+            unique_t.len(),
+            &mod_segments,
+            video_seg_start,
+            s_video,
+            find_t_row(t_v),
+            audio_seg_start,
+            s_audio,
+            find_t_row(t_a),
+            t_lat,
+            h_lat,
+            w_lat,
+            audio_t,
+            dtype,
+        )
     }
 }

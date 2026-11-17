@@ -14,6 +14,7 @@ export interface WidgetOptions {
   cameraMovement?: string;
   durationSec?: number;
   take?: TakeRecord | null;
+  runnerId?: string;
 }
 
 function escapeHtml(str: string): string {
@@ -290,8 +291,11 @@ export function renderTakeConfigWidget(opts: WidgetOptions = {}): string {
           <label for="preset">Model Checkpoint (.safetensors only)</label>
           <select id="preset" name="preset">
             <option value="minimax-h3-fl2va-int8.safetensors" ${
-              defaultModelId.includes('minimax') ? 'selected' : ''
-            }>MiniMax H3 Video+Audio (INT8 ConvRot .safetensors)</option>
+              defaultModelId.includes('fl2va') || defaultModelId === 'minimax-h3' ? 'selected' : ''
+            }>MiniMax H3 Video+Audio (T2VA / FL2VA INT8 ConvRot .safetensors)</option>
+            <option value="minimax-h3-ref2va-int8.safetensors" ${
+              defaultModelId.includes('ref2va') ? 'selected' : ''
+            }>MiniMax H3 Ref2VA Multi-Reference (.safetensors)</option>
             <option value="minimax-h3-fastvideo-8step.safetensors">FastVideo FastH3 8-Step Distilled (.safetensors)</option>
             <option value="wan-2.1-t2v-14b-fp8.safetensors">Wan 2.1 14B Cinema (.safetensors)</option>
             <option value="ming-3.0-tts-0.5b.safetensors">Ming 3.0 TTS Voice Synth (.safetensors)</option>
@@ -321,12 +325,12 @@ export function renderTakeConfigWidget(opts: WidgetOptions = {}): string {
       <input type="hidden" id="cameraMovement" value="static" />
 
       <!-- Duration Pills -->
-      <label>Clip Duration</label>
+      <label>Clip Duration (5s–15s Configurable)</label>
       <div class="pills-group" id="durationPills">
-        <button type="button" class="pill ${initialDuration === 3 ? 'active' : ''}" data-val="3">⏱️ 3 Seconds (Quick Cut)</button>
         <button type="button" class="pill ${initialDuration === 5 ? 'active' : ''}" data-val="5">⏱️ 5 Seconds (Standard)</button>
-        <button type="button" class="pill ${initialDuration === 6 ? 'active' : ''}" data-val="6">⏱️ 6 Seconds (Multi-Act Narrative)</button>
-        <button type="button" class="pill ${initialDuration === 8 ? 'active' : ''}" data-val="8">⏱️ 8 Seconds (Extended Climax)</button>
+        <button type="button" class="pill ${initialDuration === 8 ? 'active' : ''}" data-val="8">⏱️ 8 Seconds (Multi-Beat)</button>
+        <button type="button" class="pill ${initialDuration === 10 ? 'active' : ''}" data-val="10">⏱️ 10 Seconds (Extended)</button>
+        <button type="button" class="pill ${initialDuration === 15 ? 'active' : ''}" data-val="15">⏱️ 15 Seconds (Feature Take)</button>
       </div>
       <input type="hidden" id="durationSec" value="${initialDuration}" />
 
@@ -482,7 +486,7 @@ export function renderTakeConfigWidget(opts: WidgetOptions = {}): string {
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Failed to dispatch take');
 
-        statusBox.innerHTML = '✓ Take queued successfully: <strong>' + data.id + '</strong> • <a style="color:var(--cyan);font-weight:700;" href="' + BASE_URL + '/widgets/take-player?take_id=' + data.id + '">Open Live Player &amp; Monitor</a>';
+        statusBox.innerHTML = '✓ Take queued successfully: <strong>' + data.id + '</strong>. Ask in chat to monitor progress or preview playback.';
       } catch (err) {
         statusBox.textContent = '✕ Error: ' + err.message;
       }
@@ -496,7 +500,10 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
   const baseUrl = opts.baseUrl || '';
   const take = opts.take;
   const takeId = take ? take.id : '';
-  const assetUrl = take?.image ? `${baseUrl}/assets/${encodeURIComponent(take.image)}` : '';
+  const assetId = take?.image || '';
+  const runnerId = opts.runnerId || '';
+  const assetUrl = assetId ? `${baseUrl}/assets/${encodeURIComponent(assetId)}` : '';
+  const downloadUrl = assetUrl ? `${assetUrl}?download=1` : '';
   const isGenerating = take ? take.status === 'generating' || take.status === 'pending' : false;
 
   return `<!DOCTYPE html>
@@ -676,8 +683,12 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
     </div>
 
     <!-- Video Element -->
-    <div id="videoContainer" style="display:${assetUrl ? 'block' : 'none'};">
-      <video id="playerVideo" controls playsinline loop src="${escapeHtml(assetUrl)}"></video>
+    <div id="videoContainer" style="display:${assetId ? 'block' : 'none'};">
+      <div id="streamBanner" style="display:${assetId ? 'flex' : 'none'};align-items:center;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:8px;gap:8px;">
+        <span id="streamStatus">Initializing WebRTC stream...</span>
+        <span id="streamBytes" style="font-variant-numeric:tabular-nums;"></span>
+      </div>
+      <video id="playerVideo" controls playsinline autoplay muted loop preload="auto"></video>
       <!-- Synchronized Audio Waveform Canvas -->
       <canvas id="visualizerCanvas"></canvas>
     </div>
@@ -687,18 +698,323 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
       <span id="promptText">${escapeHtml(take ? take.prompt : '')}</span>
     </div>
 
-    <div class="toolbar">
-      <button type="button" id="btnExtendTake" class="btn btn-primary">🎬 Extend Take (Next Scene)</button>
-      <button type="button" id="btnVariation" class="btn">⚡ Create Shot Variation</button>
-      <a class="btn" href="${baseUrl}/widgets/sequence-stitcher?take_id=${encodeURIComponent(takeId)}">🎞️ Add to Sequence Stitcher</a>
-      ${assetUrl ? `<a id="downloadBtn" class="btn" href="${escapeHtml(assetUrl)}" download style="margin-left:auto;">⬇ Download MP4</a>` : ''}
+    <div id="downloadToolbar" class="toolbar" style="display:${assetId ? 'flex' : 'none'};align-items:center;">
+      <span id="transportTag" style="font-size:12px;color:var(--muted);">Transport: WebRTC STUN P2P</span>
+      <a id="downloadBtn" class="btn btn-primary" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(assetId || 'take.mp4')}" style="margin-left:auto;">⬇ Download MP4</a>
     </div>
   </div>
 
   <script>
     const BASE_URL = ${JSON.stringify(baseUrl)};
     const TAKE_ID = ${JSON.stringify(takeId)};
+    const RUNNER_ID = ${JSON.stringify(runnerId)};
     let currentStatus = ${JSON.stringify(take ? take.status : 'pending')};
+    let currentAssetId = ${JSON.stringify(assetId)};
+    let activeBlobUrl = null;
+    let loadingAssetId = null;
+
+    function mimeForAsset(id) {
+      const lower = String(id || '').toLowerCase();
+      if (lower.endsWith('.png')) return 'image/png';
+      if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+      if (lower.endsWith('.webp')) return 'image/webp';
+      if (lower.endsWith('.wav')) return 'audio/wav';
+      return 'video/mp4';
+    }
+
+    function formatMb(bytes) {
+      return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+    }
+
+    function buildHttpDownloadUrl(id) {
+      return BASE_URL + '/assets/' + encodeURIComponent(id) + '?download=1';
+    }
+
+    function updateDownloadLink(assetId, blobUrl) {
+      const toolbar = document.getElementById('downloadToolbar');
+      const btn = document.getElementById('downloadBtn');
+      if (toolbar) toolbar.style.display = 'flex';
+      if (!btn) return;
+      btn.download = assetId || 'take.mp4';
+      btn.href = blobUrl || buildHttpDownloadUrl(assetId);
+    }
+
+    async function resolveTargetRunnerId() {
+      if (RUNNER_ID) return RUNNER_ID;
+      if (!BASE_URL) return '';
+      try {
+        const res = await fetch(BASE_URL + '/runners');
+        if (!res.ok) return '';
+        const data = await res.json();
+        const list = Array.isArray(data.runners) ? data.runners : [];
+        const online = list.find((r) => r && r.status === 'online') || list[0];
+        return online && online.id ? String(online.id) : '';
+      } catch {
+        return '';
+      }
+    }
+
+    async function fetchViaWebRtc(assetId, targetPeerId, onProgress) {
+      if (!BASE_URL || !targetPeerId || typeof RTCPeerConnection === 'undefined') {
+        throw new Error('WebRTC unavailable');
+      }
+
+      const ticketRes = await fetch(BASE_URL + '/api/v1/signal/ticket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+      if (!ticketRes.ok) {
+        throw new Error('Signal ticket failed: ' + ticketRes.status);
+      }
+      const ticketJson = await ticketRes.json();
+      const wsBase = BASE_URL.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+      const wsUrl = wsBase + '/api/v1/signal/ws?ticket=' + encodeURIComponent(ticketJson.ticket);
+
+      return await new Promise((resolve, reject) => {
+        let settled = false;
+        let ws = null;
+        let pc = null;
+        let dc = null;
+        const chunks = [];
+        let totalBytes = 0;
+        let remoteDescSet = false;
+        const pendingIce = [];
+
+        const timeout = setTimeout(() => {
+          finishErr(new Error('WebRTC transfer timeout'));
+        }, 30000);
+
+        function cleanup() {
+          clearTimeout(timeout);
+          try { if (dc) dc.close(); } catch {}
+          try { if (pc) pc.close(); } catch {}
+          try { if (ws && ws.readyState < 2) ws.close(); } catch {}
+        }
+
+        function finishOk() {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(new Blob(chunks, { type: mimeForAsset(assetId) }));
+        }
+
+        function finishErr(err) {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+
+        try {
+          ws = new WebSocket(wsUrl);
+          // STUN only — no TURN relay permitted
+          pc = new RTCPeerConnection({
+            iceServers: [{ urls: ['stun:stun.cloudflare.com:3478'] }]
+          });
+
+          pc.onicecandidate = (ev) => {
+            if (ev.candidate && ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({
+                target_peer: targetPeerId,
+                type: 'ice',
+                payload: ev.candidate.toJSON()
+              }));
+            }
+          };
+
+          pc.onconnectionstatechange = () => {
+            if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+              finishErr(new Error('PeerConnection ' + pc.connectionState));
+            }
+          };
+
+          dc = pc.createDataChannel('asset_channel', { ordered: true });
+          dc.binaryType = 'arraybuffer';
+
+          dc.onopen = () => {
+            if (onProgress) onProgress(0, 'Connected via WebRTC DataChannel, requesting MP4...');
+            dc.send(JSON.stringify({ action: 'get_asset', id: assetId }));
+          };
+
+          dc.onerror = () => {
+            finishErr(new Error('WebRTC DataChannel error'));
+          };
+
+          dc.onmessage = async (ev) => {
+            try {
+              if (typeof ev.data === 'string') {
+                const msg = JSON.parse(ev.data);
+                if (msg.action === 'asset_complete') {
+                  finishOk();
+                } else if (msg.action === 'error') {
+                  finishErr(new Error(msg.message || 'Runner error'));
+                }
+              } else {
+                const buf = ev.data instanceof ArrayBuffer ? ev.data : await ev.data.arrayBuffer();
+                chunks.push(buf);
+                totalBytes += buf.byteLength;
+                if (onProgress) onProgress(totalBytes, 'Streaming via WebRTC DataChannel...');
+              }
+            } catch (e) {
+              finishErr(e);
+            }
+          };
+
+          ws.onerror = () => finishErr(new Error('Signaling WebSocket error'));
+          ws.onclose = () => {
+            if (!settled && (!dc || dc.readyState !== 'open')) {
+              finishErr(new Error('Signaling closed before DataChannel open'));
+            }
+          };
+
+          ws.onmessage = async (ev) => {
+            try {
+              const signal = JSON.parse(String(ev.data));
+              if (signal.from_peer && signal.from_peer !== targetPeerId) return;
+              if (signal.type === 'answer' && signal.payload) {
+                await pc.setRemoteDescription(new RTCSessionDescription(signal.payload));
+                remoteDescSet = true;
+                while (pendingIce.length > 0) {
+                  const cand = pendingIce.shift();
+                  await pc.addIceCandidate(new RTCIceCandidate(cand));
+                }
+              } else if (signal.type === 'ice' && signal.payload) {
+                if (!remoteDescSet) {
+                  pendingIce.push(signal.payload);
+                } else {
+                  await pc.addIceCandidate(new RTCIceCandidate(signal.payload));
+                }
+              }
+            } catch (e) {
+              finishErr(e);
+            }
+          };
+
+          ws.onopen = async () => {
+            try {
+              if (onProgress) onProgress(0, 'Signaling WebRTC offer (STUN only)...');
+              const offer = await pc.createOffer();
+              await pc.setLocalDescription(offer);
+              ws.send(JSON.stringify({
+                target_peer: targetPeerId,
+                type: 'offer',
+                payload: offer
+              }));
+            } catch (e) {
+              finishErr(e);
+            }
+          };
+        } catch (e) {
+          finishErr(e);
+        }
+      });
+    }
+
+    async function fetchViaHttpBlob(assetId) {
+      const res = await fetch(BASE_URL + '/assets/' + encodeURIComponent(assetId), { mode: 'cors' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return await res.blob();
+    }
+
+    async function loadAssetStream(assetId) {
+      if (!assetId || loadingAssetId === assetId) return;
+      loadingAssetId = assetId;
+      currentAssetId = assetId;
+
+      const videoContainer = document.getElementById('videoContainer');
+      const streamBanner = document.getElementById('streamBanner');
+      const streamStatus = document.getElementById('streamStatus');
+      const streamBytes = document.getElementById('streamBytes');
+      const transportTag = document.getElementById('transportTag');
+      const vid = document.getElementById('playerVideo');
+
+      if (videoContainer) videoContainer.style.display = 'block';
+      if (streamBanner) streamBanner.style.display = 'flex';
+      updateDownloadLink(assetId, null);
+
+      const targetRunnerId = await resolveTargetRunnerId();
+      let blob = null;
+      let usedTransport = 'WebRTC STUN P2P';
+
+      if (targetRunnerId) {
+        try {
+          blob = await fetchViaWebRtc(assetId, targetRunnerId, (bytes, label) => {
+            if (streamStatus) streamStatus.textContent = label;
+            if (streamBytes) streamBytes.textContent = bytes > 0 ? formatMb(bytes) : '';
+          });
+        } catch (webrtcErr) {
+          console.warn('WebRTC stream fallback to HTTP:', webrtcErr);
+        }
+      }
+
+      if (!blob) {
+        usedTransport = 'HTTP Fallback';
+        if (streamStatus) streamStatus.textContent = 'Streaming via HTTP fallback...';
+        try {
+          blob = await fetchViaHttpBlob(assetId);
+        } catch (httpErr) {
+          console.warn('HTTP Blob fallback failed, using direct URL:', httpErr);
+        }
+      }
+
+      if (blob) {
+        if (activeBlobUrl) URL.revokeObjectURL(activeBlobUrl);
+        activeBlobUrl = URL.createObjectURL(blob);
+        if (vid) {
+          vid.src = activeBlobUrl;
+          vid.play().catch(() => {});
+        }
+        updateDownloadLink(assetId, activeBlobUrl);
+        if (streamStatus) streamStatus.textContent = 'Ready (' + usedTransport + ')';
+        if (streamBytes) streamBytes.textContent = formatMb(blob.size);
+        if (transportTag) transportTag.textContent = 'Transport: ' + usedTransport;
+      } else {
+        const directUrl = BASE_URL + '/assets/' + encodeURIComponent(assetId);
+        if (vid) {
+          vid.src = directUrl;
+          vid.play().catch(() => {});
+        }
+        updateDownloadLink(assetId, null);
+        if (streamStatus) streamStatus.textContent = 'Direct stream URL ready';
+        if (transportTag) transportTag.textContent = 'Transport: HTTP Direct';
+      }
+      initAudioVisualizer();
+    }
+
+    const downloadBtnEl = document.getElementById('downloadBtn');
+    if (downloadBtnEl) {
+      downloadBtnEl.addEventListener('click', async (ev) => {
+        if (!currentAssetId) return;
+        ev.preventDefault();
+        try {
+          if (activeBlobUrl) {
+            const a = document.createElement('a');
+            a.href = activeBlobUrl;
+            a.download = currentAssetId;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            return;
+          }
+          const blob = await fetchViaHttpBlob(currentAssetId);
+          activeBlobUrl = URL.createObjectURL(blob);
+          updateDownloadLink(currentAssetId, activeBlobUrl);
+          const a = document.createElement('a');
+          a.href = activeBlobUrl;
+          a.download = currentAssetId;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        } catch {
+          window.open(buildHttpDownloadUrl(currentAssetId), '_blank', 'noopener');
+        }
+      });
+    }
+
+    if (currentAssetId) {
+      loadAssetStream(currentAssetId);
+    }
 
     // Live polling for generating takes
     if (TAKE_ID && (currentStatus === 'generating' || currentStatus === 'pending')) {
@@ -719,11 +1035,7 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
           if (t.status === 'completed' && t.image) {
             clearInterval(pollTimer);
             document.getElementById('progressContainer').style.display = 'none';
-            const vid = document.getElementById('playerVideo');
-            vid.src = BASE_URL + '/assets/' + encodeURIComponent(t.image);
-            document.getElementById('videoContainer').style.display = 'block';
-            vid.play().catch(() => {});
-            initAudioVisualizer();
+            await loadAssetStream(t.image);
           }
         } catch (e) {
           console.warn('Poll error:', e);
@@ -735,7 +1047,8 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
     function initAudioVisualizer() {
       const vid = document.getElementById('playerVideo');
       const canvas = document.getElementById('visualizerCanvas');
-      if (!vid || !canvas) return;
+      if (!vid || !canvas || vid.dataset.vizBound === '1') return;
+      vid.dataset.vizBound = '1';
       const ctx = canvas.getContext('2d');
 
       let audioCtx = null;
@@ -782,36 +1095,6 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
       });
     }
     initAudioVisualizer();
-
-    // Extend Take: Extract last frame via FFmpeg and open TakeConfigWidget
-    document.getElementById('btnExtendTake').addEventListener('click', async () => {
-      const btn = document.getElementById('btnExtendTake');
-      btn.disabled = true;
-      btn.textContent = 'Extracting Last Frame...';
-      try {
-        const res = await fetch(BASE_URL + '/takes/' + encodeURIComponent(TAKE_ID) + '/last-frame', {
-          method: 'POST'
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Last frame extraction failed');
-
-        const nextUrl = BASE_URL + '/widgets/take-config?first_frame_path=' + encodeURIComponent(data.asset_id) +
-          '&label=' + encodeURIComponent('Continuation - ' + document.getElementById('takeLabel').textContent);
-        window.location.href = nextUrl;
-      } catch (err) {
-        alert('Could not extend take: ' + err.message);
-        btn.disabled = false;
-        btn.textContent = '🎬 Extend Take (Next Scene)';
-      }
-    });
-
-    // Create Variation
-    document.getElementById('btnVariation').addEventListener('click', () => {
-      const prompt = document.getElementById('promptText').textContent;
-      const nextUrl = BASE_URL + '/widgets/take-config?default_prompt=' + encodeURIComponent(prompt) +
-        '&label=' + encodeURIComponent('Variation - ' + document.getElementById('takeLabel').textContent);
-      window.location.href = nextUrl;
-    });
   </script>
 </body>
 </html>`;
@@ -1055,8 +1338,8 @@ export function renderSequenceStitcherWidget(opts: WidgetOptions = {}): string {
         <div>
           <label for="transitionMode">Transition Filter</label>
           <select id="transitionMode">
-            <option value="crossfade">Smooth Crossfade (0.25s xfade)</option>
             <option value="cut">Clean Cut (Zero-blend Instant Cut)</option>
+            <option value="crossfade">Smooth Crossfade (0.25s xfade)</option>
           </select>
         </div>
       </div>

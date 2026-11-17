@@ -408,94 +408,80 @@ impl MiniMaxH3VideoVAE {
         permuted.reshape((1, 3, total_t * 4, h_lat * 16, w_lat * 16))
     }
 
-    /// Decodes flow-matched latents `[1, 24, T, H, W]` to full RGB video frames `[1, 3, 4*(T-1)+1, H*16, W*16]`.
-    /// When `T > 5`, slides a 5-latent-token window (stride 4, 1-token overlap) so every 36-block ViT VAE pass
-    /// uses its native `total_t = 7` (`5 + 2` tail-pad) 3D RoPE coordinate interval `[-1, 1]`.
-    pub fn decode(&self, video_latents: &Tensor, device: &Device) -> CandleResult<Tensor> {
-        let dims = video_latents.dims();
-        let t_lat = dims[2];
-        if t_lat == 0 {
-            return Err(candle_core::Error::Msg("video_latents must have t >= 1".into()));
+    /// Computes `(pad_tokens, num_chunks)` matching `MiniMaxH3VideoVAE._decode_temporal_chunks` in `comfy/ldm/minimax/vae.py`.
+    fn decode_temporal_chunks(z_len: usize) -> (usize, usize) {
+        let token_drop = 3usize;
+        let tokens_chunk_size = 5usize;
+        let pseudo_total = z_len + token_drop;
+        let mut pad_tokens = (tokens_chunk_size - (pseudo_total % tokens_chunk_size)) % tokens_chunk_size;
+        let total = pseudo_total + pad_tokens;
+        let mut num_chunks = (total / tokens_chunk_size).saturating_sub(1);
+        if num_chunks < 1 {
+            pad_tokens += tokens_chunk_size;
+            num_chunks = 1;
         }
-        if t_lat <= 5 {
-            return self.decode_5lat_window(video_latents, device);
-        }
-
-        let t0 = Instant::now();
-        let mut all_frames: Vec<Tensor> = Vec::with_capacity(4 * (t_lat - 1) + 1);
-        let mut start = 0usize;
-        while start + 1 < t_lat {
-            let win_len = (t_lat - start).min(5);
-            let sub_lat = if win_len == 5 {
-                video_latents.narrow(2, start, 5)?
-            } else {
-                let valid = video_latents.narrow(2, start, win_len)?;
-                let last = video_latents.narrow(2, t_lat - 1, 1)?.repeat((1, 1, 5 - win_len, 1, 1))?;
-                Tensor::cat(&[&valid, &last], 2)?
-            };
-            let sub_vid = self.decode_5lat_window(&sub_lat, device)?; // [1, 3, 17, H, W] in FP32
-            let valid_frames = 4 * (win_len - 1) + 1;
-            if start == 0 {
-                for f in 0..valid_frames {
-                    all_frames.push(sub_vid.narrow(2, f, 1)?);
-                }
-            } else {
-                // Blend overlapping boundary frame (last frame of previous 5-lat window with frame 0 of current)
-                let prev_last = all_frames.pop().unwrap();
-                let cur_first = sub_vid.narrow(2, 0, 1)?;
-                all_frames.push(((prev_last * 0.5)? + (cur_first * 0.5)?)?);
-                for f in 1..valid_frames {
-                    all_frames.push(sub_vid.narrow(2, f, 1)?);
-                }
-            }
-            if start + 5 >= t_lat {
-                break;
-            }
-            start += 4;
-        }
-        let refs: Vec<&Tensor> = all_frames.iter().collect();
-        let full_video = Tensor::cat(&refs, 2)?;
-        println!(
-            "[RTI Pure Rust VAE] Multi-window video ({} latent frames -> {:?}) seamlessly decoded in {:.2?}!",
-            t_lat,
-            full_video.dims(),
-            t0.elapsed()
-        );
-        Ok(full_video)
+        (pad_tokens, num_chunks)
     }
 
-    fn decode_5lat_window(&self, video_latents: &Tensor, device: &Device) -> CandleResult<Tensor> {
-        let t0 = Instant::now();
-        let dtype = video_latents.dtype();
-        let dims = video_latents.dims();
-        let (_b, _c, t_lat, h_lat, w_lat) = (dims[0], dims[1], dims[2], dims[3], dims[4]);
+    /// Computes exact target frame count matching `MiniMaxH3VideoVAE._decode_temporal_frame_plan` in `comfy/ldm/minimax/vae.py`.
+    fn decode_temporal_frame_plan(z_len_padded: usize, num_chunks: usize, pad_tokens: usize) -> usize {
+        let tokens_chunk_size = 5usize;
+        let token_overlap = 2usize;
+        let vae_ratio_t = 4usize;
+        let frame_pre_padding = 3usize;
+        let chunk_dec = tokens_chunk_size * vae_ratio_t; // 20
+        let split_count = 2usize;
+
+        let mut total_frames = 0usize;
+        let mut final_overlap_frames = 0usize;
+
+        for i in 0..num_chunks {
+            let t_start = i * tokens_chunk_size;
+            let t_end = t_start + tokens_chunk_size + token_overlap;
+            let clip_token_len = t_end.min(z_len_padded).saturating_sub(t_start.min(z_len_padded));
+            let clip_frame_len = clip_token_len * vae_ratio_t;
+
+            for j in 0..split_count {
+                let f_start = j * chunk_dec;
+                let f_end = (f_start + chunk_dec).min(clip_frame_len);
+                let chunk_frames = f_end.saturating_sub(f_start).saturating_sub(frame_pre_padding);
+                if j == 0 {
+                    total_frames += chunk_frames;
+                } else {
+                    final_overlap_frames = chunk_frames;
+                }
+            }
+        }
+        total_frames += final_overlap_frames;
+
+        let pad_frames = if pad_tokens == 0 {
+            0usize
+        } else {
+            let z_before = z_len_padded.saturating_sub(pad_tokens);
+            let mut pf = 0usize;
+            for k in 0..pad_tokens {
+                if (z_before + k) % tokens_chunk_size == 0 {
+                    pf += 1; // clip_length (17) % vae_ratio_t (4) == 1
+                } else {
+                    pf += vae_ratio_t;
+                }
+            }
+            pf
+        };
+        total_frames.saturating_sub(pad_frames).max(1)
+    }
+
+    /// Decodes a 7-token (or `t_clip`-token) latent clip `[1, 24, t_clip, H_lat, W_lat]` (already un-normalized)
+    /// into raw un-finalized pixel space `[1, 3, t_clip * 4, H_lat * 16, W_lat * 16]` with spatial tiling.
+    fn tiled_decode_clip(&self, z: &Tensor, device: &Device) -> CandleResult<Tensor> {
+        let dtype = z.dtype();
+        let dims = z.dims();
+        let (_b, _c, _t_lat, h_lat, w_lat) = (dims[0], dims[1], dims[2], dims[3], dims[4]);
         let height = h_lat * 16;
         let width = w_lat * 16;
-        println!("[RTI Pure Rust VAE] Decoding video latents ({}x{} pixels, {} latent frames) on {:?}...", width, height, t_lat, device);
 
-        // 1. Un-normalize latents in FP32 before casting to `dtype`: z = z * LATENTS_STD + LATENTS_MEAN
-        let lat_mean = Tensor::from_slice(&LATENTS_MEAN, (1, 24, 1, 1, 1), device)?;
-        let lat_std = Tensor::from_slice(&LATENTS_STD, (1, 24, 1, 1, 1), device)?;
-        let mut z = video_latents
-            .to_dtype(DType::F32)?
-            .broadcast_mul(&lat_std)?
-            .broadcast_add(&lat_mean)?
-            .to_dtype(dtype)?;
-
-        // 2. Temporal chunking for 17 frames:
-        let pad_tokens = 2;
-        let last_token = z.narrow(2, t_lat - 1, 1)?;
-        let pad_vec = vec![last_token.clone(); pad_tokens];
-        let mut cat_tokens = vec![&z];
-        for p in &pad_vec {
-            cat_tokens.push(p);
-        }
-        z = Tensor::cat(&cat_tokens, 2)?; // [1, 24, 7, H, W]
-
-        // 3. Compute spatial tiling grid
         let (y_idx, y_len, y_overlap) = split_tiles(height, 256, 64, 16);
         let (x_idx, x_len, x_overlap) = split_tiles(width, 256, 64, 16);
-        println!("[RTI Pure Rust VAE] Running tiled decode: {} rows x {} cols ({} tiles total)", y_idx.len(), x_idx.len(), y_idx.len() * x_idx.len());
 
         let mut row_strips: Vec<Tensor> = Vec::with_capacity(y_idx.len());
         let mut prev_row_overlap: Option<Tensor> = None;
@@ -551,25 +537,138 @@ impl MiniMaxH3VideoVAE {
         }
 
         let row_refs: Vec<&Tensor> = row_strips.iter().collect();
-        let full_canvas = Tensor::cat(&row_refs, 3)?; // [1, 3, 28, height, width]
+        Tensor::cat(&row_refs, 3)
+    }
 
-        // 4. Temporal slice: frame_pre_padding = 3, take the 4 * (t_lat - 1) + 1 causal frames
-        //    (17 frames for 5 latents): [:, :, 3 : 3 + n_frames]
-        let n_frames = 4 * (t_lat - 1) + 1;
-        let video_17 = full_canvas.narrow(2, 3, n_frames)?.to_dtype(DType::F32)?;
-
-        // 5. Un-normalize ImageNet pixels in FP32: pixel = pixel * IMAGENET_STD + IMAGENET_MEAN
+    fn finalize_pixels(part: &Tensor, device: &Device) -> CandleResult<Tensor> {
         let px_mean = Tensor::from_slice(&IMAGENET_MEAN, (1, 3, 1, 1, 1), device)?;
         let px_std = Tensor::from_slice(&IMAGENET_STD, (1, 3, 1, 1, 1), device)?;
-        let final_video = video_17.broadcast_mul(&px_std)?.broadcast_add(&px_mean)?;
+        part.to_dtype(DType::F32)?
+            .broadcast_mul(&px_std)?
+            .broadcast_add(&px_mean)?
+            .clamp(0.0f32, 1.0f32)
+    }
 
-        println!("[RTI Pure Rust VAE] Video seamlessly decoded in {:.2?}! Shape: {:?}", t0.elapsed(), final_video.dims());
-        Ok(final_video)
+    /// Decodes flow-matched latents `[1, 24, T, H, W]` to full RGB video frames
+    /// matching `MiniMaxH3VideoVAE.decode` / `decode_temporal` in `comfy/ldm/minimax/vae.py` 1:1.
+    pub fn decode(&self, video_latents: &Tensor, device: &Device) -> CandleResult<Tensor> {
+        let t0 = Instant::now();
+        let dtype = self.x_embedder_w.dtype();
+        let dims = video_latents.dims();
+        let (_b, _c, t_lat, h_lat, w_lat) = (dims[0], dims[1], dims[2], dims[3], dims[4]);
+        if t_lat == 0 {
+            return Err(candle_core::Error::Msg("video_latents must have t >= 1".into()));
+        }
+
+        // 1. Un-normalize latents: z = video_latents * LATENTS_STD + LATENTS_MEAN
+        let lat_mean = Tensor::from_slice(&LATENTS_MEAN, (1, 24, 1, 1, 1), device)?;
+        let lat_std = Tensor::from_slice(&LATENTS_STD, (1, 24, 1, 1, 1), device)?;
+        let mut z = video_latents
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&lat_std)?
+            .broadcast_add(&lat_mean)?
+            .to_dtype(dtype)?;
+
+        if t_lat == 1 {
+            let z_rep = z.repeat((1, 1, 5, 1, 1))?;
+            let raw = self.tiled_decode_clip(&z_rep, device)?;
+            let first = raw.narrow(2, 3, 1)?;
+            return Self::finalize_pixels(&first, device);
+        }
+
+        let tokens_chunk_size = 5usize;
+        let token_overlap = 2usize;
+        let vae_ratio_t = 4usize;
+        let frame_pre_padding = 3usize;
+        let frame_overlap = 5usize;
+        let chunk_dec = tokens_chunk_size * vae_ratio_t; // 20
+        let split_count = 2usize;
+
+        let (pad_tokens, num_chunks) = Self::decode_temporal_chunks(t_lat);
+        let target_frames = Self::decode_temporal_frame_plan(t_lat + pad_tokens, num_chunks, pad_tokens);
+
+        println!(
+            "[RTI Pure Rust VAE] decode_temporal: {} latent frames (pad_tokens={}, num_chunks={}) -> {} target frames ({}x{})",
+            t_lat,
+            pad_tokens,
+            num_chunks,
+            target_frames,
+            w_lat * 16,
+            h_lat * 16
+        );
+
+        if pad_tokens > 0 {
+            let pad_z = z.narrow(2, t_lat - 1, 1)?.repeat((1, 1, pad_tokens, 1, 1))?;
+            z = Tensor::cat(&[&z, &pad_z], 2)?;
+        }
+        let z_padded_len = z.dim(2)?;
+
+        let mut out_parts_cpu: Vec<Tensor> = Vec::with_capacity(num_chunks + 1);
+        let mut write_pos = 0usize;
+        let mut dec_overlap: Option<Tensor> = None;
+
+        for i in 0..num_chunks {
+            let t_start = i * tokens_chunk_size;
+            let t_end = (t_start + tokens_chunk_size + token_overlap).min(z_padded_len);
+            let clip_z = z.narrow(2, t_start, t_end - t_start)?;
+            let clip_dec = self.tiled_decode_clip(&clip_z, device)?;
+            let clip_frames = clip_dec.dim(2)?;
+
+            for j in 0..split_count {
+                let f_start = j * chunk_dec;
+                let f_end = (f_start + chunk_dec).min(clip_frames);
+                if f_end <= f_start + frame_pre_padding {
+                    continue;
+                }
+                let mut clip_dec_chunk = clip_dec.narrow(
+                    2,
+                    f_start + frame_pre_padding,
+                    f_end - f_start - frame_pre_padding,
+                )?;
+
+                if j == 0 {
+                    if let Some(ov) = dec_overlap.take() {
+                        clip_dec_chunk = blend_tensors(&ov, &clip_dec_chunk, frame_overlap, 2, device, dtype)?;
+                    }
+                    let part_frames = clip_dec_chunk.dim(2)?;
+                    let copy_frames = part_frames.min(target_frames.saturating_sub(write_pos));
+                    if copy_frames > 0 {
+                        let fin = Self::finalize_pixels(&clip_dec_chunk.narrow(2, 0, copy_frames)?, device)?;
+                        out_parts_cpu.push(fin.to_device(&Device::Cpu)?);
+                        write_pos += copy_frames;
+                    }
+                } else {
+                    dec_overlap = Some(clip_dec_chunk.contiguous()?);
+                }
+            }
+
+            if i + 1 == num_chunks {
+                if let Some(ov) = dec_overlap.take() {
+                    let part_frames = ov.dim(2)?;
+                    let copy_frames = part_frames.min(target_frames.saturating_sub(write_pos));
+                    if copy_frames > 0 {
+                        let fin = Self::finalize_pixels(&ov.narrow(2, 0, copy_frames)?, device)?;
+                        out_parts_cpu.push(fin.to_device(&Device::Cpu)?);
+                        write_pos += copy_frames;
+                    }
+                }
+            }
+        }
+
+        let refs: Vec<&Tensor> = out_parts_cpu.iter().collect();
+        let full_video = Tensor::cat(&refs, 2)?;
+        println!(
+            "[RTI Pure Rust VAE] Video seamlessly decoded in {:.2?}! Shape: {:?}",
+            t0.elapsed(),
+            full_video.dims()
+        );
+        Ok(full_video)
     }
 
     /// Encodes a single RGB24 image (`width x height`, 3 bytes per pixel) into a standardized
     /// 24-channel MiniMax H3 3D ViT Video VAE latent `[1, 24, 1, height / 16, width / 16]`
     /// using the real neural `encoder.*` and `quant_conv.*` weights from `minimax_h3_video_vae_int8_convrot.safetensors`.
+    /// Matches `CausalConv3d` with `autopad="causal_zero"` (`weight[:, :, -1:, :, :]`) in `comfy/ldm/minimax/vae.py`.
     pub fn encode_rgb_image(
         vae_path: &Path,
         rgb: &[u8],
@@ -589,7 +688,6 @@ impl MiniMaxH3VideoVAE {
         let sf = SafeTensorsFile::open(vae_path)?;
 
         // 1. Convert RGB24 [H, W, 3] into ImageNet-normalized [1, 3, H, W] FP32 tensor for the 3D ResNet Encoder
-        // (matching `IMAGENET_MEAN` / `IMAGENET_STD` used by `decode_5lat_window` at line 561).
         let plane = width * height;
         let mut chw = vec![0.0f32; 3 * plane];
         for y in 0..height {
@@ -606,12 +704,14 @@ impl MiniMaxH3VideoVAE {
         }
         let mut h = Tensor::from_vec(chw, (1, 3, height, width), device)?;
 
-        // Helper: Stationary 3D convolution (`w5.sum(2)`) corresponds to replicate-padding a single frame across
-        // all 3 temporal kernel taps `(t = -2, -1, 0)`.
-        let conv3d_stationary = |x: &Tensor, w_name: &str, b_name: &str, padding: usize, stride: usize| -> CandleResult<Tensor> {
+        // Helper: `CausalConv3d` on a single frame (`x.shape[2] == 1`) with `autopad="causal_zero"`:
+        // Because causal front padding pads `t = -2, -1` with zeros, only the final temporal tap
+        // `w5[:, :, -1, :, :]` (`k_t - 1`) is convolved with `x`.
+        let conv3d_causal_zero = |x: &Tensor, w_name: &str, b_name: &str, padding: usize, stride: usize| -> CandleResult<Tensor> {
             let w5 = sf.load_tensor(w_name, device, DType::F32)?;
             let w4 = if w5.dims().len() == 5 {
-                w5.sum(2)?
+                let kt = w5.dim(2)?;
+                w5.narrow(2, kt - 1, 1)?.squeeze(2)?
             } else {
                 w5
             };
@@ -644,7 +744,7 @@ impl MiniMaxH3VideoVAE {
         };
 
         // 2. encoder.conv_in: [128, 3, 3, 3, 3]
-        h = conv3d_stationary(&h, "encoder.conv_in.weight", "encoder.conv_in.bias", 1, 1)?;
+        h = conv3d_causal_zero(&h, "encoder.conv_in.weight", "encoder.conv_in.bias", 1, 1)?;
 
         // 3. encoder.down.0..5 (2 ResNet blocks per stage; stages 0..3 have spatial stride-2 downsample)
         for stage in 0..6 {
@@ -652,15 +752,15 @@ impl MiniMaxH3VideoVAE {
                 let p = format!("encoder.down.{}.block.{}.", stage, blk);
                 let mut r = group_norm_32(&h, &format!("{}norm1.weight", p), &format!("{}norm1.bias", p))?;
                 r = silu(&r)?;
-                r = conv3d_stationary(&r, &format!("{}conv1.weight", p), &format!("{}conv1.bias", p), 1, 1)?;
+                r = conv3d_causal_zero(&r, &format!("{}conv1.weight", p), &format!("{}conv1.bias", p), 1, 1)?;
                 r = group_norm_32(&r, &format!("{}norm2.weight", p), &format!("{}norm2.bias", p))?;
                 r = silu(&r)?;
-                r = conv3d_stationary(&r, &format!("{}conv2.weight", p), &format!("{}conv2.bias", p), 1, 1)?;
+                r = conv3d_causal_zero(&r, &format!("{}conv2.weight", p), &format!("{}conv2.bias", p), 1, 1)?;
 
                 let shortcut_w = format!("{}nin_shortcut.weight", p);
                 let shortcut_b = format!("{}nin_shortcut.bias", p);
                 let residual = if sf.tensor_shape(&shortcut_w).is_ok() {
-                    conv3d_stationary(&h, &shortcut_w, &shortcut_b, 0, 1)?
+                    conv3d_causal_zero(&h, &shortcut_w, &shortcut_b, 0, 1)?
                 } else {
                     h
                 };
@@ -670,15 +770,15 @@ impl MiniMaxH3VideoVAE {
             let ds_w = format!("encoder.down.{}.downsample.conv.weight", stage);
             let ds_b = format!("encoder.down.{}.downsample.conv.bias", stage);
             if sf.tensor_shape(&ds_w).is_ok() {
-                h = conv3d_stationary(&h, &ds_w, &ds_b, 0, 2)?;
+                h = conv3d_causal_zero(&h, &ds_w, &ds_b, 0, 2)?;
             }
         }
 
         // 4. encoder.norm_out -> SiLU -> encoder.conv_out -> quant_conv
         h = group_norm_32(&h, "encoder.norm_out.weight", "encoder.norm_out.bias")?;
         h = silu(&h)?;
-        h = conv3d_stationary(&h, "encoder.conv_out.weight", "encoder.conv_out.bias", 1, 1)?;
-        h = conv3d_stationary(&h, "quant_conv.weight", "quant_conv.bias", 0, 1)?;
+        h = conv3d_causal_zero(&h, "encoder.conv_out.weight", "encoder.conv_out.bias", 1, 1)?;
+        h = conv3d_causal_zero(&h, "quant_conv.weight", "quant_conv.bias", 0, 1)?;
 
         // 5. Extract posterior mean (first 24 channels) and standardize: (mean - LATENTS_MEAN) / LATENTS_STD
         let mean_24 = h.narrow(1, 0, 24)?.unsqueeze(2)?; // [1, 24, 1, lat_h, lat_w]

@@ -1,5 +1,5 @@
 import { RtiDatabase, validateSafetensorsPolicy } from './db.js';
-import { ClipTrimOptions, resolveAssetPath, stitchVideoFiles } from './stitcher.js';
+import { ClipTrimOptions, extractContinuationState, resolveAssetPath, stitchVideoFiles } from './stitcher.js';
 import {
   renderSequenceStitcherWidget,
   renderTakeConfigWidget,
@@ -22,16 +22,29 @@ export interface McpResourceDefinition {
 export const SAFETENSORS_MODEL_CATALOG = [
   {
     model_id: 'minimax-h3-fl2va-int8.safetensors',
-    family: 'MiniMax H3 Video+Audio',
+    family: 'MiniMax H3 Video+Audio (T2VA / FL2VA)',
     weights_format: 'safetensors',
-    quantization: 'INT8 + FP8 safetensors bundle',
+    quantization: 'INT8 ConvRot safetensors bundle',
     files: [
-      'minimax_h3_dit_fl2va_int8.safetensors',
+      'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
       'minimax_h3_video_vae_int8_convrot.safetensors',
-      'minimax_h3_audio_vae_fp16.safetensors',
-      'qwen25_omni_7b_thinker_fp8.safetensors'
+      'minimax_h3_audio_vae_fp32.safetensors',
+      'qwen3vl_32b_minimax_h3_int8_convrot.safetensors'
     ],
-    capabilities: ['text-to-video-audio', 'first-frame-conditioning', 'reference-voice-lipsync']
+    capabilities: ['text-to-video-audio', 'first-last-frame-conditioning', 'native-speech-audio']
+  },
+  {
+    model_id: 'minimax-h3-ref2va-int8.safetensors',
+    family: 'MiniMax H3 Ref2VA Multi-Reference Video+Audio',
+    weights_format: 'safetensors',
+    quantization: 'INT8 ConvRot safetensors bundle',
+    files: [
+      'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
+      'minimax_h3_video_vae_int8_convrot.safetensors',
+      'minimax_h3_audio_vae_fp32.safetensors',
+      'qwen3vl_32b_minimax_h3_int8_convrot.safetensors'
+    ],
+    capabilities: ['reference-to-video-audio', 'multi-image-reference', 'reference-voice-lipsync', 'native-speech-audio']
   },
   {
     model_id: 'minimax-h3-fastvideo-8step.safetensors',
@@ -121,7 +134,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         prompt: {
           type: 'string',
           description:
-            'Detailed visual & audio prompt. Use "Act 1: ... -> Act 2: ... -> Act 3: ..." for multi-beat scenes.'
+            'Detailed continuous visual & audio prompt describing one coherent camera shot (use separate takes + rti_extract_continuation for multi-shot sequences).'
         },
         action: { type: 'string', description: 'Generation action (default: "Generate")' },
         runner_id: { type: 'string', description: 'Optional specific runner ID' },
@@ -139,6 +152,10 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           enum: ['static', 'pan_right', 'pan_left', 'zoom_in', 'tracking'],
           description: 'Camera framing & movement preset (default: "static")'
         },
+        seed: {
+          type: 'integer',
+          description: 'Optional deterministic seed for visual style consistency across chained takes'
+        },
         reference_image_paths: {
           type: 'array',
           items: { type: 'string' },
@@ -148,13 +165,45 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: 'string',
           description: 'Optional voice/lip-sync WAV filename or path'
         },
+        reference_audio_tail_path: {
+          type: 'string',
+          description: 'Optional trailing ~0.25s WAV audio tail from previous take for seamless SFX/room-tone continuity'
+        },
         first_frame_path: {
           type: 'string',
           description: 'Optional initial frame image/video path for seamless shot continuation'
         },
+        enable_scene_cuts: {
+          type: 'boolean',
+          description: 'Allow internal scene cuts on non-continuation takes (default: false — single continuous camera shot)'
+        },
         duration_sec: {
           type: 'number',
-          description: 'Optional target clip duration in seconds (up to 8.0s per take)'
+          description: 'Optional target clip duration in seconds (configurable 5.0s to 15.0s on MiniMax H3\'s native 17k+5 frame grid at 24 fps)'
+        },
+        steps: {
+          type: 'integer',
+          description: 'Optional denoising step count (default: 20 for standard MiniMax H3; 4-50 supported)'
+        },
+        enable_video: {
+          type: 'boolean',
+          description: 'Generate video frames (default: true; set false for audio-only speech synthesis takes)'
+        },
+        enable_speech: {
+          type: 'boolean',
+          description: 'Generate dialogue/speech audio track (default: false)'
+        },
+        speech_prompt: {
+          type: 'string',
+          description: 'Optional spoken dialogue text when enable_speech is true'
+        },
+        voice_description: {
+          type: 'string',
+          description: 'Optional voice timbre/style description for zero-shot speech synthesis'
+        },
+        quant: {
+          type: 'string',
+          description: 'Optional .safetensors quantization profile identifier (e.g. int8, fp8, fp16, fp32)'
         }
       }
     }
@@ -187,7 +236,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'rti_get_asset',
     description:
-      'Retrieve playback URL, local file path, and interactive player widget URL for a completed take or asset_id.',
+      'Retrieve playback URL and local file path for a completed take or asset_id.',
     inputSchema: {
       type: 'object',
       required: ['id'],
@@ -199,7 +248,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'rti_stitch_takes',
     description:
-      'Stitch an ordered list of preferred take IDs or asset filenames into a single rendered master MP4 via FFmpeg, and return the new master Take and interactive player/stitcher URLs.',
+      'Stitch an ordered list of preferred take IDs or asset filenames into a single rendered master MP4 via FFmpeg, and return the new master Take and asset URL.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -238,6 +287,22 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     }
   },
   {
+    name: 'rti_extract_continuation',
+    description:
+      'Extract exact final rendered PNG frame and trailing 0.25s 32 kHz stereo audio WAV from a completed take for seamless shot-to-shot continuation.',
+    inputSchema: {
+      type: 'object',
+      required: ['take_id'],
+      properties: {
+        take_id: { type: 'string', description: 'Completed take_id or asset filename (e.g. take_xxx.mp4)' },
+        tail_audio_sec: {
+          type: 'number',
+          description: 'Optional trailing audio tail duration in seconds (0.1 to 1.0, default: 0.25)'
+        }
+      }
+    }
+  },
+  {
     name: 'rti_cancel_job',
     description: 'Cancel a queued or running generation job or take.',
     inputSchema: {
@@ -251,7 +316,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'rti_render_widget',
     description:
-      'Render an interactive Generative UI HTML5 widget (take-config, take-player, or sequence-stitcher) for embedding in chat or opening in the browser.',
+      'Render a self-contained HTML5 Generative UI widget (take-config, take-player, or sequence-stitcher) for inline embedding inside chat.',
     inputSchema: {
       type: 'object',
       required: ['widget'],
@@ -316,17 +381,50 @@ export async function executeMcpTool(
       if (typeof args.camera_movement === 'string') {
         payload.camera_movement = args.camera_movement;
       }
+      if (typeof args.seed === 'number' && Number.isFinite(args.seed) && args.seed >= 0) {
+        payload.seed = Math.floor(args.seed);
+      }
       if (Array.isArray(args.reference_image_paths)) {
         payload.reference_image_paths = args.reference_image_paths;
+        payload.references = args.reference_image_paths;
       }
       if (typeof args.reference_audio_path === 'string') {
         payload.reference_audio_path = args.reference_audio_path;
+        payload.reference_audio = args.reference_audio_path;
+      }
+      if (typeof args.reference_audio_tail_path === 'string') {
+        payload.reference_audio_tail_path = args.reference_audio_tail_path;
+        payload.reference_audio_tail = args.reference_audio_tail_path;
       }
       if (typeof args.first_frame_path === 'string') {
         payload.first_frame_path = args.first_frame_path;
+        payload.first_frame = args.first_frame_path;
+      }
+      if (typeof args.enable_scene_cuts === 'boolean') {
+        payload.enable_scene_cuts = args.enable_scene_cuts;
       }
       if (typeof args.duration_sec === 'number') {
-        payload.duration_sec = Math.min(8.0, Math.max(1.0, args.duration_sec));
+        const clampedDur = Math.min(15.0, Math.max(1.0, args.duration_sec));
+        payload.duration_sec = clampedDur;
+        payload.duration = clampedDur;
+      }
+      if (typeof args.steps === 'number' && Number.isFinite(args.steps)) {
+        payload.steps = Math.min(50, Math.max(4, Math.floor(args.steps)));
+      }
+      if (typeof args.enable_video === 'boolean') {
+        payload.enable_video = args.enable_video;
+      }
+      if (typeof args.enable_speech === 'boolean') {
+        payload.enable_speech = args.enable_speech;
+      }
+      if (typeof args.speech_prompt === 'string' && args.speech_prompt.trim()) {
+        payload.speech_prompt = args.speech_prompt.trim();
+      }
+      if (typeof args.voice_description === 'string' && args.voice_description.trim()) {
+        payload.voice_description = args.voice_description.trim();
+      }
+      if (typeof args.quant === 'string' && args.quant.trim()) {
+        payload.quant = args.quant.trim();
       }
 
       const { take, job } = db.createTakeAndJob({
@@ -340,9 +438,7 @@ export async function executeMcpTool(
 
       return {
         take,
-        job,
-        player_widget_url: `${baseUrl}/widgets/take-player?take_id=${encodeURIComponent(take.id)}`,
-        config_widget_url: `${baseUrl}/widgets/take-config`
+        job
       };
     }
 
@@ -355,10 +451,7 @@ export async function executeMcpTool(
       return {
         job,
         take,
-        asset_url: take?.image ? `${baseUrl}/assets/${encodeURIComponent(take.image)}` : null,
-        player_widget_url: take
-          ? `${baseUrl}/widgets/take-player?take_id=${encodeURIComponent(take.id)}`
-          : null
+        asset_url: take?.image ? `${baseUrl}/assets/${encodeURIComponent(take.image)}` : null
       };
     }
 
@@ -378,10 +471,33 @@ export async function executeMcpTool(
         take_id: take?.id || null,
         url: `${baseUrl}/assets/${encodeURIComponent(assetName)}`,
         local_path: localPath,
-        exists_on_disk: Boolean(localPath),
-        player_widget_url: take
-          ? `${baseUrl}/widgets/take-player?take_id=${encodeURIComponent(take.id)}`
-          : `${baseUrl}/widgets/sequence-stitcher`
+        exists_on_disk: Boolean(localPath)
+      };
+    }
+
+    case 'rti_extract_continuation': {
+      const id = String(args.take_id || args.id || '').trim();
+      if (!id) {
+        throw new Error('take_id is required');
+      }
+      const take = db.getTake(id);
+      const assetName = take?.image || id;
+      const videoPath = resolveAssetPath(assetName);
+      if (!videoPath) {
+        throw new Error(`Media file not found for take/asset '${id}' (asset '${assetName}')`);
+      }
+      const tailAudioSec = typeof args.tail_audio_sec === 'number' ? args.tail_audio_sec : 0.25;
+      const state = await extractContinuationState(videoPath, tailAudioSec);
+      return {
+        take_id: take?.id || null,
+        frame_asset_id: state.frameAssetId,
+        frame_path: state.frameOutputPath,
+        frame_url: `${baseUrl}/assets/${encodeURIComponent(state.frameAssetId)}`,
+        audio_tail_asset_id: state.audioTailAssetId,
+        audio_tail_path: state.audioTailOutputPath,
+        audio_tail_url: state.audioTailAssetId
+          ? `${baseUrl}/assets/${encodeURIComponent(state.audioTailAssetId)}`
+          : null
       };
     }
 
@@ -446,9 +562,7 @@ export async function executeMcpTool(
         take: stitchedTake,
         asset_id: assetId,
         asset_url: `${baseUrl}/assets/${encodeURIComponent(assetId)}`,
-        local_path: outputPath,
-        player_widget_url: `${baseUrl}/widgets/take-player?take_id=${encodeURIComponent(stitchedTake.id)}`,
-        sequence_stitcher_url: `${baseUrl}/widgets/sequence-stitcher`
+        local_path: outputPath
       };
     }
 
@@ -467,17 +581,21 @@ export async function executeMcpTool(
         });
         return {
           widget: 'take-config',
-          widget_url: `${baseUrl}/widgets/take-config`,
           html
         };
       }
       if (widget === 'take-player') {
         const takeId = typeof args.take_id === 'string' ? args.take_id : '';
         const take = takeId ? db.getTake(takeId) : db.listTakes()[0] ?? null;
-        const html = renderTakePlayerWidget({ baseUrl, take });
+        const runners = db.listRunners(take?.tenant_id);
+        const preferredRunner = runners.find((r) => r.status === 'online') ?? runners[0] ?? null;
+        const html = renderTakePlayerWidget({
+          baseUrl,
+          take,
+          runnerId: preferredRunner ? preferredRunner.id : undefined
+        });
         return {
           widget: 'take-player',
-          widget_url: `${baseUrl}/widgets/take-player${take ? `?take_id=${encodeURIComponent(take.id)}` : ''}`,
           html
         };
       }
@@ -486,7 +604,6 @@ export async function executeMcpTool(
       const html = renderSequenceStitcherWidget({ baseUrl, takes, selectedTakeIds });
       return {
         widget: 'sequence-stitcher',
-        widget_url: `${baseUrl}/widgets/sequence-stitcher`,
         html
       };
     }

@@ -67,6 +67,17 @@ pub fn get_assets_dir(app: &AppHandle) -> Result<PathBuf, EnclaveError> {
 
 /// Fallback / standalone enclave directory accessor without AppHandle
 pub fn get_enclave_dir() -> Result<PathBuf, EnclaveError> {
+    if let Ok(env_dir) = std::env::var("RTI_ENCLAVE_DIR") {
+        let env_path = PathBuf::from(env_dir.trim());
+        if !env_path.as_os_str().is_empty() {
+            if !env_path.exists() {
+                let _ = fs::create_dir_all(&env_path);
+            }
+            if env_path.is_dir() {
+                return Ok(env_path);
+            }
+        }
+    }
     if let Ok(entry) = keyring::Entry::new("rti_runner", "working_dir") {
         if let Ok(custom_dir) = entry.get_password() {
             let custom_path = PathBuf::from(custom_dir.trim());

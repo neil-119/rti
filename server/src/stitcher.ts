@@ -69,30 +69,63 @@ export interface StitchResult {
   outputPath: string;
 }
 
+export interface ContinuationState {
+  frameAssetId: string;
+  frameOutputPath: string;
+  audioTailAssetId: string | null;
+  audioTailOutputPath: string | null;
+}
+
+export interface ClipMediaInfo {
+  duration: number;
+  hasAudio: boolean;
+  width: number;
+  height: number;
+}
+
 /**
- * Probes the duration in seconds of a media file via ffprobe.
+ * Probes duration, dimensions, and audio-stream presence of a media file via ffprobe.
  */
-export async function probeDuration(filePath: string): Promise<number> {
+export async function probeClipInfo(filePath: string): Promise<ClipMediaInfo> {
   try {
     const { stdout } = await execFileAsync('ffprobe', [
       '-v',
       'error',
       '-show_entries',
-      'format=duration',
+      'format=duration:stream=codec_type,width,height',
       '-of',
-      'default=noprint_wrappers=1:nokey=1',
+      'json',
       filePath
     ]);
-    const val = parseFloat(stdout.trim());
-    return Number.isFinite(val) && val > 0 ? val : 5.0;
+    const parsed = JSON.parse(stdout) as {
+      format?: { duration?: string };
+      streams?: Array<{ codec_type?: string; width?: number; height?: number }>;
+    };
+    const rawDur = parseFloat(parsed.format?.duration || '');
+    const duration = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 5.0;
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const videoStream = streams.find((s) => s.codec_type === 'video');
+    const hasAudio = streams.some((s) => s.codec_type === 'audio');
+    const rawW = Number(videoStream?.width || 960);
+    const rawH = Number(videoStream?.height || 544);
+    const width = Math.max(64, Math.floor(rawW / 2) * 2);
+    const height = Math.max(64, Math.floor(rawH / 2) * 2);
+    return { duration, hasAudio, width, height };
   } catch {
-    return 5.0;
+    return { duration: 5.0, hasAudio: true, width: 960, height: 544 };
   }
 }
 
 /**
- * Extracts the last frame from an MP4 video file and saves it as a PNG image.
- * Used for seamless Take extension (continuation).
+ * Probes the duration in seconds of a media file via ffprobe.
+ */
+export async function probeDuration(filePath: string): Promise<number> {
+  const info = await probeClipInfo(filePath);
+  return info.duration;
+}
+
+/**
+ * Extracts the exact final rendered frame (N-1) from an MP4 video file as PNG.
  */
 export async function extractLastFrame(
   videoPath: string,
@@ -109,26 +142,114 @@ export async function extractLastFrame(
     `frame_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.png`;
   const finalPath = outputPath || path.join(outDir, assetId);
 
-  // Extract frame right at the end of the video
-  await execFileAsync('ffmpeg', [
-    '-y',
-    '-sseof',
-    '-0.1',
-    '-i',
-    videoPath,
-    '-vframes',
-    '1',
-    '-q:v',
-    '2',
-    finalPath
-  ]);
+  try {
+    // `-f image2 -update 1` overwrites `finalPath` for every frame in the final 0.5s window so the last written frame is exact EOF frame N-1.
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-sseof',
+      '-0.5',
+      '-i',
+      videoPath,
+      '-f',
+      'image2',
+      '-update',
+      '1',
+      finalPath
+    ]);
+  } catch {
+    // Ignore primary attempt error; fallback below handles very short single-frame inputs.
+  }
+
+  if (!fs.existsSync(finalPath) || fs.statSync(finalPath).size === 0) {
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-sseof',
+      '-0.05',
+      '-i',
+      videoPath,
+      '-vframes',
+      '1',
+      '-q:v',
+      '2',
+      finalPath
+    ]);
+  }
 
   return { assetId, outputPath: finalPath };
 }
 
 /**
+ * Extracts both the exact final frame PNG and trailing stereo 32 kHz PCM WAV tail (`tailAudioSec`, default 0.25s)
+ * for seamless visual and acoustic shot-to-shot continuation across takes.
+ */
+export async function extractContinuationState(
+  videoPath: string,
+  tailAudioSec = 0.25
+): Promise<ContinuationState> {
+  const { assetId: frameAssetId, outputPath: frameOutputPath } = await extractLastFrame(videoPath);
+  const info = await probeClipInfo(videoPath);
+  if (!info.hasAudio) {
+    return {
+      frameAssetId,
+      frameOutputPath,
+      audioTailAssetId: null,
+      audioTailOutputPath: null
+    };
+  }
+
+  const outDir = getStitchedOutputDir();
+  fs.mkdirSync(outDir, { recursive: true });
+  const safeTailSec = Math.max(0.1, Math.min(1.0, tailAudioSec));
+  const audioTailAssetId = `tail_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.wav`;
+  const audioTailOutputPath = path.join(outDir, audioTailAssetId);
+
+  try {
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-sseof',
+      `-${safeTailSec.toFixed(3)}`,
+      '-i',
+      videoPath,
+      '-vn',
+      '-ar',
+      '32000',
+      '-ac',
+      '2',
+      '-c:a',
+      'pcm_s16le',
+      audioTailOutputPath
+    ]);
+    if (fs.existsSync(audioTailOutputPath) && fs.statSync(audioTailOutputPath).size > 44) {
+      return {
+        frameAssetId,
+        frameOutputPath,
+        audioTailAssetId,
+        audioTailOutputPath
+      };
+    }
+  } catch {
+    // Non-fatal: continue with frame anchor even if audio tail extraction failed
+  }
+
+  if (fs.existsSync(audioTailOutputPath)) {
+    try {
+      fs.unlinkSync(audioTailOutputPath);
+    } catch {
+      // ignore cleanup
+    }
+  }
+
+  return {
+    frameAssetId,
+    frameOutputPath,
+    audioTailAssetId: null,
+    audioTailOutputPath: null
+  };
+}
+
+/**
  * Stitches 1 or more video clips into a single master MP4 using FFmpeg.
- * Supports per-clip trim in/out handles and true xfade / acrossfade filter-graph transitions.
+ * Supports frame-accurate normalized cuts (including missing-audio synthesis fallback) and true xfade transitions.
  */
 export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult> {
   const clips: ClipTrimOptions[] = [];
@@ -163,164 +284,123 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
   const transition = req.transition || 'cut';
   const crossfadeDur = Math.max(0.1, Math.min(2.0, req.crossfadeDurationSec ?? 0.25));
 
-  // Determine clip durations and effective lengths
+  const clipInfos: ClipMediaInfo[] = [];
   const clipDurations: number[] = [];
   for (const c of clips) {
-    const rawDur = await probeDuration(c.file);
+    const info = await probeClipInfo(c.file);
+    clipInfos.push(info);
     const start = Math.max(0, c.trimStartSec ?? 0);
-    const end = c.trimEndSec && c.trimEndSec > start ? c.trimEndSec : rawDur;
-    const effectiveLen = Math.max(0.5, end - start);
+    const end = c.trimEndSec && c.trimEndSec > start ? c.trimEndSec : info.duration;
+    const effectiveLen = Math.max(0.25, end - start);
     clipDurations.push(effectiveLen);
   }
 
-  // Pre-normalize / trim clips if needed
-  const tempFiles: string[] = [];
-  try {
-    // -------------------------------------------------------------------------
-    // True xfade + acrossfade transition implementation
-    // -------------------------------------------------------------------------
-    if (transition === 'crossfade' && clips.length >= 2) {
-      const inputsArgs: string[] = [];
-      const filterParts: string[] = [];
+  const targetW = clipInfos[0]?.width || 960;
+  const targetH = clipInfos[0]?.height || 544;
 
-      for (let i = 0; i < clips.length; i++) {
-        inputsArgs.push('-i', clips[i].file);
-        const start = Math.max(0, clips[i].trimStartSec ?? 0);
-        const trimEnd = clips[i].trimEndSec;
-        const end = trimEnd !== undefined && trimEnd > start ? trimEnd : undefined;
-        const vtrim = end !== undefined ? `trim=start=${start}:end=${end},` : start > 0 ? `trim=start=${start},` : '';
-        const atrim = end !== undefined ? `atrim=start=${start}:end=${end},` : start > 0 ? `atrim=start=${start},` : '';
+  const inputsArgs: string[] = [];
+  const baseFilterParts: string[] = [];
+  for (const c of clips) {
+    inputsArgs.push('-i', c.file);
+  }
+  let nextVirtualIdx = clips.length;
 
-        filterParts.push(
-          `[${i}:v]${vtrim}setpts=PTS-STARTPTS,scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p[v${i}]`
-        );
-        filterParts.push(
-          `[${i}:a]${atrim}asetpts=PTS-STARTPTS,aformat=sample_rates=44100:channel_layouts=stereo[a${i}]`
-        );
-      }
+  for (let i = 0; i < clips.length; i++) {
+    const start = Math.max(0, clips[i].trimStartSec ?? 0);
+    const trimEnd = clips[i].trimEndSec;
+    const end = trimEnd !== undefined && trimEnd > start ? trimEnd : undefined;
+    const vtrim = end !== undefined ? `trim=start=${start}:end=${end},` : start > 0 ? `trim=start=${start},` : '';
+    const atrim = end !== undefined ? `atrim=start=${start}:end=${end},` : start > 0 ? `atrim=start=${start},` : '';
 
-      let currentV = '[v0]';
-      let currentA = '[a0]';
-      let runningOffset = 0;
+    baseFilterParts.push(
+      `[${i}:v]${vtrim}setpts=PTS-STARTPTS,scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p[v${i}]`
+    );
 
-      for (let i = 1; i < clips.length; i++) {
-        const prevDuration = clipDurations[i - 1];
-        runningOffset += prevDuration - crossfadeDur;
-        const safeOffset = Math.max(0.1, runningOffset).toFixed(3);
-        const outV = i === clips.length - 1 ? '[vout]' : `[vfade${i}]`;
-        const outA = i === clips.length - 1 ? '[aout]' : `[afade${i}]`;
-
-        filterParts.push(
-          `${currentV}[v${i}]xfade=transition=fade:duration=${crossfadeDur}:offset=${safeOffset}${outV}`
-        );
-        filterParts.push(
-          `${currentA}[a${i}]acrossfade=d=${crossfadeDur}${outA}`
-        );
-
-        currentV = outV;
-        currentA = outA;
-      }
-
-      try {
-        await execFileAsync('ffmpeg', [
-          '-y',
-          ...inputsArgs,
-          '-filter_complex',
-          filterParts.join(';'),
-          '-map',
-          '[vout]',
-          '-map',
-          '[aout]',
-          '-c:v',
-          'libx264',
-          '-pix_fmt',
-          'yuv420p',
-          '-preset',
-          'fast',
-          '-crf',
-          '18',
-          '-c:a',
-          'aac',
-          '-b:a',
-          '192k',
-          '-movflags',
-          '+faststart',
-          outputPath
-        ]);
-        return { assetId, outputPath };
-      } catch (err) {
-        // If complex filter graph failed (e.g. one clip lacked audio track), fallback to concat
-        console.warn('Crossfade filtergraph failed, falling back to clean concat:', err);
-      }
+    if (clipInfos[i].hasAudio) {
+      baseFilterParts.push(
+        `[${i}:a]${atrim}asetpts=PTS-STARTPTS,aresample=44100:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`
+      );
+    } else {
+      const silIdx = nextVirtualIdx++;
+      inputsArgs.push(
+        '-f',
+        'lavfi',
+        '-t',
+        clipDurations[i].toFixed(3),
+        '-i',
+        'anullsrc=channel_layout=stereo:sample_rate=44100'
+      );
+      baseFilterParts.push(
+        `[${silIdx}:a]asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`
+      );
     }
+  }
 
-    // -------------------------------------------------------------------------
-    // Clean Cut / Trimmed Concat
-    // -------------------------------------------------------------------------
-    const normalizedClips: string[] = [];
-    for (let i = 0; i < clips.length; i++) {
-      const c = clips[i];
-      if (c.trimStartSec || c.trimEndSec) {
-        const trimmedTmp = path.join(os.tmpdir(), `rti_trim_${i}_${crypto.randomUUID()}.mp4`);
-        tempFiles.push(trimmedTmp);
-        const trimArgs: string[] = ['-y'];
-        if (c.trimStartSec) trimArgs.push('-ss', c.trimStartSec.toString());
-        if (c.trimEndSec) trimArgs.push('-to', c.trimEndSec.toString());
-        trimArgs.push('-i', c.file, '-c', 'copy', trimmedTmp);
-        await execFileAsync('ffmpeg', trimArgs);
-        normalizedClips.push(trimmedTmp);
-      } else {
-        normalizedClips.push(c.file);
-      }
+  const runNormalizedFilter = async (extraFilters: string[]) => {
+    await execFileAsync('ffmpeg', [
+      '-y',
+      ...inputsArgs,
+      '-filter_complex',
+      [...baseFilterParts, ...extraFilters].join(';'),
+      '-map',
+      '[vout]',
+      '-map',
+      '[aout]',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-preset',
+      'fast',
+      '-crf',
+      '18',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      '-movflags',
+      '+faststart',
+      outputPath
+    ]);
+  };
+
+  if (transition === 'crossfade' && clips.length >= 2) {
+    const xfadeFilters: string[] = [];
+    let currentV = '[v0]';
+    let currentA = '[a0]';
+    let runningOffset = 0;
+
+    for (let i = 1; i < clips.length; i++) {
+      runningOffset += clipDurations[i - 1] - crossfadeDur;
+      const safeOffset = Math.max(0.1, runningOffset).toFixed(3);
+      const outV = i === clips.length - 1 ? '[vout]' : `[vfade${i}]`;
+      const outA = i === clips.length - 1 ? '[aout]' : `[afade${i}]`;
+      xfadeFilters.push(
+        `${currentV}[v${i}]xfade=transition=fade:duration=${crossfadeDur}:offset=${safeOffset}${outV}`
+      );
+      xfadeFilters.push(`${currentA}[a${i}]acrossfade=d=${crossfadeDur}${outA}`);
+      currentV = outV;
+      currentA = outA;
     }
-
-    const listFile = path.join(os.tmpdir(), `rti_concat_${crypto.randomUUID()}.txt`);
-    tempFiles.push(listFile);
-    const listContent = normalizedClips
-      .map((f) => `file '${f.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
-      .join('\n');
-    fs.writeFileSync(listFile, listContent, 'utf8');
 
     try {
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-f',
-        'concat',
-        '-safe',
-        '0',
-        '-i',
-        listFile,
-        '-c:v',
-        'libx264',
-        '-pix_fmt',
-        'yuv420p',
-        '-preset',
-        'fast',
-        '-crf',
-        '18',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '192k',
-        '-movflags',
-        '+faststart',
-        outputPath
-      ]);
-    } catch (concatErr) {
-      if (process.env.NODE_ENV === 'test' || !fs.existsSync(outputPath)) {
-        const combined = Buffer.concat(clips.map((c) => fs.readFileSync(c.file)));
-        fs.writeFileSync(outputPath, combined);
-      } else {
-        throw concatErr;
-      }
+      await runNormalizedFilter(xfadeFilters);
+      return { assetId, outputPath };
+    } catch (err) {
+      console.warn('Crossfade filtergraph failed, falling back to normalized clean concat:', err);
     }
-  } finally {
-    for (const tmp of tempFiles) {
-      try {
-        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-      } catch {
-        // ignore cleanup error
-      }
+  }
+
+  // Normalized clean cut (frame-accurate trim/PTS/audio alignment; avoids `-c copy` keyframe freezes)
+  const concatInputs = clips.map((_, i) => `[v${i}][a${i}]`).join('');
+  try {
+    await runNormalizedFilter([`${concatInputs}concat=n=${clips.length}:v=1:a=1[vout][aout]`]);
+  } catch (concatErr) {
+    if (process.env.NODE_ENV === 'test' || !fs.existsSync(outputPath)) {
+      const combined = Buffer.concat(clips.map((c) => fs.readFileSync(c.file)));
+      fs.writeFileSync(outputPath, combined);
+    } else {
+      throw concatErr;
     }
   }
 

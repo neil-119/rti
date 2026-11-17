@@ -7,12 +7,12 @@ import express, { Request, Response } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { RtiDatabase, validateSafetensorsPolicy } from './db.js';
 import { executeMcpTool, handleMcpJsonRpc, MCP_RESOURCES, MCP_TOOLS, SAFETENSORS_MODEL_CATALOG } from './mcp.js';
-import { extractLastFrame, getStitchedOutputDir, resolveAssetPath, stitchVideoFiles } from './stitcher.js';
 import {
-  renderSequenceStitcherWidget,
-  renderTakeConfigWidget,
-  renderTakePlayerWidget
-} from './widgets.js';
+  extractContinuationState,
+  getStitchedOutputDir,
+  resolveAssetPath,
+  stitchVideoFiles
+} from './stitcher.js';
 
 export interface AuthContext {
   uid: string;
@@ -41,7 +41,8 @@ function resolveAuthContext(req: Request, db: RtiDatabase): AuthContext {
 
 function getBaseUrl(req: Request): string {
   const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
-  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:8081';
+  const defaultHost = `${process.env.HOST && process.env.HOST !== '0.0.0.0' ? process.env.HOST : '192.168.90.108'}:${process.env.PORT || 8081}`;
+  const host = req.headers['x-forwarded-host'] || req.headers.host || defaultHost;
   return `${proto}://${host}`;
 }
 
@@ -55,11 +56,13 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
 
   app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, x-rti-tenant-id, Range'
+      'Content-Type, Authorization, x-rti-tenant-id, Range, Accept, X-Requested-With'
     );
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -82,14 +85,13 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
     });
   });
 
-  app.get('/', (req, res) => {
-    const takes = db.listTakes();
-    res.type('html').send(
-      renderSequenceStitcherWidget({
-        baseUrl: getBaseUrl(req),
-        takes
-      })
-    );
+  app.get('/', (_req, res) => {
+    res.json({
+      status: 'ok',
+      service: 'rti-mcp-server',
+      mode: 'chat-first-mcp',
+      mcp_endpoint: '/mcp'
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -144,6 +146,25 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
     const state = typeof req.body?.state === 'string' ? req.body.state : undefined;
     const code = db.createRunnerCode(tenantId, uid, codeChallenge, state);
     res.json({ code });
+  });
+
+  app.post('/auth/token', (req, res) => {
+    const refreshToken = String(req.body?.refresh_token || '');
+    let uid = 'local-user';
+    if (refreshToken.startsWith('refresh-token:')) {
+      uid = refreshToken.slice('refresh-token:'.length).trim() || 'local-user';
+    } else if (refreshToken) {
+      uid = refreshToken;
+    }
+    res.json({
+      access_token: `test-token:${uid}`,
+      expires_in: '3600',
+      token_type: 'Bearer',
+      refresh_token: refreshToken || `refresh-token:${uid}`,
+      id_token: `test-token:${uid}`,
+      user_id: uid,
+      project_id: 'rti-local'
+    });
   });
 
   app.post('/auth/runner-exchange', (req, res) => {
@@ -424,8 +445,14 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
   // ---------------------------------------------------------------------------
   // 5. Enclave & Media Asset Streaming (Range Request Support)
   // ---------------------------------------------------------------------------
+  const ALLOWED_UPLOAD_EXTS = new Set(['.mp4', '.webm', '.wav', '.mp3', '.png', '.jpg', '.jpeg', '.webp']);
   const handleAssetUpload = (req: Request, res: Response) => {
-    const safeName = path.basename(req.params.asset_id);
+    const safeName = path.basename(req.params.asset_id || '').trim();
+    const ext = path.extname(safeName).toLowerCase();
+    if (!safeName || safeName === '.' || safeName === '..' || !ALLOWED_UPLOAD_EXTS.has(ext)) {
+      res.status(400).json({ error: `Disallowed or invalid asset filename: '${safeName}'` });
+      return;
+    }
     const outDir = getStitchedOutputDir();
     const targetPath = path.join(outDir, safeName);
     const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
@@ -456,24 +483,59 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
       return;
     }
     try {
-      const result = await extractLastFrame(videoPath);
+      const result = await extractContinuationState(videoPath);
+      const base = getBaseUrl(req);
       res.json({
-        asset_id: result.assetId,
-        path: result.outputPath,
-        url: `${getBaseUrl(req)}/assets/${encodeURIComponent(result.assetId)}`
+        asset_id: result.frameAssetId,
+        path: result.frameOutputPath,
+        url: `${base}/assets/${encodeURIComponent(result.frameAssetId)}`,
+        audio_tail_asset_id: result.audioTailAssetId,
+        audio_tail_url: result.audioTailAssetId
+          ? `${base}/assets/${encodeURIComponent(result.audioTailAssetId)}`
+          : null
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
   });
 
-  app.get('/assets/:asset_id', (req, res) => {
-    const filePath = resolveAssetPath(req.params.asset_id);
-    if (!filePath) {
-      res.status(404).json({ error: `Asset '${req.params.asset_id}' not found` });
+  app.post('/takes/:id/continuation', async (req, res) => {
+    const take = db.getTake(req.params.id);
+    if (!take) {
+      res.status(404).json({ error: `Take '${req.params.id}' not found` });
       return;
     }
+    if (!take.image) {
+      res.status(400).json({ error: `Take '${req.params.id}' has no completed output asset` });
+      return;
+    }
+    const videoPath = resolveAssetPath(take.image);
+    if (!videoPath) {
+      res.status(404).json({ error: `Media asset '${take.image}' not found on server` });
+      return;
+    }
+    const rawTailSec = Number(req.body?.tail_audio_sec);
+    const tailAudioSec = Number.isFinite(rawTailSec) ? rawTailSec : 0.25;
+    try {
+      const result = await extractContinuationState(videoPath, tailAudioSec);
+      const base = getBaseUrl(req);
+      res.json({
+        take_id: take.id,
+        frame_asset_id: result.frameAssetId,
+        frame_path: result.frameOutputPath,
+        frame_url: `${base}/assets/${encodeURIComponent(result.frameAssetId)}`,
+        audio_tail_asset_id: result.audioTailAssetId,
+        audio_tail_path: result.audioTailOutputPath,
+        audio_tail_url: result.audioTailAssetId
+          ? `${base}/assets/${encodeURIComponent(result.audioTailAssetId)}`
+          : null
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
 
+  const serveFileWithRange = (req: Request, res: Response, filePath: string) => {
     const stat = fs.statSync(filePath);
     const ext = path.extname(filePath).toLowerCase();
     const mimeMap: Record<string, string> = {
@@ -483,92 +545,221 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
       '.mp3': 'audio/mpeg',
       '.png': 'image/png',
       '.jpg': 'image/jpeg',
-      '.jpeg': 'image/jpeg'
+      '.jpeg': 'image/jpeg',
+      '.json': 'application/json',
+      '.txt': 'text/plain; charset=utf-8'
     };
     const contentType = mimeMap[ext] || 'application/octet-stream';
     const range = req.headers.range;
 
-    if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
-      const chunksize = end - start + 1;
+    const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+    const downloadName = path.basename(filePath).replace(/["\\\r\n]/g, '_');
+    const commonHeaders: Record<string, string | number> = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Headers': 'Range, Content-Type, Accept, X-Requested-With',
+      'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length, Content-Disposition',
+      'Access-Control-Allow-Private-Network': 'true',
+      'Accept-Ranges': 'bytes',
+      'Content-Type': contentType,
+      ...(wantsDownload ? { 'Content-Disposition': `attachment; filename="${downloadName}"` } : {})
+    };
+
+    if (range && range.startsWith('bytes=')) {
+      const rangeSpec = range.slice('bytes='.length).trim();
+      const parts = rangeSpec.split('-');
+      let start: number;
+      let end: number;
+
+      if (parts[0] === '') {
+        // Suffix range: bytes=-500 (last 500 bytes of the file)
+        const suffixLen = parseInt(parts[1], 10);
+        if (isNaN(suffixLen) || suffixLen <= 0) {
+          res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, ...commonHeaders });
+          res.end();
+          return;
+        }
+        start = Math.max(0, stat.size - suffixLen);
+        end = stat.size - 1;
+      } else {
+        start = parseInt(parts[0], 10);
+        if (parts[1] && parts[1].trim() !== '') {
+          end = parseInt(parts[1], 10);
+        } else {
+          end = stat.size - 1;
+        }
+      }
+
+      if (isNaN(start) || isNaN(end) || start > end || start >= stat.size) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, ...commonHeaders });
+        res.end();
+        return;
+      }
+
+      end = Math.min(end, stat.size - 1);
+      const chunkSize = end - start + 1;
+
       res.writeHead(206, {
+        ...commonHeaders,
         'Content-Range': `bytes ${start}-${end}/${stat.size}`,
-        'Accept-Ranges': 'bytes',
-        'Content-Length': chunksize,
-        'Content-Type': contentType
+        'Content-Length': chunkSize
       });
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+
+      if (req.method === 'HEAD') {
+        res.end();
+      } else {
+        fs.createReadStream(filePath, { start, end }).pipe(res);
+      }
     } else {
       res.writeHead(200, {
-        'Content-Length': stat.size,
-        'Accept-Ranges': 'bytes',
-        'Content-Type': contentType
+        ...commonHeaders,
+        'Content-Length': stat.size
       });
-      fs.createReadStream(filePath).pipe(res);
+      if (req.method === 'HEAD') {
+        res.end();
+      } else {
+        fs.createReadStream(filePath).pipe(res);
+      }
     }
+  };
+
+  const handleAssetServe = (req: Request, res: Response) => {
+    const filePath = resolveAssetPath(req.params.asset_id);
+    if (!filePath) {
+      res.status(404).json({ error: `Asset '${req.params.asset_id}' not found` });
+      return;
+    }
+    serveFileWithRange(req, res, filePath);
+  };
+
+  app.get('/assets/:asset_id', handleAssetServe);
+  app.head('/assets/:asset_id', handleAssetServe);
+
+  // Strict .safetensors LAN model mirror for air-gapped GPU runners on the LAN
+  const ALLOWED_MODEL_FILE_EXTS = new Set(['.safetensors', '.json', '.model', '.txt']);
+  const resolveLocalModelsRoot = (): string | null => {
+    const candidates = [
+      process.env.RTI_LOCAL_MODELS_DIR,
+      '/app/models',
+      path.resolve(process.cwd(), 'models'),
+      path.resolve(process.cwd(), '..', 'models')
+    ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        return path.resolve(candidate);
+      }
+    }
+    return null;
+  };
+
+  app.get('/models-cache', (req, res) => {
+    resolveAuthContext(req, db);
+    const root = resolveLocalModelsRoot();
+    if (!root) {
+      res.json({ policy: 'ONLY .safetensors model weights are permitted.', files: [] });
+      return;
+    }
+    const familyFilter = typeof req.query.family === 'string' ? req.query.family.trim() : '';
+    const files: Array<{ rel_path: string; size_bytes: number }> = [];
+    const walk = (dir: string, relBase: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === '.cache' || entry.name.startsWith('.')) continue;
+        const full = path.join(dir, entry.name);
+        const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          if (familyFilter && !relBase && entry.name !== familyFilter) continue;
+          walk(full, rel);
+        } else if (entry.isFile()) {
+          const ext = path.extname(entry.name).toLowerCase();
+          if (!ALLOWED_MODEL_FILE_EXTS.has(ext)) continue;
+          const check = validateSafetensorsPolicy(rel);
+          if (!check.valid) continue;
+          files.push({ rel_path: rel, size_bytes: fs.statSync(full).size });
+        }
+      }
+    };
+    walk(root, '');
+    res.json({ policy: 'ONLY .safetensors model weights are permitted.', files });
   });
 
-  // ---------------------------------------------------------------------------
-  // 6. Interactive Generative UI Widgets
-  // ---------------------------------------------------------------------------
-  app.get('/widgets/take-config', (req, res) => {
-    res.type('html').send(
-      renderTakeConfigWidget({
-        baseUrl: getBaseUrl(req),
-        defaultPrompt:
-          typeof req.query.prompt === 'string'
-            ? req.query.prompt
-            : typeof req.query.default_prompt === 'string'
-            ? req.query.default_prompt
-            : '',
-        defaultLabel: typeof req.query.label === 'string' ? req.query.label : 'Take 1',
-        firstFramePath: typeof req.query.first_frame_path === 'string' ? req.query.first_frame_path : '',
-        referenceImagePath: typeof req.query.ref_img === 'string' ? req.query.ref_img : '',
-        referenceAudioPath: typeof req.query.ref_audio === 'string' ? req.query.ref_audio : '',
-        aspectRatio: typeof req.query.aspect_ratio === 'string' ? req.query.aspect_ratio : undefined,
-        cameraMovement: typeof req.query.camera === 'string' ? req.query.camera : undefined,
-        durationSec: req.query.duration ? parseFloat(String(req.query.duration)) : undefined
-      })
-    );
-  });
+  const handleModelCacheServe = (req: Request, res: Response) => {
+    resolveAuthContext(req, db);
+    const root = resolveLocalModelsRoot();
+    if (!root) {
+      res.status(404).json({ error: 'Local model cache directory not configured' });
+      return;
+    }
+    const relPath = String(req.params[0] || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!relPath || relPath.includes('..') || relPath.includes('.cache')) {
+      res.status(400).json({ error: 'Invalid model cache file path' });
+      return;
+    }
+    const policyCheck = validateSafetensorsPolicy(relPath);
+    if (!policyCheck.valid) {
+      res.status(400).json({ error: policyCheck.reason });
+      return;
+    }
+    const ext = path.extname(relPath).toLowerCase();
+    if (!ALLOWED_MODEL_FILE_EXTS.has(ext)) {
+      res.status(400).json({ error: `Unsupported model cache file extension '${ext}'. Only .safetensors and tokenizer configs are permitted.` });
+      return;
+    }
+    const resolved = path.resolve(root, relPath);
+    if (!resolved.startsWith(root + path.sep) && resolved !== root) {
+      res.status(403).json({ error: 'Forbidden model cache path' });
+      return;
+    }
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      res.status(404).json({ error: `Model cache file not found: ${relPath}` });
+      return;
+    }
+    serveFileWithRange(req, res, resolved);
+  };
 
-  app.get('/widgets/take-player', (req, res) => {
-    const takeId = typeof req.query.take_id === 'string' ? req.query.take_id : '';
-    const take = takeId ? db.getTake(takeId) : db.listTakes()[0] ?? null;
-    res.type('html').send(
-      renderTakePlayerWidget({
-        baseUrl: getBaseUrl(req),
-        take
-      })
-    );
-  });
-
-  app.get('/widgets/sequence-stitcher', (req, res) => {
-    const takes = db.listTakes();
-    const selectedIds =
-      typeof req.query.take_ids === 'string'
-        ? req.query.take_ids.split(',').map((s) => s.trim()).filter(Boolean)
-        : undefined;
-    res.type('html').send(
-      renderSequenceStitcherWidget({
-        baseUrl: getBaseUrl(req),
-        takes,
-        selectedTakeIds: selectedIds
-      })
-    );
-  });
+  app.get('/models-cache/*', handleModelCacheServe);
+  app.head('/models-cache/*', handleModelCacheServe);
 
   // ---------------------------------------------------------------------------
-  // 7. WebRTC Signaling Endpoints (Compatible with Tauri Runner Gateway)
+  // 6. WebRTC Signaling Endpoints (Compatible with Tauri Runner Gateway)
   // ---------------------------------------------------------------------------
+  interface SignalTicketEntry {
+    uid: string;
+    tenantId: string;
+    peerId: string;
+    isRunner: boolean;
+    expiresAt: number;
+  }
+  const signalTickets = new Map<string, SignalTicketEntry>();
+
+  const pruneExpiredSignalTickets = () => {
+    const now = Date.now();
+    for (const [k, v] of signalTickets) {
+      if (v.expiresAt <= now) signalTickets.delete(k);
+    }
+  };
+
   const handleSignalTicket = (req: Request, res: Response) => {
+    pruneExpiredSignalTickets();
     const { uid, tenantId } = resolveAuthContext(req, db);
+    const runnerId =
+      typeof req.body?.runner_id === 'string' && req.body.runner_id.trim().length > 0
+        ? req.body.runner_id.trim()
+        : '';
+    const isRunner = runnerId.length > 0;
+    const peerId = isRunner ? runnerId : uid;
+    const ticket = crypto.randomUUID();
+    signalTickets.set(ticket, {
+      uid,
+      tenantId,
+      peerId,
+      isRunner,
+      expiresAt: Date.now() + 300_000
+    });
     res.json({
-      ticket: crypto.randomUUID(),
+      ticket,
       uid,
       tenant_id: tenantId,
+      peer_id: peerId,
       expires_in: 300
     });
   };
@@ -617,12 +808,7 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
       tools: MCP_TOOLS,
       resources: MCP_RESOURCES,
       models: SAFETENSORS_MODEL_CATALOG,
-      sse_url: `${getBaseUrl(req)}/mcp/sse`,
-      widgets: {
-        take_config: `${getBaseUrl(req)}/widgets/take-config`,
-        take_player: `${getBaseUrl(req)}/widgets/take-player`,
-        sequence_stitcher: `${getBaseUrl(req)}/widgets/sequence-stitcher`
-      }
+      sse_url: `${getBaseUrl(req)}/mcp/sse`
     });
   });
 
@@ -678,16 +864,56 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
 
   // WebSocket signaling server for `/signal/ws` and `/api/v1/signal/ws`
   const wss = new WebSocketServer({ noServer: true });
-  const peers = new Set<WebSocket>();
+  const peers = new Map<WebSocket, SignalTicketEntry>();
 
-  wss.on('connection', (ws) => {
-    peers.add(ws);
+  wss.on('connection', (ws, request) => {
+    pruneExpiredSignalTickets();
+    const reqUrl = new URL(request.url || '/', 'http://localhost');
+    const ticket = reqUrl.searchParams.get('ticket') || '';
+    const ticketEntry = ticket ? signalTickets.get(ticket) : undefined;
+    if (ticket) {
+      signalTickets.delete(ticket);
+    }
+
+    let senderMeta: SignalTicketEntry;
+    if (ticketEntry && ticketEntry.expiresAt > Date.now()) {
+      senderMeta = ticketEntry;
+    } else if (!ticket && process.env.RTI_ALLOW_TEST_AUTH === 'true') {
+      senderMeta = {
+        uid: 'local-user',
+        tenantId: 'default-tenant',
+        peerId: 'local-user',
+        isRunner: false,
+        expiresAt: Date.now() + 300_000
+      };
+    } else {
+      ws.close(1008, 'Invalid or expired signaling ticket');
+      return;
+    }
+
+    peers.set(ws, senderMeta);
     ws.on('message', (data) => {
-      const text = data.toString();
-      for (const client of peers) {
-        if (client !== ws && client.readyState === WebSocket.OPEN) {
-          client.send(text);
+      const raw = data.toString();
+      let payloadText = raw;
+      let targetPeer: string | null = null;
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          if (typeof parsed.target_peer === 'string' && parsed.target_peer.trim().length > 0) {
+            targetPeer = parsed.target_peer.trim();
+          }
+          parsed.from_peer = senderMeta.peerId;
+          payloadText = JSON.stringify(parsed);
         }
+      } catch {
+        // Non-JSON payload; relay unchanged within the same tenant
+      }
+
+      for (const [client, meta] of peers.entries()) {
+        if (client === ws || client.readyState !== WebSocket.OPEN) continue;
+        if (meta.tenantId !== senderMeta.tenantId) continue;
+        if (targetPeer && meta.peerId !== targetPeer) continue;
+        client.send(payloadText);
       }
     });
     ws.on('close', () => {
@@ -715,8 +941,9 @@ const isMain =
 
 if (isMain) {
   const port = Number(process.env.PORT || 8080);
+  const host = process.env.HOST || '0.0.0.0';
   const { server } = createRtiServer();
-  server.listen(port, '0.0.0.0', () => {
-    console.log(`[RTI MCP Server] Listening on http://0.0.0.0:${port} (SQLite: ${process.env.RTI_SQLITE_PATH || ':memory:'})`);
+  server.listen(port, host, () => {
+    console.log(`[RTI MCP Server] Listening on http://${host}:${port} (SQLite: ${process.env.RTI_SQLITE_PATH || ':memory:'})`);
   });
 }

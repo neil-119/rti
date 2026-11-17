@@ -163,6 +163,28 @@ fn detect_gpu_windows() -> (String, f64) {
 
 #[cfg(not(target_os = "windows"))]
 fn detect_gpu_unix() -> (String, f64) {
+    if let Ok(output) = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+        .output()
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(first_line) = stdout.lines().find(|l| !l.trim().is_empty()) {
+                let mut parts = first_line.splitn(2, ',');
+                let name = parts.next().map(|s| s.trim()).unwrap_or("").to_string();
+                let mem_raw = parts.next().map(|s| s.trim()).unwrap_or("");
+                if !name.is_empty() {
+                    let vram_gb = if let Ok(mib) = mem_raw.parse::<f64>() {
+                        ((mib / 1024.0) * 10.0).round() / 10.0
+                    } else {
+                        // Unified memory GPUs (e.g. NVIDIA GB10 / Grace-Blackwell) report [N/A]
+                        detect_ram_total_gb_unix()
+                    };
+                    return (name, vram_gb);
+                }
+            }
+        }
+    }
     if let Ok(content) = std::fs::read_to_string("/sys/class/drm/card0/device/mem_info_vram_total") {
         if let Ok(bytes) = content.trim().parse::<f64>() {
             let vram_gb = (bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
@@ -428,13 +450,27 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
             huggingface_path: "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
             download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
-            precision: "INT8 ConvRot".to_string(),
+            precision: "INT8 ConvRot (T2VA / FL2VA)".to_string(),
             size_gb: 19.53,
             min_vram_gb: 24.0,
             is_compatible: specs.gpu_vram_gb >= 24.0,
             is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &_models_dir),
             download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
             recommended_for: None,
+        },
+        ModelQuant {
+            quant_id: "ref2va_pruned_int8_convrot".to_string(),
+            filename: "minimax_h3_ref2va_pruned_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot (Ref2VA Multi-Reference)".to_string(),
+            size_gb: 19.53,
+            min_vram_gb: 24.0,
+            is_compatible: specs.gpu_vram_gb >= 24.0,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_ref2va_pruned_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_ref2va_pruned_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("reference".to_string()),
         },
         ModelQuant {
             quant_id: "fl2va_int8_convrot".to_string(),
@@ -477,6 +513,48 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_bf16.safetensors", &_models_dir),
             download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_fl2va_bf16.safetensors", &_models_dir) { Some(1.0) } else { None },
             recommended_for: None,
+        },
+        ModelQuant {
+            quant_id: "qwen3vl_32b_minimax_h3_int8_convrot".to_string(),
+            filename: "qwen3vl_32b_minimax_h3_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot Text Encoder (Qwen3-VL 32B)".to_string(),
+            size_gb: 25.28,
+            min_vram_gb: 16.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("minimax-h3", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+        ModelQuant {
+            quant_id: "minimax_h3_video_vae_int8_convrot".to_string(),
+            filename: "minimax_h3_video_vae_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "vae/minimax_h3_video_vae_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot Video VAE".to_string(),
+            size_gb: 2.62,
+            min_vram_gb: 4.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_video_vae_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_video_vae_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+        ModelQuant {
+            quant_id: "minimax_h3_audio_vae_fp32".to_string(),
+            filename: "minimax_h3_audio_vae_fp32.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "vae/minimax_h3_audio_vae_fp32.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors".to_string(),
+            precision: "FP32 Audio VAE".to_string(),
+            size_gb: 0.56,
+            min_vram_gb: 2.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_audio_vae_fp32.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_audio_vae_fp32.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
         },
     ];
 
@@ -973,7 +1051,8 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
         let mm = catalog.models.iter().find(|m| m.id == "minimax-h3")
             .ok_or_else(|| "MiniMax H3 model definition not found".to_string())?;
 
-        let proto = mm.quants.iter().find(|q| q.quant_id == "fl2va_pruned_w6a8" || q.quant_id == "fl2va_pruned_int8_convrot")
+        let proto = mm.quants.iter().find(|q| q.quant_id == "fl2va_pruned_int8_convrot")
+            .or_else(|| mm.quants.iter().find(|q| q.quant_id == "fl2va_pruned_w6a8"))
             .cloned().ok_or_else(|| "MiniMax fast draft quant not found".to_string())?;
 
         let quality = if specs.gpu_vram_gb >= 30.0 {
@@ -983,8 +1062,12 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
             proto.clone()
         };
 
+        let companions: Vec<ModelQuant> = mm.quants.iter()
+            .filter(|q| q.recommended_for.as_deref() == Some("companion"))
+            .cloned().collect();
+
         let explanation = format!(
-            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Paired MiniMax H3 Pruned INT8 ({:.1} GB) for fast scene blocking and Unpruned INT8 ConvRot ({:.1} GB) for studio cinema takes.",
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Paired MiniMax H3 Pruned INT8 ({:.1} GB) for fast scene blocking and Unpruned INT8 ConvRot ({:.1} GB) for studio cinema takes (+ VAE & Qwen3-VL companions).",
             specs.gpu_name, specs.gpu_vram_gb, proto.size_gb, quality.size_gb
         );
 
@@ -992,7 +1075,7 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
             family: "minimax-h3".to_string(),
             fast_prototyping_quant: proto,
             studio_quality_quant: quality,
-            companion_files: vec![],
+            companion_files: companions,
             explanation,
         })
     } else if lower_family.contains("fastvideo") {

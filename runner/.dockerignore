@@ -1,0 +1,6 @@
+src-tauri/target/
+ui/
+.git/
+*.exe
+*.pdb
+*.log

@@ -383,17 +383,20 @@ export class RtiDatabase {
     };
   }
 
-  private mapRunnerRow(row: Record<string, unknown>): RunnerRecord {
+  private mapRunnerRow(row: Record<string, unknown>, nowSec = this.nowEpochSeconds()): RunnerRecord {
+    const rawStatus = String(row.status);
+    const lastSeenAt = Number(row.last_seen_at);
+    const effectiveStatus = rawStatus === 'online' && nowSec - lastSeenAt > 120 ? 'offline' : rawStatus;
     return {
       id: String(row.id),
       tenant_id: String(row.tenant_id),
       firebase_uid: String(row.firebase_uid),
       name: String(row.name),
-      status: String(row.status),
+      status: effectiveStatus,
       capabilities: JSON.parse(String(row.capabilities_json || '{}')),
       inventory: JSON.parse(String(row.inventory_json || '[]')),
       auto_unload_models: Boolean(row.auto_unload_models),
-      last_seen_at: Number(row.last_seen_at),
+      last_seen_at: lastSeenAt,
       created_at: Number(row.created_at),
       updated_at: Number(row.updated_at)
     };

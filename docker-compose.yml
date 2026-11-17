@@ -17,10 +17,12 @@ services:
       RTI_SAMPLE_OUTPUT_DIR: "/app/sample_output"
       RTI_ENCLAVE_DIR: "/data/enclave"
       RTI_STITCHED_DIR: "/data/stitched"
+      RTI_LOCAL_MODELS_DIR: "/app/models"
       RTI_ALLOW_TEST_AUTH: "true"
     volumes:
       - rti-sqlite-data:/data
       - ./sample_output:/app/sample_output
+      - ./models:/app/models:ro
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/healthz"]
       interval: 5s

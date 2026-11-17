@@ -93,9 +93,13 @@ fn walk(value: &Value, depth: usize) -> Result<(), String> {
     match value {
         Value::Object(map) => {
             for (key, child) in map {
-                if FORBIDDEN_KEYS
-                    .iter()
-                    .any(|forbidden| key.to_ascii_lowercase().contains(forbidden))
+                let lower = key.to_ascii_lowercase();
+                let is_safe_id_ref =
+                    matches!(lower.as_str(), "asset_id" | "model_id") && child.is_string();
+                if !is_safe_id_ref
+                    && FORBIDDEN_KEYS
+                        .iter()
+                        .any(|forbidden| lower.contains(forbidden))
                 {
                     return Err(format!(
                         "metadata key '{key}' is not control-plane metadata"
@@ -137,6 +141,22 @@ mod tests {
             client_message_id: "m-1".into(),
             kind: "runner.received".into(),
             payload: serde_json::json!({"job_id": "j-1", "state": "received"}),
+        };
+        assert!(validate_runner_message(&request).is_ok());
+    }
+
+    #[test]
+    fn accepts_job_complete_with_asset_id_and_model_id() {
+        let request = RunnerMessageRequest {
+            client_message_id: "done-j-1".into(),
+            kind: "job_complete".into(),
+            payload: serde_json::json!({
+                "job_id": "j-1",
+                "take_id": "t-1",
+                "asset_id": "minimax_h3_1234.mp4",
+                "model_id": "minimax-h3-fl2va-int8.safetensors",
+                "status": "completed"
+            }),
         };
         assert!(validate_runner_message(&request).is_ok());
     }

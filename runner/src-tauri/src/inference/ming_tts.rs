@@ -2616,9 +2616,14 @@ impl Ming3TtsPipeline {
         // Load optional companion `campplus.safetensors` speaker embedding extractor if present
         let mut campplus_path = manifest.directory.join("campplus.safetensors");
         if !campplus_path.exists() && config.num_hidden_layers >= 24 {
+            let env_fallback = crate::model_store::ModelStore::default_dir()
+                .join("ming-3.0-tts-0.5b")
+                .join("campplus.safetensors");
             let repo_fallback =
                 std::path::PathBuf::from(r"C:\repos\rti\models\ming-3.0-tts-0.5b\campplus.safetensors");
-            if repo_fallback.exists() {
+            if env_fallback.exists() {
+                campplus_path = env_fallback;
+            } else if repo_fallback.exists() {
                 campplus_path = repo_fallback;
             } else if let Ok(enclave_dir) = crate::enclave::get_enclave_dir() {
                 let enclave_fallback =

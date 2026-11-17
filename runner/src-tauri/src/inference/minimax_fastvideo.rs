@@ -385,6 +385,8 @@ impl MiniMaxFastVideoPipeline {
 
         // Search candidate model directories for FastH3 safetensors weights
         let models_candidates = [
+            crate::model_store::ModelStore::default_dir().join("minimax-h3-fastvideo"),
+            crate::model_store::ModelStore::default_dir().join("minimax-h3"),
             std::path::PathBuf::from(r"C:\repos\rti\models\minimax-h3-fastvideo"),
             std::path::PathBuf::from(r"C:\repos\rti\models\minimax-h3"),
             self.manifest.directory.join("minimax-h3-fastvideo"),
@@ -407,97 +409,24 @@ impl MiniMaxFastVideoPipeline {
             )
         })?;
 
-        // Validate optional first_frame path containment before execution
-        let mut resolved_first_frame: Option<PathBuf> = None;
-        if let Some(ref path_str) = req.first_frame {
-            let cleaned = path_str.trim().strip_prefix("/assets/").unwrap_or(path_str.trim());
-            let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
-            let resolved = crate::enclave::resolve_safe_path(output_dir, cleaned)
-                .or_else(|_| crate::enclave::resolve_safe_path(&enclave_root, cleaned))
-                .ok()
-                .or_else(|| {
-                    let direct = PathBuf::from(path_str);
-                    if let (Ok(canon_file), Ok(canon_out)) = (direct.canonicalize(), output_dir.canonicalize()) {
-                        if canon_file.starts_with(&canon_out) {
-                            return Some(canon_file);
-                        }
-                    }
-                    if let (Ok(canon_file), Ok(canon_enc)) = (direct.canonicalize(), enclave_root.canonicalize()) {
-                        if canon_file.starts_with(&canon_enc) {
-                            return Some(canon_file);
-                        }
-                    }
-                    None
-                })
-                .ok_or_else(|| {
-                    InferenceError::Config("Disallowed or outside-enclave first_frame path".into())
-                })?;
+        // Validate and resolve authorized media inputs via shared inference helper
+        let resolved_first_frame: Option<PathBuf> = if let Some(ref path_str) = req.first_frame {
+            let resolved = crate::inference::resolve_authorized_media_path(path_str, output_dir)?;
             let _ = Self::extract_first_frame_rgb(&resolved, width, height)?;
-            resolved_first_frame = Some(resolved);
-        }
-
-        // Validate and resolve reference image frames for visual consistency
-        let mut resolved_ref_images: Vec<PathBuf> = Vec::new();
-        for ref_str in &req.reference_frames {
-            let cleaned = ref_str.trim().strip_prefix("/assets/").unwrap_or(ref_str.trim());
-            let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
-            let safe_ref = crate::enclave::resolve_safe_path(output_dir, cleaned)
-                .or_else(|_| crate::enclave::resolve_safe_path(&enclave_root, cleaned))
-                .ok()
-                .or_else(|| {
-                    let direct = PathBuf::from(ref_str);
-                    if let (Ok(canon_file), Ok(canon_out)) = (direct.canonicalize(), output_dir.canonicalize()) {
-                        if canon_file.starts_with(&canon_out) {
-                            return Some(canon_file);
-                        }
-                    }
-                    if let (Ok(canon_file), Ok(canon_enc)) = (direct.canonicalize(), enclave_root.canonicalize()) {
-                        if canon_file.starts_with(&canon_enc) {
-                            return Some(canon_file);
-                        }
-                    }
-                    None
-                });
-            if let Some(path) = safe_ref {
-                if path.is_file() {
-                    println!("[FastVideo FastH3] Resolved visual reference frame: {:?}", path);
-                    resolved_ref_images.push(path);
-                }
-            }
-        }
-
-        // Validate and resolve reference audio for native frame-accurate lip sync
-        let mut resolved_ref_audio: Option<std::path::PathBuf> = None;
-        if let Some(ref ref_path_str) = req.reference_audio {
-            let cleaned = ref_path_str
-                .trim()
-                .strip_prefix("/assets/")
-                .unwrap_or(ref_path_str.trim());
-            let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
-            let safe_ref = crate::enclave::resolve_safe_path(output_dir, cleaned)
-                .or_else(|_| crate::enclave::resolve_safe_path(&enclave_root, cleaned))
-                .ok()
-                .or_else(|| {
-                    let direct = std::path::PathBuf::from(ref_path_str);
-                    if let (Ok(canon_file), Ok(canon_out)) = (direct.canonicalize(), output_dir.canonicalize()) {
-                        if canon_file.starts_with(&canon_out) {
-                            return Some(canon_file);
-                        }
-                    }
-                    if let (Ok(canon_file), Ok(canon_enc)) = (direct.canonicalize(), enclave_root.canonicalize()) {
-                        if canon_file.starts_with(&canon_enc) {
-                            return Some(canon_file);
-                        }
-                    }
-                    None
-                });
-            if let Some(path) = safe_ref {
-                if path.is_file() {
-                    println!("[FastVideo FastH3] Resolved reference speech audio for lip sync: {:?}", path);
-                    resolved_ref_audio = Some(path);
-                }
-            }
-        }
+            Some(resolved)
+        } else {
+            None
+        };
+        let resolved_ref_images =
+            crate::inference::resolve_authorized_media_list(&req.reference_frames, output_dir);
+        let resolved_ref_audio = req
+            .reference_audio
+            .as_deref()
+            .and_then(|s| crate::inference::resolve_authorized_media_path(s, output_dir).ok());
+        let resolved_ref_audio_tail = req
+            .reference_audio_tail
+            .as_deref()
+            .and_then(|s| crate::inference::resolve_authorized_media_path(s, output_dir).ok());
 
         let has_distilled_checkpoint = m_dir
             .join("fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors")
@@ -513,7 +442,7 @@ impl MiniMaxFastVideoPipeline {
         println!("[FastVideo FastH3] Executing Inference Pipeline on RTX 5090 (distilled_ckpt={})...", has_distilled_checkpoint);
         let cb_ref = req.progress_callback.as_ref().map(|f| &**f as &dyn Fn(ProgressUpdate));
 
-        crate::inference::minimax_pipeline::generate_minimax_h3_video_chained_with_options(
+        crate::inference::minimax_pipeline::generate_minimax_h3_video_with_options(
             &req.prompt,
             m_dir,
             &output_path,
@@ -523,11 +452,18 @@ impl MiniMaxFastVideoPipeline {
             duration,
             enable_audio,
             0, // CUDA device 0
-            custom_sigmas,
-            cb_ref,
-            resolved_ref_audio.as_deref(),
-            Some(&resolved_ref_images),
-            resolved_first_frame.as_deref(),
+            crate::inference::minimax_pipeline::MiniMaxChainedOptions {
+                custom_sigmas,
+                on_progress: cb_ref,
+                reference_audio_path: resolved_ref_audio.as_deref(),
+                reference_audio_tail_path: resolved_ref_audio_tail.as_deref(),
+                reference_image_paths: Some(&resolved_ref_images),
+                first_frame_path: resolved_first_frame.as_deref(),
+                seed: req.seed,
+                continuation: req.continuation,
+                enable_scene_cuts: req.enable_scene_cuts.unwrap_or(false),
+                camera_movement: req.camera_movement.as_deref(),
+            },
         )
         .map_err(InferenceError::Candle)?;
 
@@ -537,13 +473,18 @@ impl MiniMaxFastVideoPipeline {
             ));
         }
 
-        println!("[FastVideo FastH3] Generation succeeded! Output: {:?}", output_path);
+        let measured_duration = crate::inference::probe_media_duration_secs(&output_path)
+            .unwrap_or(duration);
+        println!(
+            "[FastVideo FastH3] Generation succeeded ({:.2}s)! Output: {:?}",
+            measured_duration, output_path
+        );
         Ok(GenerationResult {
             model_id: "minimax-h3-fastvideo".to_string(),
             asset_filename: filename,
             width,
             height,
-            duration_seconds: duration,
+            duration_seconds: measured_duration,
             format: "video/mp4".to_string(),
             prompt: req.prompt.clone(),
         })

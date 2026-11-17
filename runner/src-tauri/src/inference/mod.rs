@@ -91,12 +91,115 @@ pub struct GenerationRequest {
     /// Optional reference audio path for audio-conditioned video generation / lip-sync
     #[serde(default)]
     pub reference_audio: Option<String>,
+    /// Optional camera movement / framing preset (e.g. "static", "pan_right", "pan_left", "zoom_in", "tracking")
+    #[serde(default)]
+    pub camera_movement: Option<String>,
+    /// Optional trailing audio clip from previous take for continuous cross-take audio anchoring
+    #[serde(default)]
+    pub reference_audio_tail: Option<String>,
+    /// Optional flag allowing internal multi-act camera cuts inside one take (default false)
+    #[serde(default)]
+    pub enable_scene_cuts: Option<bool>,
     /// Whether lip-sync visual conditioning is enabled
     #[serde(default)]
     pub lip_sync: Option<bool>,
     /// Optional progress callback (reporting progress %, current step, chunk, and stage)
     #[serde(skip)]
     pub progress_callback: Option<ProgressCallback>,
+}
+
+/// Resolves and canonicalizes a caller-supplied media asset reference (`asset_id`,
+/// `/assets/<id>`, or a file already stored inside `output_dir` or `enclave_dir`).
+pub fn resolve_authorized_media_path(
+    raw: &str,
+    output_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, InferenceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(InferenceError::Config("Empty media asset reference".into()));
+    }
+    let cleaned = trimmed.strip_prefix("/assets/").unwrap_or(trimmed);
+    let enclave_root =
+        crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
+
+    if let Ok(p) = crate::enclave::resolve_safe_path(output_dir, cleaned) {
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    if let Ok(p) = crate::enclave::resolve_safe_path(&enclave_root, cleaned) {
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+
+    let direct = std::path::PathBuf::from(trimmed);
+    if direct.is_file() {
+        let fname = direct.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !crate::enclave::is_allowed_media_file(fname) {
+            return Err(InferenceError::Config(
+                "Disallowed media file extension".into(),
+            ));
+        }
+        let canon_file = direct.canonicalize().map_err(InferenceError::Io)?;
+        if let Ok(canon_out) = output_dir.canonicalize() {
+            if canon_file.starts_with(&canon_out) {
+                return Ok(canon_file);
+            }
+        }
+        if let Ok(canon_enc) = enclave_root.canonicalize() {
+            if canon_file.starts_with(&canon_enc) {
+                return Ok(canon_file);
+            }
+        }
+    }
+
+    Err(InferenceError::Config(format!(
+        "Disallowed or missing media path outside enclave: {}",
+        cleaned
+    )))
+}
+
+/// Resolves an array of optional reference asset paths, skipping only invalid/non-existent entries
+/// while keeping canonicalized containment enforcement.
+pub fn resolve_authorized_media_list(
+    raw_items: &[String],
+    output_dir: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    raw_items
+        .iter()
+        .filter_map(|item| resolve_authorized_media_path(item, output_dir).ok())
+        .collect()
+}
+
+/// Probes actual media duration in seconds via `ffprobe`, falling back gracefully if unavailable.
+pub fn probe_media_duration_secs(media_path: &std::path::Path) -> Option<f64> {
+    let ffprobe_bin = if std::path::Path::new(r"C:\bin\ffprobe.exe").exists() {
+        r"C:\bin\ffprobe.exe"
+    } else {
+        "ffprobe"
+    };
+    let out = std::process::Command::new(ffprobe_bin)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            media_path.to_str()?,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok()?;
+    if val.is_finite() && val > 0.0 {
+        Some(val)
+    } else {
+        None
+    }
 }
 
 /// Detailed inference progress update carrying step, chunk, and stage metrics.
@@ -283,4 +386,33 @@ pub trait ModelEngine: Send + Sync {
 
     /// Executes inference with unified inputs/outputs
     fn execute(&self, input: &InferenceInput) -> Result<InferenceOutput, InferenceError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_authorized_media_path_security_bounds() {
+        let tmp = std::env::temp_dir().join(format!("rti_media_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let valid_png = tmp.join("sample_frame.png");
+        let valid_wav = tmp.join("sample_tail.wav");
+        let bad_exe = tmp.join("payload.exe");
+        let bad_pt = tmp.join("legacy.pt");
+        std::fs::write(&valid_png, b"png").unwrap();
+        std::fs::write(&valid_wav, b"wav").unwrap();
+        std::fs::write(&bad_exe, b"exe").unwrap();
+        std::fs::write(&bad_pt, b"pt").unwrap();
+
+        assert!(resolve_authorized_media_path("sample_frame.png", &tmp).is_ok());
+        assert!(resolve_authorized_media_path("/assets/sample_tail.wav", &tmp).is_ok());
+        assert!(resolve_authorized_media_path("../sample_frame.png", &tmp).is_err());
+        assert!(resolve_authorized_media_path("..\\sample_frame.png", &tmp).is_err());
+        assert!(resolve_authorized_media_path("payload.exe", &tmp).is_err());
+        assert!(resolve_authorized_media_path("legacy.pt", &tmp).is_err());
+        assert!(resolve_authorized_media_path(r"C:\Windows\System32\cmd.exe", &tmp).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -517,117 +517,46 @@ impl MiniMaxH3Pipeline {
             u64::from_le_bytes(digest[0..8].try_into().unwrap_or([0x42; 8]))
         };
 
-        // Attempt execution via RTI MiniMax H3 Real Neural Inference Engine on RTX 5090
+        // Attempt execution via RTI MiniMax H3 Real Neural Inference Engine on CUDA
         let models_candidates = [
+            crate::model_store::ModelStore::default_dir().join("minimax-h3"),
             std::path::PathBuf::from(r"c:\repos\rti\models\minimax-h3"),
             output_dir.join("models").join("minimax-h3"),
             self.manifest.directory.join("models").join("minimax-h3"),
             self.manifest.directory.clone(),
         ];
         let found_models_dir = models_candidates.iter().find(|d| {
-            d.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors").exists()
+            (d.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors").exists()
+                || d.join("minimax_h3_ref2va_pruned_int8_convrot.safetensors").exists())
                 && d.join("minimax_h3_video_vae_int8_convrot.safetensors").exists()
                 && d.join("qwen3vl_32b_minimax_h3_int8_convrot.safetensors").exists()
         });
 
-        // Validate optional first_frame path containment before execution
-        let mut resolved_first_frame: Option<std::path::PathBuf> = None;
-        if let Some(ref path_str) = req.first_frame {
-            let cleaned = path_str.trim().strip_prefix("/assets/").unwrap_or(path_str.trim());
-            let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
-            let resolved = crate::enclave::resolve_safe_path(output_dir, cleaned)
-                .or_else(|_| crate::enclave::resolve_safe_path(&enclave_root, cleaned))
-                .ok()
-                .or_else(|| {
-                    let direct = std::path::PathBuf::from(path_str);
-                    if let (Ok(canon_file), Ok(canon_out)) = (direct.canonicalize(), output_dir.canonicalize()) {
-                        if canon_file.starts_with(&canon_out) {
-                            return Some(canon_file);
-                        }
-                    }
-                    if let (Ok(canon_file), Ok(canon_enc)) = (direct.canonicalize(), enclave_root.canonicalize()) {
-                        if canon_file.starts_with(&canon_enc) {
-                            return Some(canon_file);
-                        }
-                    }
-                    None
-                });
-            if let Some(r) = resolved {
-                if r.is_file() {
-                    resolved_first_frame = Some(r);
-                }
-            }
-        }
-
-        // Validate and resolve reference image frames for visual consistency
-        let mut resolved_ref_images: Vec<std::path::PathBuf> = Vec::new();
-        for ref_str in &req.reference_frames {
-            let cleaned = ref_str.trim().strip_prefix("/assets/").unwrap_or(ref_str.trim());
-            let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
-            let safe_ref = crate::enclave::resolve_safe_path(output_dir, cleaned)
-                .or_else(|_| crate::enclave::resolve_safe_path(&enclave_root, cleaned))
-                .ok()
-                .or_else(|| {
-                    let direct = std::path::PathBuf::from(ref_str);
-                    if let (Ok(canon_file), Ok(canon_out)) = (direct.canonicalize(), output_dir.canonicalize()) {
-                        if canon_file.starts_with(&canon_out) {
-                            return Some(canon_file);
-                        }
-                    }
-                    if let (Ok(canon_file), Ok(canon_enc)) = (direct.canonicalize(), enclave_root.canonicalize()) {
-                        if canon_file.starts_with(&canon_enc) {
-                            return Some(canon_file);
-                        }
-                    }
-                    None
-                });
-            if let Some(path) = safe_ref {
-                if path.is_file() {
-                    println!("[MiniMax H3] Resolved visual reference frame: {:?}", path);
-                    resolved_ref_images.push(path);
-                }
-            }
-        }
+        // Resolve and authorize optional first_frame, reference_frames, reference_audio, and audio tail
+        let resolved_first_frame = req
+            .first_frame
+            .as_deref()
+            .and_then(|s| crate::inference::resolve_authorized_media_path(s, output_dir).ok());
+        let resolved_ref_images =
+            crate::inference::resolve_authorized_media_list(&req.reference_frames, output_dir);
+        let resolved_ref_audio = req
+            .reference_audio
+            .as_deref()
+            .and_then(|s| crate::inference::resolve_authorized_media_path(s, output_dir).ok());
+        let resolved_ref_audio_tail = req
+            .reference_audio_tail
+            .as_deref()
+            .and_then(|s| crate::inference::resolve_authorized_media_path(s, output_dir).ok());
 
         if let Some(m_dir) = found_models_dir {
-            let engine_steps = req.steps.unwrap_or(20).max(20);
-            let target_duration = req.duration.unwrap_or(1.4);
+            let engine_steps = req.steps.unwrap_or(20).clamp(4, 50);
+            let target_duration = req.duration.unwrap_or(5.0);
             let enable_audio = req.audio.unwrap_or(true);
             let target_w = req.width.unwrap_or(960).clamp(192, 1920);
             let target_h = req.height.unwrap_or(544).clamp(192, 1920);
             let cb_ref = req.progress_callback.as_ref().map(|f| &**f as &dyn Fn(crate::inference::ProgressUpdate));
-            let mut resolved_ref_audio: Option<std::path::PathBuf> = None;
-            if let Some(ref ref_path_str) = req.reference_audio {
-                let cleaned = ref_path_str
-                    .trim()
-                    .strip_prefix("/assets/")
-                    .unwrap_or(ref_path_str.trim());
-                let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
-                let safe_ref = crate::enclave::resolve_safe_path(output_dir, cleaned)
-                    .or_else(|_| crate::enclave::resolve_safe_path(&enclave_root, cleaned))
-                    .ok()
-                    .or_else(|| {
-                        let direct = std::path::PathBuf::from(ref_path_str);
-                        if let (Ok(canon_file), Ok(canon_out)) = (direct.canonicalize(), output_dir.canonicalize()) {
-                            if canon_file.starts_with(&canon_out) {
-                                return Some(canon_file);
-                            }
-                        }
-                        if let (Ok(canon_file), Ok(canon_enc)) = (direct.canonicalize(), enclave_root.canonicalize()) {
-                            if canon_file.starts_with(&canon_enc) {
-                                return Some(canon_file);
-                            }
-                        }
-                        None
-                    });
-                if let Some(path) = safe_ref {
-                    if path.is_file() {
-                        resolved_ref_audio = Some(path);
-                    }
-                }
-            }
 
-            match crate::inference::minimax_pipeline::generate_minimax_h3_video_chained_with_options(
+            match crate::inference::minimax_pipeline::generate_minimax_h3_video_with_options(
                 &req.prompt,
                 m_dir,
                 &output_path,
@@ -637,25 +566,35 @@ impl MiniMaxH3Pipeline {
                 target_duration,
                 enable_audio,
                 0,
-                None,
-                cb_ref,
-                resolved_ref_audio.as_deref(),
-                Some(&resolved_ref_images),
-                resolved_first_frame.as_deref(),
+                crate::inference::minimax_pipeline::MiniMaxChainedOptions {
+                    custom_sigmas: None,
+                    on_progress: cb_ref,
+                    reference_audio_path: resolved_ref_audio.as_deref(),
+                    reference_audio_tail_path: resolved_ref_audio_tail.as_deref(),
+                    reference_image_paths: Some(&resolved_ref_images),
+                    first_frame_path: resolved_first_frame.as_deref(),
+                    seed: req.seed,
+                    continuation: req.continuation,
+                    enable_scene_cuts: req.enable_scene_cuts.unwrap_or(false),
+                    camera_movement: req.camera_movement.as_deref(),
+                },
             ) {
                 Ok(_) if output_path.exists() => {
+                    let measured_duration = crate::inference::probe_media_duration_secs(&output_path)
+                        .unwrap_or(target_duration);
                     return Ok(GenerationResult {
                         model_id: "minimax-h3".to_string(),
                         asset_filename: filename,
                         width: target_w,
                         height: target_h,
-                        duration_seconds: target_duration,
+                        duration_seconds: measured_duration,
                         format: "video/mp4".to_string(),
                         prompt: req.prompt.clone(),
                     });
                 }
                 Err(e) => {
                     eprintln!("[MiniMaxH3Engine] Pure Rust pipeline generation error: {:?}", e);
+                    return Err(InferenceError::Candle(e));
                 }
                 _ => {}
             }

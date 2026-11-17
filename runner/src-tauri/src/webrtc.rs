@@ -1254,9 +1254,8 @@ pub struct SignalMessage {
     pub from_peer: Option<String>,
 }
 
-#[cfg(feature = "desktop")]
 pub async fn start_signaling_loop(
-    app: tauri::AppHandle,
+    app: Option<crate::LogAppHandle>,
     backend_url: url::Url,
     token_provider: Arc<dyn crate::auth::TokenProvider>,
     tenant_id: String,
@@ -1286,7 +1285,7 @@ pub async fn start_signaling_loop(
             Ok(Ok(t)) => t,
             Ok(Err(e)) => {
                 crate::append_log(
-                    Some(&app),
+                    app.as_ref(),
                     &format!(
                         "[Signaling] Failed to acquire auth token for ticket: {}. Retrying in 2s...",
                         e
@@ -1300,7 +1299,7 @@ pub async fn start_signaling_loop(
             }
             Err(_) => {
                 crate::append_log(
-                    Some(&app),
+                    app.as_ref(),
                     "[Signaling] Token acquisition timed out after 10s. Retrying in 2s...",
                 );
                 tokio::select! {
@@ -1327,7 +1326,7 @@ pub async fn start_signaling_loop(
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 crate::append_log(
-                    Some(&app),
+                    app.as_ref(),
                     &format!(
                         "[Signaling] Failed to request signal ticket: {}. Retrying in 2s...",
                         e
@@ -1341,7 +1340,7 @@ pub async fn start_signaling_loop(
             }
             Err(_) => {
                 crate::append_log(
-                    Some(&app),
+                    app.as_ref(),
                     "[Signaling] Signal ticket request timed out after 10s. Retrying in 2s...",
                 );
                 tokio::select! {
@@ -1355,7 +1354,7 @@ pub async fn start_signaling_loop(
         if !ticket_resp.status().is_success() {
             let status = ticket_resp.status();
             crate::append_log(
-                Some(&app),
+                app.as_ref(),
                 &format!(
                     "[Signaling] Signal ticket request failed: {}. Retrying in 2s...",
                     status
@@ -1376,7 +1375,7 @@ pub async fn start_signaling_loop(
             Ok(b) => b,
             Err(e) => {
                 crate::append_log(
-                    Some(&app),
+                    app.as_ref(),
                     &format!("[Signaling] Failed to parse ticket response: {}", e),
                 );
                 tokio::select! {
@@ -1398,7 +1397,7 @@ pub async fn start_signaling_loop(
         let url_str = ws_url.to_string();
 
         crate::append_log(
-            Some(&app),
+            app.as_ref(),
             &format!(
                 "[Signaling] Connecting to signaling server: {}://{}{}?ticket=[REDACTED]",
                 ws_url.scheme(),
@@ -1408,12 +1407,12 @@ pub async fn start_signaling_loop(
         );
         let ws_stream = match tokio::time::timeout(std::time::Duration::from_secs(10), connect_async(&url_str)).await {
             Ok(Ok((s, _))) => {
-                crate::append_log(Some(&app), "[Signaling] WebSocket connected successfully");
+                crate::append_log(app.as_ref(), "[Signaling] WebSocket connected successfully");
                 s
             }
             Ok(Err(e)) => {
                 crate::append_log(
-                    Some(&app),
+                    app.as_ref(),
                     &format!("[Signaling] WebSocket connect failed: {}. Retrying in 2s...", e),
                 );
                 tokio::select! {
@@ -1424,7 +1423,7 @@ pub async fn start_signaling_loop(
             }
             Err(_) => {
                 crate::append_log(
-                    Some(&app),
+                    app.as_ref(),
                     "[Signaling] WebSocket connect timed out after 10s. Retrying in 2s...",
                 );
                 tokio::select! {
@@ -1438,7 +1437,15 @@ pub async fn start_signaling_loop(
         let (mut ws_write, mut ws_read) = ws_stream.split();
         let (tx, mut rx) = mpsc::channel::<Message>(32);
         let peers: Arc<Mutex<HashMap<String, Arc<RTCPeerConnection>>>> = Arc::new(Mutex::new(HashMap::new()));
-        let assets_dir = crate::enclave::get_assets_dir(&app).unwrap_or_else(|_| std::env::temp_dir().join("rti_assets"));
+        #[cfg(feature = "desktop")]
+        let assets_dir = app
+            .as_ref()
+            .and_then(|handle| crate::enclave::get_assets_dir(handle).ok())
+            .or_else(|| crate::enclave::get_enclave_dir().ok())
+            .unwrap_or_else(|| std::env::temp_dir().join("rti_assets"));
+        #[cfg(not(feature = "desktop"))]
+        let assets_dir = crate::enclave::get_enclave_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("rti_assets"));
 
         let write_task = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
@@ -1451,24 +1458,24 @@ pub async fn start_signaling_loop(
         while !cancel.cancelled() {
             tokio::select! {
                 _ = cancel.wait_for_cancellation() => {
-                    crate::append_log(Some(&app), "[Signaling] Cancellation triggered, closing signaling connection.");
+                    crate::append_log(app.as_ref(), "[Signaling] Cancellation triggered, closing signaling connection.");
                     break;
                 }
                 next_msg = ws_read.next() => {
                     let msg = match next_msg {
                         Some(m) => m,
                         None => {
-                            crate::append_log(Some(&app), "[Signaling] WebSocket stream ended");
+                            crate::append_log(app.as_ref(), "[Signaling] WebSocket stream ended");
                             break;
                         }
                     };
                     match msg {
                         Ok(Message::Text(text)) => {
                             if let Ok(signal) = serde_json::from_str::<SignalMessage>(&text) {
-                                crate::append_log(Some(&app), &format!("[Signaling] Received WS message: type={}", signal.msg_type));
+                                crate::append_log(app.as_ref(), &format!("[Signaling] Received WS message: type={}", signal.msg_type));
                                 // Handle server control message directly without requiring from_peer
                                 if signal.msg_type == "runner_deleted" {
-                                    crate::append_log(Some(&app), "[Signaling] Runner was deleted from the control plane. Cancelling loops...");
+                                    crate::append_log(app.as_ref(), "[Signaling] Runner was deleted from the control plane. Cancelling loops...");
                                     cancel.cancel();
                                     break;
                                 }
@@ -1481,22 +1488,22 @@ pub async fn start_signaling_loop(
                                 if signal.msg_type == "offer" {
                                     // Gate incoming offers strictly to the authenticated owner UID
                                     if from_peer != owner_uid {
-                                        crate::append_log(Some(&app), &format!("[WebRTC] Rejecting offer from unauthorized peer: {} (expected: {})", from_peer, owner_uid));
+                                        crate::append_log(app.as_ref(), &format!("[WebRTC] Rejecting offer from unauthorized peer: {} (expected: {})", from_peer, owner_uid));
                                         continue;
                                     }
 
-                                    crate::append_log(Some(&app), &format!("[WebRTC] Processing authorized offer from peer: {}", from_peer));
+                                    crate::append_log(app.as_ref(), &format!("[WebRTC] Processing authorized offer from peer: {}", from_peer));
                                     let offer: RTCSessionDescription = match serde_json::from_value(signal.payload) {
                                         Ok(o) => o,
                                         Err(e) => {
-                                            crate::append_log(Some(&app), &format!("[WebRTC] Failed to parse offer: {}", e));
+                                            crate::append_log(app.as_ref(), &format!("[WebRTC] Failed to parse offer: {}", e));
                                             continue;
                                         }
                                     };
                                     let transport = match WebRtcTransport::new().await {
                                         Ok(t) => t,
                                         Err(e) => {
-                                            crate::append_log(Some(&app), &format!("[WebRTC] Failed to create WebRtcTransport: {}", e));
+                                            crate::append_log(app.as_ref(), &format!("[WebRTC] Failed to create WebRtcTransport: {}", e));
                                             continue;
                                         }
                                     };
@@ -1505,7 +1512,7 @@ pub async fn start_signaling_loop(
                                     {
                                         let mut lock = peers.lock().await;
                                         if let Some(old_pc) = lock.remove(&from_peer) {
-                                            crate::append_log(Some(&app), &format!("[WebRTC] Closing previous connection for {}", from_peer));
+                                            crate::append_log(app.as_ref(), &format!("[WebRTC] Closing previous connection for {}", from_peer));
                                             let _ = old_pc.close().await;
                                         }
                                         lock.insert(from_peer.clone(), transport.connection.clone());
@@ -1521,7 +1528,7 @@ pub async fn start_signaling_loop(
                                         Box::pin(async move {
                                             if let Some(candidate) = c {
                                                 if let Ok(json) = candidate.to_json() {
-                                                    crate::append_log(Some(&app), &format!("[WebRTC] Generated ICE candidate for {}", to_peer));
+                                                    crate::append_log(app.as_ref(), &format!("[WebRTC] Generated ICE candidate for {}", to_peer));
                                                     let msg = SignalMessage {
                                                         from_peer: None,
                                                         target_peer: to_peer,
@@ -1543,7 +1550,7 @@ pub async fn start_signaling_loop(
                                         let current_count = active_channels.load(std::sync::atomic::Ordering::SeqCst);
                                         if current_count >= MAX_CHANNELS_PER_PEER {
                                             crate::append_log(
-                                                Some(&app),
+                                                app.as_ref(),
                                                 &format!(
                                                     "[WebRTC] Rejecting extra DataChannel: limit of {} channels reached",
                                                     MAX_CHANNELS_PER_PEER
@@ -1577,7 +1584,7 @@ pub async fn start_signaling_loop(
                                                         if let Some(h) = weak_handler.upgrade() {
                                                             let mut guard = h.lock().await;
                                                             if guard.check_and_clean_idle_upload() {
-                                                                crate::append_log(Some(&watcher_app), "[WebRTC DC] Cleaned up idle upload via periodic watcher");
+                                                                crate::append_log(watcher_app.as_ref(), "[WebRTC DC] Cleaned up idle upload via periodic watcher");
                                                             }
                                                         } else {
                                                             break;
@@ -1587,7 +1594,7 @@ pub async fn start_signaling_loop(
                                             }
                                         });
 
-                                        crate::append_log(Some(&app), "[WebRTC] Remote peer opened DataChannel");
+                                        crate::append_log(app.as_ref(), "[WebRTC] Remote peer opened DataChannel");
 
                                         // Attach on_close and on_error callbacks to clean up active upload and decrement channel counter
                                         let channel_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1645,7 +1652,7 @@ pub async fn start_signaling_loop(
 
                                                     if msg.is_string {
                                                         if msg.data.len() > MAX_TEXT_SIZE {
-                                                            crate::append_log(Some(&app), "[WebRTC DC] Rejected oversized text frame");
+                                                            crate::append_log(app.as_ref(), "[WebRTC DC] Rejected oversized text frame");
                                                             let err = serde_json::json!({
                                                                 "action": "error",
                                                                 "message": "Text frame exceeds MAX_TEXT_SIZE"
@@ -1657,9 +1664,9 @@ pub async fn start_signaling_loop(
                                                         if let Ok(text) = String::from_utf8(msg.data.to_vec()) {
                                                             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
                                                                 if let Some(act) = parsed.get("action").and_then(|a| a.as_str()) {
-                                                                    crate::append_log(Some(&app), &format!("[WebRTC DC] Request action: {}", act));
+                                                                    crate::append_log(app.as_ref(), &format!("[WebRTC DC] Request action: {}", act));
                                                                 } else {
-                                                                    crate::append_log(Some(&app), "[WebRTC DC] Request with missing action");
+                                                                    crate::append_log(app.as_ref(), "[WebRTC DC] Request with missing action");
                                                                 }
                                                             }
                                                             let response = handler.lock().await.handle_text(&text);
@@ -1668,7 +1675,7 @@ pub async fn start_signaling_loop(
                                                                     let _ = d2.send_text(s).await;
                                                                 }
                                                                 HandlerResponse::StreamAsset { id, path } => {
-                                                                    crate::append_log(Some(&app), &format!("[WebRTC DC] Streaming asset: {}", id));
+                                                                    crate::append_log(app.as_ref(), &format!("[WebRTC DC] Streaming asset: {}", id));
                                                                     match tokio::fs::File::open(&path).await {
                                                                         Ok(mut file) => {
                                                                             use tokio::io::AsyncReadExt;
@@ -1680,17 +1687,17 @@ pub async fn start_signaling_loop(
 
                                                                             loop {
                                                                                 if cancel.cancelled() {
-                                                                                    crate::append_log(Some(&app), "[WebRTC DC] Stream cancelled by cancellation token");
+                                                                                    crate::append_log(app.as_ref(), "[WebRTC DC] Stream cancelled by cancellation token");
                                                                                     send_failed = true;
                                                                                     break;
                                                                                 }
                                                                                 if stream_start.elapsed() > total_stream_timeout {
-                                                                                    crate::append_log(Some(&app), "[WebRTC DC] Total stream timeout exceeded (120s)");
+                                                                                    crate::append_log(app.as_ref(), "[WebRTC DC] Total stream timeout exceeded (120s)");
                                                                                     send_failed = true;
                                                                                     break;
                                                                                 }
                                                                                 if d2.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
-                                                                                    crate::append_log(Some(&app), "[WebRTC DC] Data channel is no longer open");
+                                                                                    crate::append_log(app.as_ref(), "[WebRTC DC] Data channel is no longer open");
                                                                                     send_failed = true;
                                                                                     break;
                                                                                 }
@@ -1703,7 +1710,7 @@ pub async fn start_signaling_loop(
                                                                                         break;
                                                                                     }
                                                                                     if drain_start.elapsed() > max_drain_timeout {
-                                                                                        crate::append_log(Some(&app), "[WebRTC DC] Buffer drain timeout exceeded (5s)");
+                                                                                        crate::append_log(app.as_ref(), "[WebRTC DC] Buffer drain timeout exceeded (5s)");
                                                                                         drain_ok = false;
                                                                                         break;
                                                                                     }
@@ -1727,7 +1734,7 @@ pub async fn start_signaling_loop(
                                                                                         }
                                                                                     }
                                                                                     Err(e) => {
-                                                                                        crate::append_log(Some(&app), &format!("[WebRTC DC] Read error: {}", e));
+                                                                                        crate::append_log(app.as_ref(), &format!("[WebRTC DC] Read error: {}", e));
                                                                                         send_failed = true;
                                                                                         break;
                                                                                     }
@@ -1735,11 +1742,11 @@ pub async fn start_signaling_loop(
                                                                             }
                                                                             if !send_failed && d2.ready_state() == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
                                                                                 let _ = d2.send_text(serde_json::json!({"action": "asset_complete"}).to_string()).await;
-                                                                                crate::append_log(Some(&app), &format!("[WebRTC DC] Asset complete: {}", id));
+                                                                                crate::append_log(app.as_ref(), &format!("[WebRTC DC] Asset complete: {}", id));
                                                                             }
                                                                         }
                                                                         Err(e) => {
-                                                                            crate::append_log(Some(&app), &format!("[WebRTC DC] Failed to open asset {:?}: {}", path, e));
+                                                                            crate::append_log(app.as_ref(), &format!("[WebRTC DC] Failed to open asset {:?}: {}", path, e));
                                                                             let _ = d2.send_text(serde_json::json!({"action": "error", "message": format!("Failed to open asset: {}", e)}).to_string()).await;
                                                                         }
                                                                     }
@@ -1759,16 +1766,16 @@ pub async fn start_signaling_loop(
                                     }));
 
                                     if let Err(e) = transport.connection.set_remote_description(offer).await {
-                                        crate::append_log(Some(&app), &format!("[WebRTC] Failed to set remote description: {}", e));
+                                        crate::append_log(app.as_ref(), &format!("[WebRTC] Failed to set remote description: {}", e));
                                         continue;
                                     }
 
                                     match transport.connection.create_answer(None).await {
                                         Ok(answer) => {
                                             if let Err(e) = transport.connection.set_local_description(answer.clone()).await {
-                                                crate::append_log(Some(&app), &format!("[WebRTC] Failed to set local description: {}", e));
+                                                crate::append_log(app.as_ref(), &format!("[WebRTC] Failed to set local description: {}", e));
                                             } else if let Ok(payload) = serde_json::to_value(answer) {
-                                                crate::append_log(Some(&app), &format!("[WebRTC] Sending answer to {}", from_peer));
+                                                crate::append_log(app.as_ref(), &format!("[WebRTC] Sending answer to {}", from_peer));
                                                 let msg = SignalMessage {
                                                     from_peer: None,
                                                     target_peer: from_peer.clone(),
@@ -1781,11 +1788,11 @@ pub async fn start_signaling_loop(
                                             }
                                         }
                                         Err(e) => {
-                                            crate::append_log(Some(&app), &format!("[WebRTC] Failed to create answer: {}", e));
+                                            crate::append_log(app.as_ref(), &format!("[WebRTC] Failed to create answer: {}", e));
                                         }
                                     }
                                 } else if signal.msg_type == "ice" {
-                                    crate::append_log(Some(&app), &format!("[WebRTC] Received ICE candidate from {}", from_peer));
+                                    crate::append_log(app.as_ref(), &format!("[WebRTC] Received ICE candidate from {}", from_peer));
                                     if let Ok(candidate) = serde_json::from_value::<RTCIceCandidateInit>(signal.payload) {
                                         let lock = peers.lock().await;
                                         if let Some(pc) = lock.get(&from_peer) {
@@ -1796,7 +1803,7 @@ pub async fn start_signaling_loop(
                             }
                         }
                         Ok(Message::Close(_)) | Err(_) => {
-                            crate::append_log(Some(&app), "[Signaling] WebSocket closed/disconnected");
+                            crate::append_log(app.as_ref(), "[Signaling] WebSocket closed/disconnected");
                             break;
                         }
                         _ => {}
@@ -1811,7 +1818,7 @@ pub async fn start_signaling_loop(
         {
             let mut peers_lock = peers.lock().await;
             for (peer, pc) in peers_lock.drain() {
-                crate::append_log(Some(&app), &format!("[WebRTC] Disconnecting and closing RTCPeerConnection for {}", peer));
+                crate::append_log(app.as_ref(), &format!("[WebRTC] Disconnecting and closing RTCPeerConnection for {}", peer));
                 let _ = pc.close().await;
             }
         }

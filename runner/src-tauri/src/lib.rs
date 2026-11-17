@@ -14,18 +14,16 @@ pub mod inference;
 use std::sync::Arc;
 
 use auth::FirebaseTokenProvider;
-#[cfg(feature = "desktop")]
 use auth::TokenProvider;
 use config::RunnerConfig;
-#[cfg(feature = "desktop")]
 use gateway::HttpControlPlane;
 #[cfg(feature = "desktop")]
 use model::{RunnerMessageRequest, RunnerMessageResponse};
+use serde::Deserialize;
 #[cfg(feature = "desktop")]
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::Mutex;
 use control::CancellationToken;
-#[cfg(feature = "desktop")]
 use control::poll_until_cancelled;
 use session_lifecycle::SessionLifecycle;
 #[cfg(feature = "desktop")]
@@ -34,10 +32,13 @@ use tauri::{Emitter, Manager};
 use std::path::Path;
 
 #[cfg(feature = "desktop")]
+pub type LogAppHandle = tauri::AppHandle;
+#[cfg(not(feature = "desktop"))]
+pub type LogAppHandle = ();
+
 static LOG_BUFFER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(feature = "desktop")]
-pub fn append_log(app: Option<&tauri::AppHandle>, msg: &str) {
+pub fn append_log(app: Option<&LogAppHandle>, msg: &str) {
     let ts = format!("{:?}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
     let entry = format!("[{}] {}", ts, msg);
     println!("{}", entry);
@@ -47,9 +48,12 @@ pub fn append_log(app: Option<&tauri::AppHandle>, msg: &str) {
             logs.remove(0);
         }
     }
+    #[cfg(feature = "desktop")]
     if let Some(app) = app {
         let _ = app.emit("log_event", entry);
     }
+    #[cfg(not(feature = "desktop"))]
+    let _ = app;
 }
 
 #[cfg(feature = "desktop")]
@@ -93,6 +97,66 @@ impl SessionStore for KeyringSessionStore {
             },
             Err(e) => Err(e.to_string()),
         }
+    }
+}
+
+pub struct FileSessionStore {
+    path: std::path::PathBuf,
+}
+
+impl FileSessionStore {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+impl SessionStore for FileSessionStore {
+    fn load_session(&self) -> Result<Option<String>, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(data) => Ok(Some(data)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn save_session(&self, data: &str) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        std::fs::write(&self.path, data).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    fn clear_session(&self) -> Result<(), String> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+pub fn default_session_store() -> Arc<dyn SessionStore> {
+    if let Ok(path) = std::env::var("RTI_SESSION_FILE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return Arc::new(FileSessionStore::new(std::path::PathBuf::from(trimmed)));
+        }
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        return Arc::new(FileSessionStore::new(auth::default_state_dir().join("session.json")));
+    }
+    #[cfg(feature = "desktop")]
+    {
+        Arc::new(KeyringSessionStore)
     }
 }
 
@@ -193,6 +257,13 @@ impl AppState {
             }
         }
 
+        if let Ok(env_name) = std::env::var("RTI_RUNNER_NAME") {
+            let trimmed = env_name.trim();
+            if !trimmed.is_empty() {
+                session_runner_name = Some(trimmed.to_string());
+            }
+        }
+
         if session_runner_name.is_none() {
             let default_name = std::env::var("COMPUTERNAME")
                 .or_else(|_| std::env::var("HOSTNAME"))
@@ -215,13 +286,14 @@ impl AppState {
     }
 
     fn from_environment() -> Self {
+        let store = default_session_store();
         match RunnerConfig::from_env() {
             Ok(config) => {
                 let provider = Arc::new(FirebaseTokenProvider::new(&config));
-                Self::new_with_store(Some(config), Some(provider), Arc::new(KeyringSessionStore))
+                Self::new_with_store(Some(config), Some(provider), store)
             }
             Err(error) => {
-                let mut state = Self::new_with_store(None, None, Arc::new(KeyringSessionStore));
+                let mut state = Self::new_with_store(None, None, store);
                 state.config_error = Some(error.to_string());
                 state
             }
@@ -360,26 +432,22 @@ async fn status(state: tauri::State<'_, AppState>) -> Result<StatusView, String>
     })
 }
 
-#[cfg(feature = "desktop")]
 #[derive(Deserialize)]
 struct SessionResponse {
     uid: String,
     memberships: Vec<MembershipResponse>,
 }
 
-#[cfg(feature = "desktop")]
 #[derive(Deserialize)]
 struct MembershipResponse {
     tenant_id: String,
 }
 
-#[cfg(feature = "desktop")]
 #[derive(Deserialize)]
 struct RegisterResponse {
     runner: RunnerModel,
 }
 
-#[cfg(feature = "desktop")]
 #[derive(Deserialize)]
 struct RunnerModel {
     id: String,
@@ -387,7 +455,6 @@ struct RunnerModel {
     name: Option<String>,
 }
 
-#[cfg(feature = "desktop")]
 async fn bootstrap_session(
     state: &AppState,
     provider: &FirebaseTokenProvider,
@@ -453,13 +520,23 @@ async fn bootstrap_session(
             .header("x-rti-tenant-id", &tenant_id)
             .send().await;
 
+        let explicit_runner_name = std::env::var("RTI_RUNNER_NAME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .is_some();
+
         if let Ok(resp) = list_resp {
             if resp.status().is_success() {
                 if let Ok(runners) = resp.json::<Vec<RunnerModel>>().await {
                     if let Some(matched) = runners.iter().find(|r| {
-                        r.name.as_deref() == Some(&runner_name)
-                            || r.name.as_deref() == Some(&default_hostname)
-                            || r.name.as_deref() == Some("Desktop Runner")
+                        if explicit_runner_name {
+                            r.name.as_deref() == Some(&runner_name)
+                        } else {
+                            r.name.as_deref() == Some(&runner_name)
+                                || r.name.as_deref() == Some(&default_hostname)
+                                || r.name.as_deref() == Some("Desktop Runner")
+                        }
                     }) {
                         resolved_runner_id = Some(matched.id.clone());
                         if let Some(ref n) = matched.name {
@@ -525,6 +602,7 @@ async fn bootstrap_session(
             .header("Authorization", format!("Bearer {}", token))
             .header("x-rti-tenant-id", &tenant_id)
             .json(&serde_json::json!({
+                "name": runner_name,
                 "inventory": inventory_items,
                 "auto_unload_models": auto_unload
             }))
@@ -1166,7 +1244,6 @@ pub fn run_login_cli() {
     });
 }
 
-#[cfg(feature = "desktop")]
 pub fn run_logout_cli() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1176,7 +1253,7 @@ pub fn run_logout_cli() {
         let state = AppState::from_environment();
         match logout_internal(&state, None).await {
             Ok(()) => {
-                println!("[Auth] Stored credentials and session cleared from OS keyring.");
+                println!("[Auth] Stored credentials and session cleared.");
             }
             Err(e) => {
                 eprintln!("[Auth Error] Persistent logout was incomplete: {}", e);
@@ -1186,13 +1263,155 @@ pub fn run_logout_cli() {
     });
 }
 
-#[cfg(feature = "desktop")]
-pub async fn logout_internal(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<(), String> {
+pub fn run_cli() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to build tokio runtime");
+    rt.block_on(async {
+        println!("=======================================================");
+        println!("  RTI GPU Runner (Native CLI / Headless Daemon)");
+        println!("=======================================================");
+        let state = AppState::from_environment();
+        let provider = match state.token_provider.as_ref() {
+            Some(p) => p.clone(),
+            None => {
+                eprintln!("[Runner Error] Token provider not configured. Check environment variables.");
+                std::process::exit(1);
+            }
+        };
+
+        let snapshot_res = state.lifecycle.snapshot_active(|_epoch| async {
+            let t = state.tenant_id.lock().await.clone();
+            let r = state.runner_id.lock().await.clone();
+            Ok::<bool, String>(t.is_none() || r.is_none())
+        }).await;
+
+        let (startup_epoch, _needs_bootstrap) = match snapshot_res {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[Runner Error] Failed to snapshot lifecycle: {}", e);
+                std::process::exit(1);
+            }
+        };
+
+        if !provider.is_authenticated().await {
+            if let Ok(refresh_token) = std::env::var("RTI_RUNNER_REFRESH_TOKEN") {
+                let trimmed = refresh_token.trim().to_string();
+                if !trimmed.is_empty() {
+                    let uid = std::env::var("RTI_RUNNER_UID")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "local-user".to_string());
+                    println!("[Auth] Validating configured RTI_RUNNER_REFRESH_TOKEN for uid={}...", uid);
+                    if let Err(e) = provider.validate_and_persist_credentials("", &trimmed, &uid).await {
+                        eprintln!("[Auth Error] Token validation failed: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+
+        if !provider.is_authenticated().await {
+            #[cfg(feature = "desktop")]
+            {
+                println!("[Auth] No active session found in store. Running browser login...");
+                if let Err(e) = login_via_browser_internal(&state, None).await {
+                    eprintln!("[Auth Error] Login failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(feature = "desktop"))]
+            {
+                eprintln!("[Auth Error] No stored credentials found and RTI_RUNNER_REFRESH_TOKEN is not set.");
+                std::process::exit(1);
+            }
+        }
+
+        if let Err(e) = ensure_bootstrap_models_from_env().await {
+            eprintln!("[Models Error] Automatic model bootstrap failed: {}", e);
+            std::process::exit(1);
+        }
+
+        let expected_uid = provider.expected_uid().await;
+        if let Err(e) = bootstrap_session(&state, &provider, expected_uid.as_deref(), startup_epoch).await {
+            eprintln!("[Auth Error] Bootstrap failed: {}", e);
+            std::process::exit(1);
+        }
+
+        let current_epoch = state.lifecycle.current_epoch().await;
+        let control_token = match state.lifecycle.activate_restored_session::<String>(current_epoch).await {
+            Ok((_epoch, token)) => token,
+            Err(_) => CancellationToken::default(),
+        };
+
+        let cancel_on_signal = control_token.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                println!("\n[Runner] Shutdown signal received. Cancelling active loops...");
+                cancel_on_signal.cancel();
+            }
+        });
+
+        let tenant_id = state.tenant_id.lock().await.clone().unwrap_or_else(|| "default-tenant".to_string());
+        let runner_id = state.runner_id.lock().await.clone().unwrap_or_else(|| "default-runner".to_string());
+        let runner_name = state.runner_name.lock().await.clone().unwrap_or_else(|| "unknown".to_string());
+        let owner_uid = state
+            .owner_uid
+            .lock()
+            .await
+            .clone()
+            .or_else(|| expected_uid.clone())
+            .unwrap_or_else(|| "local-user".to_string());
+        let config = state.config.as_ref().unwrap();
+
+        println!("[Runner] Connected to control plane: {}", config.backend_url);
+        println!("[Runner] Name: {}, Tenant ID: {}, Runner ID: {}", runner_name, tenant_id, runner_id);
+        println!("[Runner] Ready and polling inbox for generation jobs...");
+
+        let sig_backend = config.backend_url.clone();
+        let sig_provider = provider.clone() as Arc<dyn TokenProvider>;
+        let sig_tenant = tenant_id.clone();
+        let sig_runner = runner_id.clone();
+        let sig_owner = owner_uid.clone();
+        let sig_cancel = control_token.clone();
+        tokio::spawn(async move {
+            let _ = webrtc::start_signaling_loop(
+                None,
+                sig_backend,
+                sig_provider,
+                sig_tenant,
+                sig_runner,
+                sig_owner,
+                sig_cancel,
+            ).await;
+        });
+
+        let plane = Arc::new(HttpControlPlane::new(
+            config,
+            provider.clone() as Arc<dyn TokenProvider>,
+            tenant_id,
+            runner_id,
+            state.auto_unload_models.clone(),
+        ));
+
+        if let Err(e) = poll_until_cancelled(plane, control_token).await {
+            eprintln!("[Runner Error] Polling loop stopped: {:?}", e);
+            std::process::exit(1);
+        }
+    });
+}
+
+pub async fn logout_internal(state: &AppState, app: Option<&LogAppHandle>) -> Result<(), String> {
     let res = logout_state(state).await;
+    #[cfg(feature = "desktop")]
     if let Some(app) = app {
         use tauri::Emitter;
         let _ = app.emit("session_invalidated", ());
     }
+    #[cfg(not(feature = "desktop"))]
+    let _ = app;
     res
 }
 
@@ -1265,9 +1484,131 @@ async fn get_auto_recommendations(strategy: String) -> Result<hardware::AutoReco
     Ok(hardware::get_auto_mode_recommendation(&specs, &strategy))
 }
 
-#[cfg(feature = "desktop")]
-#[tauri::command]
-async fn download_model(model_id: String, quant_id: String) -> Result<String, String> {
+fn resolve_model_download_dir(model_id: &str, enclave_dir: &std::path::Path) -> std::path::PathBuf {
+    if std::env::var("RTI_MODELS_DIR").ok().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        let base = model_store::ModelStore::default_dir();
+        let dir = base.join(model_id);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
+    let dir = hardware::get_models_directory(enclave_dir).join(model_id);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn resolve_model_mirror_url(rel_path: &str) -> Option<(String, Option<String>)> {
+    let mirror = std::env::var("RTI_MODEL_MIRROR_URL").ok()?;
+    let mirror_trimmed = mirror.trim().trim_end_matches('/');
+    if mirror_trimmed.is_empty() {
+        return None;
+    }
+    let backend_url = std::env::var("RTI_BACKEND_URL").unwrap_or_default();
+    let backend_trimmed = backend_url.trim().trim_end_matches('/');
+    let expected_backend_mirror = if !backend_trimmed.is_empty() {
+        format!("{}/models-cache", backend_trimmed)
+    } else {
+        String::new()
+    };
+    let is_trusted_backend_mirror = !expected_backend_mirror.is_empty()
+        && (mirror_trimmed == expected_backend_mirror || mirror_trimmed.starts_with(&(expected_backend_mirror.clone() + "/")));
+    let is_trusted_hf = mirror_trimmed.starts_with("https://huggingface.co/");
+    if !is_trusted_backend_mirror && !is_trusted_hf {
+        eprintln!("[Download Warn] Ignoring untrusted RTI_MODEL_MIRROR_URL: {}", mirror_trimmed);
+        return None;
+    }
+    let rel = rel_path.trim_start_matches('/');
+    let full = format!("{}/{}", mirror_trimmed, rel);
+    let bearer = if is_trusted_backend_mirror {
+        let token = std::env::var("RTI_RUNNER_REFRESH_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let uid = std::env::var("RTI_RUNNER_UID").unwrap_or_else(|_| "local-user".to_string());
+                format!("test-token:{}", uid.trim())
+            });
+        Some(token)
+    } else {
+        None
+    };
+    Some((full, bearer))
+}
+
+async fn download_json_config_if_missing(
+    client: &reqwest::Client,
+    url: &str,
+    mirror_rel_path: &str,
+    dest: &std::path::Path,
+) -> Result<(), String> {
+    if dest.exists() {
+        return Ok(());
+    }
+    if !url.starts_with("https://huggingface.co/") {
+        return Err(format!("Untrusted config download URL: {}", url));
+    }
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !file_name.ends_with(".json") {
+        return Err(format!("Only .json tokenizer/config files allowed outside .safetensors weights: {}", file_name));
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {}", e))?;
+    }
+
+    let mut resp_opt = None;
+    if let Some((mirror_url, bearer)) = resolve_model_mirror_url(mirror_rel_path) {
+        let mut req = client.get(&mirror_url);
+        if let Some(tok) = bearer {
+            req = req.bearer_auth(tok);
+        }
+        if let Ok(r) = req.send().await {
+            if r.status().is_success() {
+                resp_opt = Some(r);
+            }
+        }
+    }
+
+    let resp = match resp_opt {
+        Some(r) => r,
+        None => {
+            let r = client.get(url).send().await
+                .map_err(|e| format!("Failed downloading {}: {}", file_name, e))?;
+            if !r.status().is_success() {
+                return Err(format!("HTTP {} downloading {}", r.status(), file_name));
+            }
+            r
+        }
+    };
+    let bytes = resp.bytes().await.map_err(|e| format!("Stream error reading {}: {}", file_name, e))?;
+    let part = dest.with_extension("json.part");
+    std::fs::write(&part, &bytes).map_err(|e| format!("Failed writing {}: {}", file_name, e))?;
+    std::fs::rename(&part, dest).map_err(|e| format!("Failed finalizing {}: {}", file_name, e))?;
+    println!("[Download] Saved tokenizer/config asset: {}", dest.display());
+    Ok(())
+}
+
+async fn ensure_model_tokenizer_assets(model_id: &str, target_dir: &std::path::Path) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {}", e))?;
+
+    if model_id == "minimax-h3" || model_id == "minimax-h3-fastvideo" {
+        let tok_dir = target_dir.join("tokenizer");
+        for fname in ["tokenizer.json", "tokenizer_config.json"] {
+            let url = format!("https://huggingface.co/Qwen/Qwen3-VL-32B-Instruct/resolve/main/{}", fname);
+            let rel = format!("{}/tokenizer/{}", model_id, fname);
+            download_json_config_if_missing(&client, &url, &rel, &tok_dir.join(fname)).await?;
+        }
+    } else if model_id == "ming-3.0-tts-0.5b" {
+        for fname in ["config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json"] {
+            let url = format!("https://huggingface.co/spaces/neilrao42/rti-models/resolve/main/ming-3.0-tts-0.5b/{}", fname);
+            let rel = format!("ming-3.0-tts-0.5b/{}", fname);
+            download_json_config_if_missing(&client, &url, &rel, &target_dir.join(fname)).await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn download_model_core(model_id: String, quant_id: String) -> Result<String, String> {
     model_store::ModelStore::sanitize_model_id(&model_id).map_err(|e| e.to_string())?;
     let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
     let specs = hardware::detect_hardware(&enclave_dir);
@@ -1282,13 +1623,21 @@ async fn download_model(model_id: String, quant_id: String) -> Result<String, St
         return Err("Security Violation: ONLY .safetensors file format is permitted across RTI.".to_string());
     }
 
-    let models_dir = hardware::get_models_directory(&enclave_dir);
+    let models_dir = resolve_model_download_dir(&model_id, &enclave_dir);
+    ensure_model_tokenizer_assets(&model_id, &models_dir).await?;
+
     let target = models_dir.join(&quant.filename);
     model_store::ModelStore::validate_safetensors_extension(&target).map_err(|e| e.to_string())?;
 
     if target.exists() {
         model_store::ModelStore::validate_safetensors_binary_header(&target).map_err(|e| e.to_string())?;
-        return Ok(format!("Safetensors model weight {} is already downloaded", quant.filename));
+        return Ok(format!("Safetensors model weight {} is already downloaded at {}", quant.filename, target.display()));
+    }
+
+    let flat_legacy = hardware::get_models_directory(&enclave_dir).join(&quant.filename);
+    if flat_legacy.exists() {
+        model_store::ModelStore::validate_safetensors_binary_header(&flat_legacy).map_err(|e| e.to_string())?;
+        return Ok(format!("Safetensors model weight {} is already cached at {}", quant.filename, flat_legacy.display()));
     }
 
     let repo_models_dir = std::path::PathBuf::from(r"c:\repos\rti\models").join(&model_id);
@@ -1302,28 +1651,52 @@ async fn download_model(model_id: String, quant_id: String) -> Result<String, St
         return Err(format!("Untrusted model download URL: {}", quant.download_url));
     }
 
-    // Pure Rust HTTPS streaming download into temporary .part file
+    println!("[Download] Fetching {} ({:.2} GB) -> {}...", quant.filename, quant.size_gb, target.display());
+    // Pure Rust HTTP/HTTPS streaming download into temporary .part file
     let part_path = models_dir.join(format!("{}.part", quant.filename));
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {}", e))?;
 
-    let mut resp = client
-        .get(&quant.download_url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to initiate download for {}: {}", quant.filename, e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("Download failed with HTTP status {} for {}", resp.status(), quant.filename));
+    let mirror_rel = format!("{}/{}", model_id, quant.filename);
+    let mut mirror_resp_opt = None;
+    if let Some((mirror_url, bearer)) = resolve_model_mirror_url(&mirror_rel) {
+        let mut req = client.get(&mirror_url);
+        if let Some(tok) = bearer {
+            req = req.bearer_auth(tok);
+        }
+        if let Ok(r) = req.send().await {
+            if r.status().is_success() {
+                println!("[Download] Using LAN model mirror: {}", mirror_url);
+                mirror_resp_opt = Some(r);
+            }
+        }
     }
 
+    let mut resp = match mirror_resp_opt {
+        Some(r) => r,
+        None => {
+            let r = client
+                .get(&quant.download_url)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to initiate download for {}: {}", quant.filename, e))?;
+            if !r.status().is_success() {
+                return Err(format!("Download failed with HTTP status {} for {}", r.status(), quant.filename));
+            }
+            r
+        }
+    };
+
+    let total_bytes = resp.content_length();
     let mut file = tokio::fs::File::create(&part_path)
         .await
         .map_err(|e| format!("Failed to create temporary download file: {}", e))?;
 
     use tokio::io::AsyncWriteExt;
+    let mut downloaded: u64 = 0;
+    let mut next_log_bytes: u64 = 512 * 1024 * 1024;
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -1332,6 +1705,17 @@ async fn download_model(model_id: String, quant_id: String) -> Result<String, St
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("Disk write error while downloading {}: {}", quant.filename, e))?;
+        downloaded += chunk.len() as u64;
+        if downloaded >= next_log_bytes {
+            let dl_gb = downloaded as f64 / (1024.0 * 1024.0 * 1024.0);
+            if let Some(tot) = total_bytes {
+                let tot_gb = tot as f64 / (1024.0 * 1024.0 * 1024.0);
+                println!("[Download] {}: {:.2} / {:.2} GiB", quant.filename, dl_gb, tot_gb);
+            } else {
+                println!("[Download] {}: {:.2} GiB downloaded...", quant.filename, dl_gb);
+            }
+            next_log_bytes += 512 * 1024 * 1024;
+        }
     }
     file.flush()
         .await
@@ -1347,7 +1731,14 @@ async fn download_model(model_id: String, quant_id: String) -> Result<String, St
     std::fs::rename(&part_path, &target)
         .map_err(|e| format!("Failed to finalize model file {}: {}", quant.filename, e))?;
 
+    println!("[Download] Verified SafeTensors weight ready: {}", target.display());
     Ok(format!("Successfully downloaded and verified safetensors model: {}", quant.filename))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn download_model(model_id: String, quant_id: String) -> Result<String, String> {
+    download_model_core(model_id, quant_id).await
 }
 
 #[cfg(feature = "desktop")]
@@ -1358,32 +1749,100 @@ async fn get_auto_download_plan(family: String) -> Result<hardware::AutoDownload
     hardware::get_auto_download_plan(&family, &specs, &enclave_dir)
 }
 
-#[cfg(feature = "desktop")]
-#[tauri::command]
-async fn install_model_family(family: String) -> Result<String, String> {
+pub async fn install_model_family_core(
+    family: String,
+    quant_override: Option<String>,
+    include_studio_tier: bool,
+) -> Result<String, String> {
     let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
     let specs = hardware::detect_hardware(&enclave_dir);
     let plan = hardware::get_auto_download_plan(&family, &specs, &enclave_dir)?;
 
-    // 1. Download fast prototyping quant
-    download_model(plan.family.clone(), plan.fast_prototyping_quant.quant_id.clone()).await?;
+    if let Some(q_id) = quant_override {
+        let res = download_model_core(plan.family.clone(), q_id).await?;
+        println!("[Models] {}", res);
+    } else {
+        // 1. Download fast prototyping quant
+        let res = download_model_core(plan.family.clone(), plan.fast_prototyping_quant.quant_id.clone()).await?;
+        println!("[Models] {}", res);
 
-    // 2. Download maximum size fittable studio quality quant (if distinct)
-    if plan.studio_quality_quant.quant_id != plan.fast_prototyping_quant.quant_id {
-        download_model(plan.family.clone(), plan.studio_quality_quant.quant_id.clone()).await?;
+        // 2. Optionally download studio quality quant (if distinct)
+        if include_studio_tier && plan.studio_quality_quant.quant_id != plan.fast_prototyping_quant.quant_id {
+            let res2 = download_model_core(plan.family.clone(), plan.studio_quality_quant.quant_id.clone()).await?;
+            println!("[Models] {}", res2);
+        }
     }
 
-    // 3. Download companion files (e.g. VAE, text encoder)
+    // 3. Download companion files (e.g. VAE, text encoder, speaker extractor)
     for comp in &plan.companion_files {
-        download_model(plan.family.clone(), comp.quant_id.clone()).await?;
+        let res_comp = download_model_core(plan.family.clone(), comp.quant_id.clone()).await?;
+        println!("[Models] {}", res_comp);
     }
 
     Ok(format!(
-        "Successfully installed {} model family ({} + {}).",
+        "Successfully installed {} model family (base={} + {} companion(s)).",
         plan.family,
         plan.fast_prototyping_quant.precision,
-        plan.studio_quality_quant.precision
+        plan.companion_files.len()
     ))
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+async fn install_model_family(family: String) -> Result<String, String> {
+    install_model_family_core(family, None, true).await
+}
+
+pub async fn ensure_bootstrap_models_from_env() -> Result<(), String> {
+    let raw = std::env::var("RTI_BOOTSTRAP_MODELS")
+        .or_else(|_| std::env::var("RTI_AUTO_DOWNLOAD_MODELS"))
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    for entry in trimmed.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let (family, quant_override) = match entry.split_once(':') {
+            Some((f, q)) if !q.trim().is_empty() => (f.trim(), Some(q.trim().to_string())),
+            _ => (entry, None),
+        };
+        println!("[Models] Ensuring safetensors model family '{}' (quant={:?}) is present in persistent storage...", family, quant_override);
+        let msg = install_model_family_core(family.to_string(), quant_override, false).await?;
+        println!("[Models] {}", msg);
+    }
+    Ok(())
+}
+
+pub fn run_download_model_cli(model_id: &str, quant_id: &str) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to build tokio runtime");
+    rt.block_on(async {
+        match download_model_core(model_id.to_string(), quant_id.to_string()).await {
+            Ok(msg) => println!("[Download] {}", msg),
+            Err(e) => {
+                eprintln!("[Download Error] {}", e);
+                std::process::exit(1);
+            }
+        }
+    });
+}
+
+pub fn run_install_model_cli(family: &str, quant_id: Option<&str>) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to build tokio runtime");
+    rt.block_on(async {
+        match install_model_family_core(family.to_string(), quant_id.map(|s| s.to_string()), false).await {
+            Ok(msg) => println!("[Models] {}", msg),
+            Err(e) => {
+                eprintln!("[Models Error] {}", e);
+                std::process::exit(1);
+            }
+        }
+    });
 }
 
 #[cfg(feature = "desktop")]
@@ -1429,7 +1888,12 @@ pub fn run() {
                         Ok((startup_epoch, needs_bootstrap)) => {
                             if provider.is_authenticated().await {
                                 if needs_bootstrap {
-                                    let expected_uid = provider.expected_uid().await;
+                                    if let Err(e) = ensure_bootstrap_models_from_env().await {
+            eprintln!("[Models Error] Automatic model bootstrap failed: {}", e);
+            std::process::exit(1);
+        }
+
+        let expected_uid = provider.expected_uid().await;
                                     if let Err(e) = bootstrap_session(state_clone, provider, expected_uid.as_deref(), startup_epoch).await {
                                         append_log(Some(&app_ctrl), &format!("Bootstrap failed: {}", e));
                                     }
@@ -1568,7 +2032,7 @@ async fn start_control_loop_with_handle(
                 }
             }
             let _ = webrtc::start_signaling_loop(
-                app_sig.clone(),
+                Some(app_sig.clone()),
                 config_sig.backend_url.clone(),
                 provider_sig.clone() as Arc<dyn TokenProvider>,
                 tenant_id_clone,
@@ -1834,5 +2298,20 @@ mod tests {
         let activation_res = state.lifecycle.activate_restored_session::<String>(startup_epoch).await;
 
         assert!(activation_res.is_err(), "Restored session activation must be rejected when raced with begin_login");
+    }
+
+    #[test]
+    fn test_file_session_store_roundtrip_and_clear() {
+        let dir = std::env::temp_dir().join(format!("rti_sess_test_{}", uuid::Uuid::new_v4()));
+        let file = dir.join("state").join("session.json");
+        let store = FileSessionStore::new(&file);
+
+        assert_eq!(store.load_session().unwrap(), None);
+        store.save_session(r#"{"runner_id":"spark-1"}"#).unwrap();
+        assert_eq!(store.load_session().unwrap().as_deref(), Some(r#"{"runner_id":"spark-1"}"#));
+        store.clear_session().unwrap();
+        assert_eq!(store.load_session().unwrap(), None);
+        store.clear_session().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use thiserror::Error;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
@@ -36,6 +37,87 @@ pub struct KeyringCredentialStore {
 impl KeyringCredentialStore {
     pub fn new(service: impl Into<String>) -> Self {
         Self { service: service.into() }
+    }
+}
+
+/// File-backed CredentialStore for headless containers and environments without an OS keyring.
+pub struct FileCredentialStore {
+    path: PathBuf,
+}
+
+impl FileCredentialStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+impl CredentialStore for FileCredentialStore {
+    fn load_credential(&self) -> Result<Option<StoredCredential>, AuthError> {
+        let data = match std::fs::read_to_string(&self.path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(AuthError::Failed(format!("Failed to read credential file: {}", e))),
+        };
+        if let Ok(cred) = serde_json::from_str::<StoredCredential>(&data) {
+            if !cred.uid.trim().is_empty() && !cred.refresh_token.trim().is_empty() {
+                return Ok(Some(cred));
+            }
+        }
+        Ok(None)
+    }
+
+    fn save_credential(&self, cred: &StoredCredential) -> Result<(), AuthError> {
+        let cred_json = serde_json::to_string(cred)
+            .map_err(|e| AuthError::Failed(format!("Serialization error: {}", e)))?;
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| AuthError::Failed(format!("Failed to create credential directory: {}", e)))?;
+            }
+        }
+        std::fs::write(&self.path, &cred_json)
+            .map_err(|e| AuthError::Failed(format!("Failed to write credential file: {}", e)))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    fn clear_credential(&self) -> Result<(), AuthError> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(AuthError::Failed(format!("Failed to delete credential file: {}", e))),
+        }
+    }
+}
+
+pub fn default_state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("RTI_STATE_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    std::env::temp_dir().join("rti_state")
+}
+
+pub fn default_credential_store() -> Arc<dyn CredentialStore> {
+    if let Ok(path) = std::env::var("RTI_CREDENTIALS_FILE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return Arc::new(FileCredentialStore::new(PathBuf::from(trimmed)));
+        }
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        return Arc::new(FileCredentialStore::new(default_state_dir().join("credentials.json")));
+    }
+    #[cfg(feature = "desktop")]
+    {
+        Arc::new(KeyringCredentialStore::new("rti_runner"))
     }
 }
 
@@ -144,10 +226,11 @@ impl Default for AuthState {
 
 impl FirebaseTokenProvider {
     pub fn new(config: &RunnerConfig) -> Self {
+        let token_url = std::env::var("RTI_TOKEN_URL").ok();
         Self::with_store_and_url(
             config,
-            Some(Arc::new(KeyringCredentialStore::new("rti_runner"))),
-            None,
+            Some(default_credential_store()),
+            token_url,
         )
     }
 
@@ -1193,5 +1276,29 @@ mod tests {
         // Verify nothing was persisted
         assert_eq!(mock_store.load_credential().unwrap(), None, "Store must remain empty");
         assert!(!provider.is_authenticated().await, "Provider must not be authenticated");
+    }
+
+    #[test]
+    fn test_file_credential_store_roundtrip_and_clear() {
+        let dir = std::env::temp_dir().join(format!("rti_cred_test_{}", uuid::Uuid::new_v4()));
+        let file = dir.join("nested").join("credentials.json");
+        let store = FileCredentialStore::new(&file);
+
+        assert_eq!(store.load_credential().unwrap(), None);
+
+        let cred = StoredCredential {
+            refresh_token: "refresh-token:local-user".to_string(),
+            uid: "local-user".to_string(),
+        };
+        store.save_credential(&cred).unwrap();
+        assert_eq!(store.load_credential().unwrap(), Some(cred));
+
+        std::fs::write(&file, r#"{"refresh_token":"","uid":"local-user"}"#).unwrap();
+        assert_eq!(store.load_credential().unwrap(), None, "Empty refresh_token must fail closed");
+
+        store.clear_credential().unwrap();
+        assert_eq!(store.load_credential().unwrap(), None);
+        store.clear_credential().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

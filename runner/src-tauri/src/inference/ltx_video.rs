@@ -251,8 +251,9 @@ impl LtxVideoPipeline {
             u64::from_le_bytes(digest[0..8].try_into().unwrap_or([0x37; 8]))
         };
 
-        // Attempt execution via RTI LTX-Video 2B Real Neural Inference Engine on RTX 5090
+        // Attempt execution via RTI LTX-Video 2B Real Neural Inference Engine on CUDA
         let models_candidates = [
+            crate::model_store::ModelStore::default_dir().join("ltx-video"),
             std::path::PathBuf::from(r"c:\repos\rti\models\ltx-video"),
             output_dir.join("models").join("ltx-video"),
             self.manifest.directory.join("models").join("ltx-video"),
