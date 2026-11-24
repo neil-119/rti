@@ -1,8 +1,13 @@
+pub mod acestep_dit;
+pub mod acestep_oobleck;
+pub mod acestep_pipeline;
+pub mod acestep_qwen;
 pub mod hadamard;
 pub mod ltx_video;
 pub mod ming_tts;
 pub mod minimax_audio_vae;
 pub mod minimax_dit;
+pub mod minimax_dwd;
 pub mod minimax_fastvideo;
 pub mod minimax_h3;
 pub mod minimax_pipeline;
@@ -67,6 +72,9 @@ pub struct GenerationRequest {
     /// Optional first frame for scene continuation / image-to-video (path or asset id)
     #[serde(default)]
     pub first_frame: Option<String>,
+    /// Optional last frame for first-last-frame-to-video (FL2VA / pi-H3 DWD) conditioning
+    #[serde(default)]
+    pub last_frame: Option<String>,
     /// Optional reference frames for character / style conditioning
     #[serde(default)]
     pub reference_frames: Vec<String>,
@@ -103,6 +111,34 @@ pub struct GenerationRequest {
     /// Whether lip-sync visual conditioning is enabled
     #[serde(default)]
     pub lip_sync: Option<bool>,
+    /// MovieRoll P5: optional context noise sigma (0.0..0.25) applied to clean visual history
+    /// latents while pinning AdaLN timestep at 0.999 to suppress long-horizon drift.
+    #[serde(default)]
+    pub context_noise_sigma: Option<f64>,
+    /// Dual-head zero-roundtrip continuation: incoming `.safetensors` latent tail checkpoint from previous take.
+    #[serde(default)]
+    pub latent_tail_path: Option<String>,
+    /// Number of trailing frames to condition from `latent_tail_path` (`5` = 2 latents or `22` = 7 latents, modulo-5 aligned).
+    #[serde(default)]
+    pub latent_tail_frames: Option<usize>,
+    /// Emit a `.safetensors` dual-head latent tail checkpoint alongside the MP4 output (default true for pi-H3 DWD).
+    #[serde(default)]
+    pub emit_latent_tail: Option<bool>,
+    /// MovieRoll Sink+Recent: immutable Shot-0 sink image or `.safetensors` latent checkpoint anchoring identity/set.
+    #[serde(default)]
+    pub sink_frame_path: Option<String>,
+    /// MovieRoll HieraKV/KV-Recompute: optional event-middle anchor frames attended by shallow blocks only.
+    #[serde(default)]
+    pub mid_anchor_paths: Vec<String>,
+    /// MovieRoll HieraKV: number of shallow DiT blocks attending to mid-anchors before dropping them (e.g. 6).
+    #[serde(default)]
+    pub hierakv_shallow_blocks: Option<usize>,
+    /// Continuous MultiDiffusion: optional per-window prompts for uninterrupted >15s multi-event single takes.
+    #[serde(default)]
+    pub window_prompts: Vec<String>,
+    /// Continuous MultiDiffusion: overlap duration in seconds between adjacent windows (snapped to modulo-5 grid; default 2.33s).
+    #[serde(default)]
+    pub window_overlap_sec: Option<f64>,
     /// Optional progress callback (reporting progress %, current step, chunk, and stage)
     #[serde(skip)]
     pub progress_callback: Option<ProgressCallback>,
@@ -254,6 +290,9 @@ pub struct GenerationResult {
     pub duration_seconds: f64,
     pub format: String,
     pub prompt: String,
+    /// Optional dual-head `.safetensors` latent tail checkpoint emitted alongside the MP4 for zero-roundtrip continuation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latent_tail_filename: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -273,9 +312,38 @@ pub struct AudioGenerationRequest {
     #[serde(default)]
     pub speed: Option<f32>,
     #[serde(default)]
+    pub speech_speed: Option<String>,
+    #[serde(default)]
     pub pitch: Option<f32>,
     #[serde(default)]
+    pub speech_pitch: Option<String>,
+    #[serde(default)]
+    pub volume: Option<String>,
+    #[serde(default)]
+    pub style: Option<String>,
+    #[serde(default)]
     pub emotion: Option<String>,
+    /// Optional lyrics for music generation (defaults to "[Instrumental]" for ACE-Step 1.5)
+    #[serde(default)]
+    pub lyrics: Option<String>,
+    /// Optional tempo in BPM (30..=300) for music generation
+    #[serde(default)]
+    pub bpm: Option<u32>,
+    /// Optional musical key/scale (e.g. "D minor", "C major") for music generation
+    #[serde(default)]
+    pub keyscale: Option<String>,
+    /// Optional time signature (e.g. "4", "3", "6") for music generation
+    #[serde(default)]
+    pub timesignature: Option<String>,
+    /// Optional vocal language code (e.g. "en", "zh", "unknown" for instrumental)
+    #[serde(default)]
+    pub vocal_language: Option<String>,
+    /// Optional flow-matching shift (1.0, 2.0, or 3.0; default 3.0 for ACE-Step 1.5 Turbo)
+    #[serde(default)]
+    pub shift: Option<f64>,
+    /// Optional ODE/SDE inference method ("ode" or "sde"; default "ode")
+    #[serde(default)]
+    pub infer_method: Option<String>,
     #[serde(skip)]
     pub progress_callback: Option<ProgressCallback>,
 }

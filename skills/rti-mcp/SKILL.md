@@ -21,6 +21,19 @@ headless runners (`rti-runner`) for media generation and editing.
 2. **Strict `.safetensors`-only policy**: Only `.safetensors` checkpoints,
    embeddings, VAEs, and tensors are permitted. Never pass or recommend
    `.ckpt`, `.pt`, `.bin`, `.pth`, `.pickle`, or raw Python pickle weights.
+3. **Disable MiniMax-H3 background music by default — use ACE-Step 1.5 for all music**:
+   Always set `non_diegetic_music: N/A` (the exact official syntax from
+   MiniMax-H3's prompt guide; also set `overall_soundscape: N/A` on silent
+   space/title shots) on MiniMax-H3 video prompts, or attach a Continuity
+   Profile with `audio_policy: "diegetic_only"`. Generate cohesive musical
+   scores and songs with **`rti_generate_music`** (`ace-step-1.5-turbo.safetensors`)
+   and mix them under the stitched sequence via `rti_stitch_takes`
+   (`score_audio_asset_id`, `normalize_audio: true`, `ducking: true`).
+4. **Movie-like editing transitions (no generic fade-to-black)**: Stitch multi-shot
+   sequences using crisp theatrical hard cuts (`transition: "cut"` with
+   `dedup_first_frame: true` on chained I2VA takes and `trim_start`/`trim_end`
+   to strip any black leader/tail frames), avoiding generic `fadeblack` dips and
+   dark-shot `dissolve` cross-fades that create muddy dips to black.
 
 ---
 
@@ -30,10 +43,13 @@ Query live capabilities via `rti_get_model_catalog` or resource `rti://catalog`.
 
 | `model_id` | Family | Quantization | Capabilities |
 | :--- | :--- | :--- | :--- |
-| `minimax-h3-fl2va-int8.safetensors` *(default)* | MiniMax H3 Video+Audio (T2VA / FL2VA) | INT8 ConvRot bundle | `text-to-video-audio` (24 fps video + 32 kHz stereo audio), `first-last-frame-conditioning`, `native-speech-audio` |
+| `minimax-h3-fl2va-int8.safetensors` *(default video)* | MiniMax H3 Video+Audio (T2VA / FL2VA) | INT8 ConvRot bundle | `text-to-video-audio` (24 fps video + 32 kHz stereo audio), `first-last-frame-conditioning`, `native-speech-audio` |
+| `minimax-h3-pi-4step-dwd-int8.safetensors` *(high-fidelity default)* | Lakonik pi-H3 4-Step DWD | INT8 ConvRot base + 4-step DWD adapter | `4-step-dwd-video-audio` (sharper textures, superior motion/coherence, skips 36-layer Video VAE), `text-to-video-audio`, `first-last-frame-conditioning`, `native-speech-audio` |
+| `minimax-h3-pi-2step-dwd-int8.safetensors` *(fast draft)* | Lakonik pi-H3 2-Step DWD | INT8 ConvRot base + 2-step DWD adapter | `2-step-dwd-video-audio` (~10× faster previs/drafts, skips 36-layer Video VAE), `text-to-video-audio`, `first-last-frame-conditioning`, `native-speech-audio` |
 | `minimax-h3-ref2va-int8.safetensors` | MiniMax H3 Ref2VA Multi-Reference | INT8 ConvRot bundle | `reference-to-video-audio` (`<Picture 1..9>`, `<Audio 1>`), `reference-voice-lipsync`, `native-speech-audio` |
 | `minimax-h3-fastvideo-8step.safetensors` | FastVideo FastH3 8-Step Distilled | INT8 Distilled | `fast-text-to-video-audio`, `rapid-prototyping` |
 | `wan-2.1-t2v-14b-fp8.safetensors` | Wan 2.1 14B Cinema | FP8 Scaled | `high-resolution-video`, `complex-motion` |
+| `ace-step-1.5-turbo.safetensors` *(default music)* | ACE-Step 1.5 Turbo Music Generator | BF16 Turbo DiT + Qwen3-0.6B + FP32 Oobleck VAE | `text-to-music` (10s–600s, 48 kHz stereo), `instrumental-score`, `vocal-song-synthesis`, `reference-timbre-conditioning` |
 | `ming-3.0-tts-0.5b.safetensors` | Ming 3.0 TTS Voice Synth | FP16 | `zero-shot-voice-cloning`, `44.1khz-speech-synthesis` |
 | `sdxl-base-1.0.safetensors` | Stable Diffusion XL 1.0 | FP16 | `text-to-image`, `keyframe-generation` |
 
@@ -99,76 +115,136 @@ Read state directly via `resources/list` and `resources/read`:
 ### Generation & Job Control
 
 - **`rti_generate_take`** — Enqueue a video, audio, or keyframe take on an online runner (enforces `.safetensors` policy) and return `{ take_id, job_id, ... }`.
-  - Required: `prompt` (`string` — structured per the [MiniMax-H3 Video Prompt Writing Guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md) with optional `I2VA`/`FL2VA`/`L2VA` alignment instruction line followed by `integrated_multimodal_description: [Shot 1] ...`, `overall_soundscape: ...`, and `non_diegetic_music: ...`, using `(S1)`/`(S2)` speaker IDs and `<d>[English] ...</d>` dialogue tags; see [../rti-director/SKILL.md](../rti-director/SKILL.md))
+  - Required: `prompt` (`string` — structured per the [MiniMax-H3 Video Prompt Writing Guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md) with optional `I2VA`/`FL2VA`/`L2VA` alignment instruction line followed by `integrated_multimodal_description: [Shot 1] ...`, `overall_soundscape: ...`, and **`non_diegetic_music: N/A`** by default so H3 never generates colliding background music; use `(S1)`/`(S2)` speaker IDs and `<d>[English] ...</d>` dialogue tags; see [../rti-director/SKILL.md](../rti-director/SKILL.md))
   - Optional:
     - `label`: Shot title (e.g., `"Shot 1 - Opening Pitch"`)
     - `action`: Generation action (default `"Generate"`)
     - `runner_id`: Specific target runner ID
     - `model_id`: `.safetensors` checkpoint ID (default `"minimax-h3-fl2va-int8.safetensors"`)
+    - `profile_id`: Continuity Profile ID (`rti_upsert_profile`) enforcing `forbidden_terms`, `audio_policy: "diegetic_only"` (`non_diegetic_music: N/A`), and optional `default_seed`
     - `aspect_ratio`: `"16:9"` (default) | `"9:16"` | `"1:1"` | `"2.39:1"`
     - `camera_movement`: `"static"` (default) | `"pan_right"` | `"pan_left"` | `"zoom_in"` | `"tracking"`
+    - `seed`: Optional deterministic seed
     - `reference_image_paths`: `string[]` (up to 9 character/style/scene reference images `<Picture 1>`..`<Picture 9>`; automatically selects Ref2VA)
-    - `reference_audio_path`: `string` (optional `<Audio 1>` reference voice/style/soundtrack audio <= 15s)
+    - `reference_audio_path`: `string` (optional `<Audio 1>` reference voice/style/soundtrack audio <= 15s, or timbre reference for ACE-Step)
+    - `reference_audio_tail_path`: `string` (optional trailing ~0.25s WAV tail from `rti_extract_continuation`)
     - `first_frame_path`: `string` (initial frame image/video path for I2VA / shot continuation)
-    - `duration_sec`: `number` (configurable target duration in seconds, `5.0` to `15.0` on MiniMax H3's `17k + 5` frame grid at `24 fps`)
-    - `steps`: `integer` (optional denoising steps, default `20`)
+    - `last_frame_path`: `string` (optional final frame image/video path for FL2VA / pi-H3 DWD conditioning)
+    - `context_noise_sigma`: `number` (`0.0`–`0.25`, MovieRoll P5 context noise on clean history while pinning AdaLN at `0.999`; use `0.02`–`0.05` on chained clips)
+    - `latent_tail_path`: `string` (dual-head `.safetensors` latent tail asset ID from previous take for zero-roundtrip continuation)
+    - `latent_tail_frames`: `integer` (`5` = 2 latents / `0.21s` default, or `22` = 7 latents / `0.92s`, modulo-5 aligned)
+    - `emit_latent_tail`: `boolean` (emit dual-head `.safetensors` tail alongside MP4; default `true` for `pi-H3` DWD)
+    - `sink_frame_path`: `string` (immutable Shot-0 sink anchor image or `.safetensors` checkpoint for MovieRoll Sink+Recent identity lock)
+    - `mid_anchor_paths`: `string[]` (optional event-middle anchor frames attended by shallow blocks only under MovieRoll HieraKV)
+    - `hierakv_shallow_blocks`: `integer` (`1`–`49`, default `6` when `mid_anchor_paths` is set — drops mid-anchors after block `k`)
+    - `window_prompts`: `string[]` (ordered per-window event prompts for uninterrupted `>15s` MultiDiffusion single-takes)
+    - `window_overlap_sec`: `number` (MultiDiffusion raised-cosine overlap in seconds, default `2.33s`, snapped to modulo-5 grid)
+    - `duration_sec`: `number` (`5.0`–`15.0` native MiniMax H3; `16.0`–`60.0` continuous MultiDiffusion on `pi-H3`; `10.0`–`600.0` on ACE-Step 1.5)
+    - `steps`: `integer` (optional denoising steps, default `4` for `minimax-h3-pi-4step-dwd-int8.safetensors`, `2` for `minimax-h3-pi-2step-dwd-int8.safetensors`, `20` for stock MiniMax H3)
+    - `enable_video`: `boolean` (default `true`; set `false` for audio-only speech/music takes)
+    - `enable_speech`: `boolean` (set `true` for Ming 3.0 TTS speech synthesis)
+    - `speech_prompt`: `string` (spoken text for Ming 3.0 TTS; supports inline paralinguistic tags `[Breathing]`, `[Laughter]`, `[Sigh]`, `[Cough]`, `[Uhm]`, `[Surprise-ah]`, `[Surprise-oh]`, `[Dissatisfaction-hnn]`, `[Confirmation-en]`, `[Question-ei/ah/en/oh/huh]`; use normal casing with punctuation/pauses rather than ALL-CAPS for clean emphasis)
+    - `speech_speed`: `"slow"` | `"medium"` | `"fast"` (native Ming 3.0 `"语速"` preset; works alongside `reference_audio_path` zero-shot cloning)
+    - `speed`: `number` (`0.25`–`4.0`, optional fine-grained pitch-preserving tempo multiplier, e.g. `0.85` for extra-slow delivery)
+    - `speech_pitch`: `"low"` | `"medium"` | `"high"` (native Ming 3.0 `"基频"` preset)
+    - `speech_volume`: `"low"` | `"medium"` | `"high"` (native Ming 3.0 `"音量"` preset)
+    - `emotion`: `string` (e.g. `"happy"`, `"sad"`, `"angry"`, `"surprised"`, `"fearful"`, `"disgusted"`, `"calm"`, `"neutral"`, or custom label)
+    - `speech_style`: `string` (optional Ming 3.0 `"风格"` delivery style; works alongside zero-shot voice cloning)
+    - `voice_id`: `"US_Emma"` | `"US_James"` | `"UK_George"` | `"UK_Charlotte"` | `"US_Stella"` (built-in Ming 3.0 voice when not cloning via `reference_audio_path`)
+    - `reference_text`: `string` (optional transcript of `reference_audio_path` for acoustic prompt-latent continuation in Ming 3.0 cloning)
+    - `voice_description`: `string` (free-form Director Mode description without `reference_audio_path`/`voice_id`, or folded into `"风格"` when cloning)
+- **`rti_generate_music`** — **Default tool for ALL music, cinematic scores, soundtracks, and songs.** Runs pure-Rust Candle **ACE-Step 1.5 Turbo** (`ace-step-1.5-turbo.safetensors`) to produce a cohesive 48 kHz stereo WAV (`10s`–`600s`).
+  - Required: `prompt` (`string` — rich musical caption describing instrumentation, texture, dynamics, genre, and emotional arc)
+  - Optional:
+    - `label`: Track title (e.g., `"Main Trailer Score"`)
+    - `lyrics`: `string` (omit or pass `"[Instrumental]"` for film scores/instrumentals; provide structured `[Verse]`/`[Chorus]` lyrics for vocal tracks)
+    - `duration_sec`: `number` (`10.0` to `600.0`, default `60.0`)
+    - `bpm`: `integer` (`30`–`300`)
+    - `keyscale`: `string` (e.g., `"D minor"`, `"C major"`, `"F# minor"`)
+    - `timesignature`: `string` (`"2"`, `"3"`, `"4"`, `"6"`)
+    - `vocal_language`: `string` (defaults to `"unknown"` for instrumental, `"en"` for vocal lyrics)
+    - `shift`: `number` (`1.0`, `2.0`, or `3.0`; default `3.0`)
+    - `infer_method`: `"ode"` (default) | `"sde"`
+    - `seed`: `integer` (deterministic seed)
+    - `reference_audio_path`: `string` (optional reference WAV for timbre conditioning)
+    - `runner_id`: `string` (specific runner ID with `ace-step-1.5` installed)
+- **`rti_upsert_profile` / `rti_get_profile` / `rti_list_profiles`** — Create and inspect Continuity Profiles (character/set bible, `forbidden_terms`, `audio_policy: "diegetic_only"` enforcing `non_diegetic_music: N/A`, canonical reference images, default seed).
+- **`rti_extract_continuation`** — Extract exact final PNG frame and trailing 0.25s stereo WAV tail from a completed take for seamless shot-to-shot chaining.
 - **`rti_cancel_job`** — Cancel a queued or running job or take.
   - Input: `{ id: string }` *(required: `job_id` or `take_id`)*
 
-### Sequence Editing
+### Sequence Editing & Timelines
 
-- **`rti_stitch_takes`** — Concatenate or crossfade multiple completed takes/assets into a single master MP4 via FFmpeg and register a new master take.
+- **`rti_generate_timeline`** — Build an ordered interactive timeline (probed durations, cached thumbnails, cumulative timecodes, stitch-ready `stitch_args`, and inline HTML timeline widget) from an ordered list of `take_ids` (supports completed + in-progress takes, sequential playback, 1-click scene continuation, and optional FFmpeg stitching via `rti_stitch_takes`).
+  - Required: `take_ids`: `string[]` — Ordered array of take IDs or asset filenames
+  - Optional: `title` (`string`), `transition` (`"cut"` | `"crossfade"`), `crossfade_duration_sec` (`number`)
+- **`rti_stitch_takes`** — Stitch completed takes into a single master MP4 via FFmpeg with cinema transitions, EBU R128 loudness normalization, and sidechain-ducked ACE-Step 1.5 master score mixing.
   - Optional (provide `take_ids` or `clips`):
     - `take_ids`: `string[]` — Ordered array of take IDs or asset filenames
-    - `clips`: Array of `{ take_id?: string, asset_id?: string, trim_start?: number, trim_end?: number }`
+    - `clips`: Array of `{ take_id?: string, asset_id?: string, trim_start?: number, trim_end?: number, transition?: "cut" | "dissolve" | "wipeleft" | "wiperight" | "smoothleft" | "smoothright" | "slideleft" | "slideright" | "circleopen" | "circleclose" | "fadeblack", transition_duration_sec?: number, dedup_first_frame?: boolean, mute_audio?: boolean }` (pass `mute_audio: true` on vacuum space, title card, or silent visual clips so H3 ambient rumble never competes with or ducks the ACE-Step 1.5 soundtrack)
     - `label`: Master take title (default `"Stitched Master Cut"`)
-    - `transition`: `"cut"` (default) | `"crossfade"`
-    - `crossfade_duration_sec`: `number` (used when `transition` is `"crossfade"`)
+    - `transition`: Default per-cut transition (default `"cut"`; prefer `"cut"` + `dedup_first_frame: true` or motivated `"dissolve"`/`"smoothleft"` over generic `"fadeblack"`)
+    - `crossfade_duration_sec`: `number` (overlap duration for non-cut transitions)
+    - `normalize_audio`: `boolean` (per-clip EBU R128 `loudnorm` so diegetic dialogue/SFX levels match cleanly across shots)
+    - `audio_micro_fade_sec`: `number` (de-click micro-fade at hard-cut seams, default `0.035`)
+    - `score_audio_asset_id`: `string` (take ID or WAV asset filename from `rti_generate_music` / ACE-Step 1.5)
+    - `score_volume_db`: `number` (gain in dB for the score bed, default `-10`)
+    - `ducking`: `boolean` (sidechain-duck score bed under diegetic dialogue/SFX, default `true`)
+    - `score_mute_ranges`: Array of `{ start_sec: number, end_sec: number }` for dramatic smash-cuts to complete silence
 
 ### Inline Chat Generative UI
 
 - **`rti_render_widget`** — Return self-contained HTML5 UI for inline embedding in chat (Antigravity `<agent-embed>`, ChatGPT Interactive Widgets, or Claude HTML Artifacts).
-  - Required: `widget`: `"take-config"` | `"take-player"` | `"sequence-stitcher"`
-  - Optional: `take_id` (`string` for `take-player`), `take_ids` (`string[]` for `sequence-stitcher`), `default_prompt` (`string` for `take-config`), `first_frame_path` (`string` for `take-config`)
+  - Required: `widget`: `"take-config"` | `"take-player"` | `"sequence-stitcher"` | `"timeline"`
+  - Optional: `take_id` (`string` for `take-player`), `take_ids` (`string[]` for `timeline` or `sequence-stitcher`), `title` (`string` for `timeline`), `default_prompt` (`string` for `take-config`), `first_frame_path` (`string` for `take-config`)
 
 ---
 
 ## 5. Standard Chat-First Execution Workflow
 
 1. **Preflight**: Call `rti_list_runners` (or read `rti://runners`) to verify at
-   least one runner is `online` and has the needed `.safetensors` files. If no
-   runner is online, tell the user to start their runner (`rti-runner cli` /
-   desktop app) and sign in.
-2. **Craft & Enqueue**: Structure multi-beat prompts with explicit timing/beats
-   (`Act 1 -> Act 2 -> Act 3`; see [../rti-director/SKILL.md](../rti-director/SKILL.md)
-   for MiniMax H3 visual & audio prompting patterns). Call `rti_generate_take`
-   with `aspect_ratio`, `camera_movement`, `duration_sec`, and any references.
-3. **Monitor**: Poll `rti_get_job_status` with the returned `job_id` or
+   least one runner is `online` and has the needed `.safetensors` files (`minimax-h3`
+   for video, `ace-step-1.5` for music). If no runner is online, tell the user to
+   start their runner (`rti-runner cli` / desktop app) and sign in.
+2. **Create Continuity Profile (Multi-Take Projects)**: Call `rti_upsert_profile`
+   with `audio_policy: "diegetic_only"` (which automatically enforces
+   `non_diegetic_music: N/A`), canonical `character_bible`, `set_bible`,
+   `forbidden_terms`, and `default_seed`.
+3. **Craft & Enqueue Video Takes (No H3 Background Music)**: Structure MiniMax-H3
+   prompts with **`non_diegetic_music: N/A`** by default (and
+   `overall_soundscape: N/A` for pure silent space/title shots; see
+   [../rti-director/SKILL.md](../rti-director/SKILL.md)). Call `rti_generate_take`
+   with `profile_id`, `aspect_ratio`, `camera_movement`, `duration_sec`, and any
+   references.
+4. **Generate Cohesive Music Score with ACE-Step 1.5**: Call **`rti_generate_music`**
+   (`ace-step-1.5-turbo.safetensors`) with a rich musical caption, `duration_sec`
+   matching the full sequence length (`10s`–`600s`), `bpm`, `keyscale`,
+   `timesignature`, and `lyrics: "[Instrumental]"` (or lyrics for vocal songs).
+5. **Monitor**: Poll `rti_get_job_status` with the returned `job_id` or
    `take_id` until `status` is `completed` (or `failed`/`cancelled`).
-4. **Always Present via UI Widget in Chat**: For **every** completed take from
+6. **Stitch with Movie-Like Transitions & Score Mix**: Call `rti_stitch_takes`
+   with `clips` using seamless hard cuts (`transition: "cut"`,
+   `dedup_first_frame: true` on chained I2VA takes) and motivated cinema
+   transitions (`dissolve`, `smoothleft`, `wipeleft`, etc. — avoid generic
+   `fadeblack` dips), plus `score_audio_asset_id` (the ACE-Step 1.5 WAV),
+   `normalize_audio: true`, `ducking: true`, and optional `score_mute_ranges`
+   for dramatic silence drops.
+7. **Always Present via UI Widget in Chat**: For **every** completed take from
    `rti_generate_take` or `rti_stitch_takes`, **always** call
    `rti_render_widget` (`widget: "take-player"`, `take_id`) and display the
    resulting UI widget to the user in chat (alongside `rti_get_asset` if a
    direct download URL is needed). Never respond with only plain-text links.
    - Use pure inline CSS with `var(--token, fallback)` so embeds render across
      light/dark/sandboxed hosts without external CDNs.
-   - Note: For remote/mobile chat clients, `<video>` inside tightly sandboxed
-     iframes may need self-contained `data:video/mp4;base64,...` faststart
-     previews alongside the direct HD MP4 download link.
-5. **Extend or Stitch via Chat**:
-   - **Extend**: Pass the prior take's last frame (`first_frame_path`, plus the
-     same `reference_image_paths` / `reference_audio_path`) into a new
-     `rti_generate_take` call.
-   - **Stitch**: Call `rti_stitch_takes` with the ordered `take_ids` or `clips`
-     (with optional trims and `"crossfade"` transition), then present the master
-     take with `rti_get_asset` and `rti_render_widget`.
+   - Stream video via WebRTC DataChannel / LAN Range HTTP (`/assets/<id>`) rather
+     than base64-inlining large MP4s.
 
 ---
 
 ## 6. Verification & Troubleshooting
 
 - **Server check**: Verify `GET /healthz` returns `200 OK` and `GET /mcp` lists
-  all 9 tools and 3 resources.
+  all 13 tools (including `rti_generate_music` and `rti_upsert_profile`) and 3 resources.
 - **No runner online**: Ensure the runner is running with the same server URL
   and logged in to the same account/tenant.
 - **`.safetensors` error**: Check `model_id` ends in `.safetensors` and matches

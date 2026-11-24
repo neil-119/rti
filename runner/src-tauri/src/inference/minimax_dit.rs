@@ -37,6 +37,121 @@ pub struct MiniMaxPackedConditioning {
     pub text_token_tags: Option<Vec<usize>>,
     pub keyframes: Vec<MiniMaxKeyframeCond>,
     pub refs: Vec<MiniMaxRefCond>,
+    /// Optional immutable Shot-0 Sink latent `[1, 24, 1, H, W]` anchored pre-cursor (MovieRoll Sink+Recent).
+    pub sink_latent: Option<Tensor>,
+    /// Optional event-middle anchor latents `[1, 24, 1, H, W]` attended by shallow blocks only (MovieRoll HieraKV).
+    pub mid_anchors: Vec<Tensor>,
+    /// MovieRoll P5 context noise sigma (`0.0..=0.25`) applied to clean visual history latents while keeping
+    /// AdaLN timestep pinned at `VISUAL_COND_TIMESTEP = 0.999`. `None` uses stock `0.001`.
+    pub context_noise_sigma: Option<f64>,
+    /// Optional deterministic seed for context noise perturbation so chained rollouts are bit-reproducible.
+    pub context_noise_seed: Option<u64>,
+    /// MovieRoll HieraKV depth gate: blocks `[0..k)` attend to `{Sink, MidAnchors, Recent}`, then
+    /// `MidAnchors` are dropped before block `k` so blocks `[k..50)` attend only to `{Sink, Recent}`.
+    pub hierakv_shallow_blocks: Option<usize>,
+}
+
+/// MovieRoll P5 context noise perturbation on clean visual condition patches:
+/// `noised = (1 - sigma) * clean + sigma * eps`, while caller pins AdaLN timestep at `VISUAL_COND_TIMESTEP` (0.999).
+pub fn apply_context_noise_patches(
+    patches: &Tensor,
+    sigma: f64,
+    seed: Option<u64>,
+    stream_tag: u64,
+    device: &Device,
+) -> CandleResult<Tensor> {
+    let s = sigma.clamp(0.0, 0.25);
+    if s <= 0.0 {
+        return Ok(patches.clone());
+    }
+    let noise = crate::inference::minimax_pipeline::seeded_randn(
+        seed,
+        0xC07E_5EED_0000_0000u64 ^ stream_tag,
+        patches.dims(),
+        device,
+    )?;
+    (patches * (1.0 - s))? + (&noise * s)?
+}
+
+/// MovieRoll HieraKV sequence compaction at the shallow->deep block boundary (`_drop_middle_history`).
+/// Drops rows `[drop_start..drop_end)` from `h`, `cos`, `sin` and remaps `mod_segments`,
+/// `audio_seg_start`, and `video_seg_start` so deeper blocks `[k..50)` attend strictly to `{Sink, Recent}`.
+#[allow(clippy::type_complexity)]
+pub fn compact_hierakv_sequence(
+    h: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    mod_segments: &[(usize, usize, usize)],
+    audio_seg_start: usize,
+    video_seg_start: usize,
+    drop_start: usize,
+    drop_end: usize,
+) -> CandleResult<(Tensor, Tensor, Tensor, Vec<(usize, usize, usize)>, usize, usize)> {
+    let total_seq = h.dim(0)?;
+    if drop_end <= drop_start || drop_start >= total_seq {
+        return Ok((
+            h.clone(),
+            cos.clone(),
+            sin.clone(),
+            mod_segments.to_vec(),
+            audio_seg_start,
+            video_seg_start,
+        ));
+    }
+    let drop_end = drop_end.min(total_seq);
+    let drop_len = drop_end - drop_start;
+
+    let drop_rows = |t: &Tensor| -> CandleResult<Tensor> {
+        let mut parts: Vec<Tensor> = Vec::with_capacity(2);
+        if drop_start > 0 {
+            parts.push(t.narrow(0, 0, drop_start)?);
+        }
+        if drop_end < total_seq {
+            parts.push(t.narrow(0, drop_end, total_seq - drop_end)?);
+        }
+        let refs: Vec<&Tensor> = parts.iter().collect();
+        Tensor::cat(&refs, 0)?.contiguous()
+    };
+
+    let h_new = drop_rows(h)?;
+    let cos_new = drop_rows(cos)?;
+    let sin_new = drop_rows(sin)?;
+
+    let mut new_segs = Vec::with_capacity(mod_segments.len());
+    for &(s, e, mrow) in mod_segments {
+        if e <= drop_start {
+            new_segs.push((s, e, mrow));
+        } else if s >= drop_end {
+            new_segs.push((s - drop_len, e - drop_len, mrow));
+        } else {
+            // Segment partially overlaps dropped range: keep non-dropped prefix/suffix pieces.
+            if s < drop_start {
+                new_segs.push((s, drop_start, mrow));
+            }
+            if e > drop_end {
+                new_segs.push((drop_start, e - drop_len, mrow));
+            }
+        }
+    }
+
+    let remap_pos = |pos: usize| -> usize {
+        if pos >= drop_end {
+            pos - drop_len
+        } else if pos > drop_start {
+            drop_start
+        } else {
+            pos
+        }
+    };
+
+    Ok((
+        h_new,
+        cos_new,
+        sin_new,
+        new_segs,
+        remap_pos(audio_seg_start),
+        remap_pos(video_seg_start),
+    ))
 }
 
 /// Linear time shift for flow-matching sigmas
@@ -201,7 +316,7 @@ pub fn build_position_ids(
     build_position_ids_with_offset(s_text, audio_t, target_audio_w, vt, h_lat, w_lat, 0.0, device)
 }
 
-/// Query-blocked scaled dot-product attention.
+/// Query-blocked scaled dot-product attention fallback when FlashAttention-2 is unavailable.
 /// `q_scaled`: [1, H, S, D] (already multiplied by 1/sqrt(D)), `k_trans`: [1, H, D, S], `v`: [1, H, S, D].
 /// Softmax is accumulated in FP32 per query block so peak memory is O(H * q_block * S) instead of O(H * S^2).
 fn blocked_attention(
@@ -211,9 +326,10 @@ fn blocked_attention(
     heads: usize,
     total_seq: usize,
     dtype: DType,
+    score_budget_bytes: usize,
 ) -> CandleResult<Tensor> {
-    const SCORE_BUDGET_BYTES: usize = 1 << 30; // ~1 GiB of FP32 scores per block
-    let q_block = (SCORE_BUDGET_BYTES / (heads * total_seq.max(1) * 4)).clamp(64, total_seq.max(64));
+    let budget = score_budget_bytes.max(256 << 20);
+    let q_block = (budget / (heads * total_seq.max(1) * 4)).clamp(64, total_seq.max(64));
     if q_block >= total_seq {
         let scores = q_scaled.matmul(k_trans)?.to_dtype(DType::F32)?;
         let attn_w = candle_nn::ops::softmax_last_dim(&scores)?.to_dtype(dtype)?;
@@ -232,6 +348,60 @@ fn blocked_attention(
     }
     let refs: Vec<&Tensor> = outs.iter().collect();
     Tensor::cat(&refs, 2)
+}
+
+/// Hardware-accelerated scaled dot-product attention.
+/// Takes `q_shd`, `k_shd`, `v_shd` in `[S, H, D]` layout and returns `[S, H * D]`.
+/// Uses fused CUDA FlashAttention-2 (`candle-flash-attn`) when compiled with `--features flash-attn`
+/// on compatible CUDA GPUs (zero `[H, S, S]` DRAM materialization, zero transpose copies),
+/// falling back gracefully to `blocked_attention` on CPU or non-FlashAttention builds.
+#[allow(clippy::too_many_arguments)]
+fn fast_sdpa(
+    q_shd: &Tensor,
+    k_shd: &Tensor,
+    v_shd: &Tensor,
+    scale: f64,
+    heads: usize,
+    head_dim: usize,
+    total_seq: usize,
+    dtype: DType,
+    use_flash_attn: bool,
+    score_budget_bytes: usize,
+) -> CandleResult<Tensor> {
+    #[cfg(feature = "flash-attn")]
+    if use_flash_attn
+        && q_shd.device().is_cuda()
+        && matches!(dtype, DType::BF16 | DType::F16)
+        && head_dim <= 256
+        && head_dim % 8 == 0
+    {
+        let q_4d = q_shd.contiguous()?.unsqueeze(0)?; // [1, S, H, D]
+        let k_4d = k_shd.contiguous()?.unsqueeze(0)?;
+        let v_4d = v_shd.contiguous()?.unsqueeze(0)?;
+        let out_4d = candle_flash_attn::flash_attn(&q_4d, &k_4d, &v_4d, scale as f32, false)?;
+        return out_4d.squeeze(0)?.reshape((total_seq, heads * head_dim));
+    }
+    let _ = use_flash_attn;
+
+    let q_t = q_shd.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
+    let k_t = k_shd.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
+    let v_t = v_shd.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
+    let q_scaled = (q_t * scale)?.contiguous()?;
+    let k_trans = k_t.transpose(2, 3)?.contiguous()?;
+    let attn_out = blocked_attention(
+        &q_scaled,
+        &k_trans,
+        &v_t,
+        heads,
+        total_seq,
+        dtype,
+        score_budget_bytes,
+    )?;
+    attn_out
+        .squeeze(0)?
+        .transpose(0, 1)?
+        .contiguous()?
+        .reshape((total_seq, heads * head_dim))
 }
 
 /// Generates RoPE cosine and sine tables in FP32 before casting to `dtype`
@@ -323,6 +493,14 @@ fn linear_2d(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> CandleResult
 
 fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> CandleResult<Tensor> {
     let orig_dtype = x.dtype();
+    if x.device().is_cuda() && x.is_contiguous() {
+        let w = if weight.dtype() == orig_dtype && weight.is_contiguous() {
+            weight.clone()
+        } else {
+            weight.to_dtype(orig_dtype)?.contiguous()?
+        };
+        return candle_nn::ops::rms_norm(x, &w, eps as f32);
+    }
     let x_f32 = x.to_dtype(DType::F32)?;
     let var = x_f32.sqr()?.mean_keepdim(candle_core::D::Minus1)?;
     let norm = (var + eps)?.sqrt()?.recip()?;
@@ -350,75 +528,291 @@ pub struct TokenRefinerBlockWeights {
     pub fc2_w: Tensor,
 }
 
-/// Returns true when the host/unified-memory pool has >= 64 GiB RAM (e.g. 128 GB DGX Spark GB10)
-/// so the 50-block DiT can keep pre-converted signed BF16 weights (`~38.5 GB`) resident in memory
-/// instead of re-allocating and converting 200 INT8 weight matrices (`~135 GB` of temporary buffers)
-/// on every single ODE denoising step.
-fn should_preconvert_bf16_weights() -> bool {
-    if let Ok(val) = std::env::var("RTI_PREDEQUANT_BF16") {
-        let v = val.trim().to_ascii_lowercase();
-        if v == "1" || v == "true" || v == "yes" {
-            return true;
-        }
-        if v == "0" || v == "false" || v == "no" {
-            return false;
-        }
+/// Hardware-detected optimization profile for MiniMax-H3 / pi-H3 inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareOptProfile {
+    pub total_mem_gib: u64,
+    /// Pre-convert INT8 ConvRot weights, bake per-channel scales, un-rotate Hadamard `H_256`,
+    /// and fold LoRA deltas into a single contiguous pre-transposed BF16 matrix (`~38.5 GiB`).
+    pub fuse_bf16_unrotated_weights: bool,
+    /// Keep loaded DiT / DWD / Audio VAE models resident in GPU/unified memory across takes.
+    pub keep_models_resident: bool,
+    /// Use fused CUDA FlashAttention-2 (`candle-flash-attn`) when compiled in and running on CUDA.
+    pub use_flash_attn: bool,
+    /// Per-block FP32 score budget for fallback `blocked_attention`.
+    pub attention_score_budget_bytes: usize,
+}
+
+fn parse_env_bool(key: &str) -> Option<bool> {
+    let raw = std::env::var(key).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
     }
+}
+
+/// Detects total unified/system RAM in GiB on Linux (`/proc/meminfo`, e.g. 121 GiB on DGX Spark GB10).
+/// On discrete-GPU hosts (Windows), returns 0 unless overridden so 32 GB discrete GPUs keep INT8-resident weights.
+pub fn detect_unified_memory_gib() -> u64 {
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         for line in meminfo.lines() {
             if let Some(rest) = line.strip_prefix("MemTotal:") {
                 if let Some(kb_str) = rest.split_whitespace().next() {
                     if let Ok(kb) = kb_str.parse::<u64>() {
-                        // >= 64 GiB unified/system memory (DGX Spark GB10 has ~120 GiB)
-                        return kb >= 64 * 1024 * 1024;
+                        return kb / (1024 * 1024);
                     }
                 }
             }
         }
     }
-    false
+    0
+}
+
+pub fn build_hardware_opt_profile(
+    total_mem_gib: u64,
+    is_cuda: bool,
+    auto_unload_models: bool,
+    flash_attn_compiled: bool,
+    disable_flash_attn: bool,
+    fuse_override: Option<bool>,
+    resident_override: Option<bool>,
+    budget_mib_override: Option<usize>,
+) -> HardwareOptProfile {
+    let fuse_bf16_unrotated_weights = fuse_override.unwrap_or(total_mem_gib >= 64);
+    let keep_models_resident = match resident_override {
+        Some(v) => v && !auto_unload_models,
+        None => total_mem_gib >= 96 && !auto_unload_models && is_cuda,
+    };
+    let use_flash_attn = flash_attn_compiled && is_cuda && !disable_flash_attn;
+    let budget_mib = budget_mib_override.unwrap_or(if total_mem_gib >= 64 { 4096 } else { 1024 });
+    HardwareOptProfile {
+        total_mem_gib,
+        fuse_bf16_unrotated_weights,
+        keep_models_resident,
+        use_flash_attn,
+        attention_score_budget_bytes: budget_mib.saturating_mul(1024 * 1024),
+    }
+}
+
+pub fn detect_hardware_opt_profile(device: &Device) -> HardwareOptProfile {
+    let total_mem_gib = detect_unified_memory_gib();
+    let auto_unload = parse_env_bool("RTI_AUTO_UNLOAD_MODELS").unwrap_or(false);
+    let fuse_override = parse_env_bool("RTI_FUSE_BF16_WEIGHTS")
+        .or_else(|| parse_env_bool("RTI_PREDEQUANT_BF16"));
+    let resident_override = parse_env_bool("RTI_RESIDENT_MODEL_CACHE");
+    let disable_flash = parse_env_bool("RTI_DISABLE_FLASH_ATTN").unwrap_or(false);
+    let budget_mib = std::env::var("RTI_ATTENTION_BUDGET_MIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&m| m >= 256);
+    build_hardware_opt_profile(
+        total_mem_gib,
+        device.is_cuda(),
+        auto_unload,
+        cfg!(feature = "flash-attn"),
+        disable_flash,
+        fuse_override,
+        resident_override,
+        budget_mib,
+    )
+}
+
+/// Low-rank LoRA branch attached to an INT8 ConvRot linear layer.
+/// `a_rot_t` (`[in, rank]`) is pre-rotated once at load time by the orthogonal Hadamard matrix `H_256`
+/// so that evaluating on the rotated activation `x_rot = x @ H_256` computes
+/// `(x @ H_256) @ (A @ H_256)^T @ B^T = x @ A^T @ B^T` with zero extra runtime rotations.
+pub struct LoraBranch {
+    pub a_rot_t: Tensor,
+    pub b_t: Tensor,
+    pub scale: f64,
+}
+
+impl LoraBranch {
+    pub fn load_convrot(
+        sf: &SafeTensorsFile,
+        prefix: &str,
+        h_256_f32: &Tensor,
+        device: &Device,
+        dtype: DType,
+    ) -> CandleResult<Self> {
+        let a_key = format!("{}.lora_A.weight", prefix);
+        let b_key = format!("{}.lora_B.weight", prefix);
+        let alpha_key = format!("{}.alpha", prefix);
+
+        let a_f32 = sf.load_tensor(&a_key, device, DType::F32)?;
+        let rank = a_f32.dim(0)?;
+        if rank == 0 {
+            return Err(candle_core::Error::Msg(format!("LoRA '{}' has rank 0", prefix)));
+        }
+        let scale = if sf.contains(&alpha_key) {
+            let alpha_t = sf.load_tensor(&alpha_key, &Device::Cpu, DType::F32)?;
+            let alpha_val = alpha_t.flatten_all()?.to_vec1::<f32>()?
+                .first()
+                .copied()
+                .unwrap_or(rank as f32) as f64;
+            alpha_val / (rank as f64)
+        } else {
+            // ComfyUI `LoRAAdapter.calculate_weight`: absent `.alpha` defaults to scale = 1.0
+            1.0
+        };
+
+        let a_rot_f32 = rotate_activation(&a_f32, h_256_f32, 256)?;
+        let a_rot_t = a_rot_f32.to_dtype(dtype)?.t()?.contiguous()?;
+        let b_t = sf.load_tensor(&b_key, device, dtype)?.t()?.contiguous()?;
+
+        Ok(Self { a_rot_t, b_t, scale })
+    }
+
+    pub fn forward(&self, x_rot: &Tensor) -> CandleResult<Tensor> {
+        let dtype = x_rot.dtype();
+        let a_t = if self.a_rot_t.dtype() == dtype {
+            self.a_rot_t.clone()
+        } else {
+            self.a_rot_t.to_dtype(dtype)?
+        };
+        let b_t = if self.b_t.dtype() == dtype {
+            self.b_t.clone()
+        } else {
+            self.b_t.to_dtype(dtype)?
+        };
+        let delta = x_rot.matmul(&a_t)?.matmul(&b_t)?;
+        if (self.scale - 1.0).abs() < 1e-7 {
+            Ok(delta)
+        } else {
+            delta * self.scale
+        }
+    }
 }
 
 /// INT8 ConvRot linear weight kept resident on the GPU as raw two's-complement bytes (`U8 [out, in]`)
-/// on 32 GB discrete GPUs, or pre-converted once to signed `BF16` (`[out, in]`) on >=64 GB unified-memory
-/// systems (such as the 128 GB NVIDIA GB10 on DGX Spark) to eliminate ~135 GB/step of temporary dequantization traffic.
+/// on 32 GB discrete GPUs, or algebraically fused once at load time into a single unrotated, scale-baked,
+/// LoRA-folded, pre-transposed BF16 matrix (`w_fused_t: [in, out]`) on >=64 GB unified-memory systems
+/// (such as the 128 GB NVIDIA GB10 on DGX Spark) to eliminate Hadamard rotations, FP32 scale casts,
+/// and runtime LoRA GEMMs on every single denoising step.
 pub struct Int8Linear {
     pub w_u8: Option<Tensor>,
     pub w_signed_bf16: Option<Tensor>,
+    /// Pre-unrotated, scale-baked, LoRA-folded, pre-transposed contiguous `[in, out]` weight.
+    pub w_fused_t: Option<Tensor>,
     pub scale_row: Tensor,
+    pub lora: Option<LoraBranch>,
 }
 
 impl Int8Linear {
+    pub fn is_unrotated_fused(&self) -> bool {
+        self.w_fused_t.is_some()
+    }
+
     fn load(sf: &SafeTensorsFile, w_key: &str, s_key: &str, device: &Device) -> CandleResult<Self> {
+        Self::load_with_lora(sf, w_key, s_key, None, device)
+    }
+
+    fn load_with_lora(
+        sf: &SafeTensorsFile,
+        w_key: &str,
+        s_key: &str,
+        lora: Option<LoraBranch>,
+        device: &Device,
+    ) -> CandleResult<Self> {
         let w_u8 = sf.load_raw_u8(w_key, device)?;
         let out_features = w_u8.dim(0)?;
         let scale_row = sf.load_tensor(s_key, device, DType::F32)?.reshape((1, out_features))?;
-        if should_preconvert_bf16_weights() {
-            let w_bf16 = w_u8.to_dtype(DType::BF16)?;
-            let is_neg = w_u8.ge(128u8)?;
-            drop(w_u8);
-            let w_signed = is_neg.where_cond(&w_bf16.affine(1.0, -256.0)?, &w_bf16)?;
-            drop(w_bf16);
-            drop(is_neg);
-            Ok(Self {
-                w_u8: None,
-                w_signed_bf16: Some(w_signed),
-                scale_row,
-            })
-        } else {
-            Ok(Self {
-                w_u8: Some(w_u8),
-                w_signed_bf16: None,
-                scale_row,
-            })
-        }
+        Ok(Self {
+            w_u8: Some(w_u8),
+            w_signed_bf16: None,
+            w_fused_t: None,
+            scale_row,
+            lora,
+        })
     }
 
-    /// Computes `x @ (W_int8 * scale)^T` for 2D `x: [N, in]`.
-    /// The integer weights are converted to BF16 exactly (|w| <= 128 is representable), the matmul runs
-    /// on integer-valued BF16 weights, and the per-output-channel scale is applied to the FP32 output.
+    /// Algebraically fuses `((W_int8 * scale) @ H_256) + lora_scale * (B @ A)` in FP32 once at load time
+    /// and stores the result pre-transposed & contiguous as `[in, out]` in `dtype` (e.g. BF16).
+    /// Because `H_256` is orthogonal and symmetric (`H_256 = H_256^T`, `H_256^2 = I`):
+    ///   `((x @ H_256) @ (W_int8 * scale)^T) + ((x @ H_256) @ (A @ H_256)^T @ B^T)`
+    /// `= x @ ((W_int8 * scale) @ H_256 + lora_scale * (B @ A))^T`.
+    #[allow(clippy::too_many_arguments)]
+    fn load_fused_unrotated(
+        sf: &SafeTensorsFile,
+        w_key: &str,
+        s_key: &str,
+        lora_src: Option<(&SafeTensorsFile, &str)>,
+        h_256_f32: &Tensor,
+        device: &Device,
+        dtype: DType,
+    ) -> CandleResult<Self> {
+        let w_u8 = sf.load_raw_u8(w_key, device)?;
+        let out_features = w_u8.dim(0)?;
+        let scale_col = sf.load_tensor(s_key, device, DType::F32)?.reshape((out_features, 1))?;
+
+        let w_f32 = w_u8.to_dtype(DType::F32)?;
+        let is_neg = w_u8.ge(128u8)?;
+        drop(w_u8);
+        let w_signed = is_neg.where_cond(&w_f32.affine(1.0, -256.0)?, &w_f32)?;
+        drop(w_f32);
+        drop(is_neg);
+
+        let w_scaled = w_signed.broadcast_mul(&scale_col)?;
+        drop(w_signed);
+        let mut w_unrot = rotate_activation(&w_scaled, h_256_f32, 256)?;
+        drop(w_scaled);
+
+        if let Some((asf, prefix)) = lora_src {
+            let a_key = format!("{}.lora_A.weight", prefix);
+            let b_key = format!("{}.lora_B.weight", prefix);
+            let alpha_key = format!("{}.alpha", prefix);
+            let a_f32 = asf.load_tensor(&a_key, device, DType::F32)?;
+            let rank = a_f32.dim(0)?;
+            if rank == 0 {
+                return Err(candle_core::Error::Msg(format!("LoRA '{}' has rank 0", prefix)));
+            }
+            let lora_scale = if asf.contains(&alpha_key) {
+                let alpha_t = asf.load_tensor(&alpha_key, &Device::Cpu, DType::F32)?;
+                let alpha_val = alpha_t
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .first()
+                    .copied()
+                    .unwrap_or(rank as f32) as f64;
+                alpha_val / (rank as f64)
+            } else {
+                1.0
+            };
+            let b_f32 = asf.load_tensor(&b_key, device, DType::F32)?;
+            let mut delta = b_f32.matmul(&a_f32)?;
+            drop(b_f32);
+            drop(a_f32);
+            if (lora_scale - 1.0).abs() >= 1e-7 {
+                delta = (delta * lora_scale)?;
+            }
+            w_unrot = (w_unrot + delta)?;
+        }
+
+        let w_fused_t = w_unrot.to_dtype(dtype)?.t()?.contiguous()?;
+        drop(w_unrot);
+        let scale_row = scale_col.reshape((1, out_features))?;
+        Ok(Self {
+            w_u8: None,
+            w_signed_bf16: None,
+            w_fused_t: Some(w_fused_t),
+            scale_row,
+            lora: None,
+        })
+    }
+
+    /// Computes `x @ W_eff^T` for 2D `x: [N, in]`.
+    /// When `w_fused_t` is present, executes a single contiguous Tensor Core GEMM with zero casts/rotations.
     pub fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
         let dtype = x.dtype();
+        if let Some(ref w_t) = self.w_fused_t {
+            return if w_t.dtype() == dtype {
+                x.matmul(w_t)
+            } else {
+                let w_cast = w_t.to_dtype(dtype)?;
+                x.matmul(&w_cast)
+            };
+        }
         let out = if let Some(ref w_signed) = self.w_signed_bf16 {
             if w_signed.dtype() == dtype {
                 x.matmul(&w_signed.t()?)?
@@ -437,7 +831,13 @@ impl Int8Linear {
         } else {
             return Err(candle_core::Error::Msg("Int8Linear missing weights".into()));
         };
-        out.to_dtype(DType::F32)?.broadcast_mul(&self.scale_row)?.to_dtype(dtype)
+        let base_out = out.to_dtype(DType::F32)?.broadcast_mul(&self.scale_row)?.to_dtype(dtype)?;
+        if let Some(ref lora) = self.lora {
+            let delta = lora.forward(x)?;
+            base_out + delta
+        } else {
+            Ok(base_out)
+        }
     }
 }
 
@@ -476,79 +876,205 @@ pub struct MiniMaxDiT {
     pub tr_blocks: Vec<TokenRefinerBlockWeights>,
     pub blocks: Vec<MiniMaxDiTBlockWeights>,
     pub h_256: Tensor,
+    pub opt_profile: HardwareOptProfile,
+}
+
+/// Pre-final-layer video hidden states captured on the final sampling step for DWD pixel decoding.
+pub struct DiTDwdFeatures {
+    /// Video segment hidden states `[t_lat * (h_lat/2) * (w_lat/2), 5376]` right after block 49.
+    pub video_hidden: Tensor,
+    /// Interpolated low-rank timestep embedding `[8]` (`F32`) for the target video timestep `t_v`.
+    pub t_emb_video: Tensor,
+}
+
+/// Output of one MiniMaxDiT denoising step with optional DWD hidden-state capture.
+pub struct DiTStepOutput {
+    /// Video velocity prediction `[1, 24, t_lat, h_lat, w_lat]` (omitted on final DWD step when unneeded).
+    pub v_pred_video: Option<Tensor>,
+    /// Audio velocity prediction `[1, 32, 2, audio_t]`.
+    pub v_pred_audio: Tensor,
+    /// Captured video hidden states and timestep embedding when `capture_dwd == true`.
+    pub dwd_features: Option<DiTDwdFeatures>,
 }
 
 impl MiniMaxDiT {
     /// Loads MiniMax DiT weights from SafeTensors onto CUDA device
     pub fn load(path: &Path, device: &Device, dtype: DType) -> CandleResult<Self> {
+        Self::load_with_adapter(path, None, device, dtype)
+    }
+
+    /// Loads base MiniMax DiT weights with an optional Lakonik `pi-H3` INT8 ConvRot + LoRA adapter overlay
+    /// (e.g. `pi_h3_2step_dwd_adapter_int8_convrot.safetensors`).
+    pub fn load_with_adapter(
+        path: &Path,
+        adapter_path: Option<&Path>,
+        device: &Device,
+        dtype: DType,
+    ) -> CandleResult<Self> {
         let t0 = Instant::now();
-        println!("[RTI Pure Rust DiT] Loading MiniMax DiT SafeTensors weights from {:?} onto {:?}...", path, device);
+        if let Some(ap) = adapter_path {
+            println!(
+                "[RTI Pure Rust DiT] Loading MiniMax DiT base {:?} + adapter {:?} onto {:?}...",
+                path, ap, device
+            );
+        } else {
+            println!(
+                "[RTI Pure Rust DiT] Loading MiniMax DiT SafeTensors weights from {:?} onto {:?}...",
+                path, device
+            );
+        }
 
         let sf = SafeTensorsFile::open(path)?;
+        let adapter_sf = match adapter_path {
+            Some(ap) => Some(SafeTensorsFile::open(ap)?),
+            None => None,
+        };
+        let load_overlay = |name: &str, dt: DType| -> CandleResult<Tensor> {
+            if let Some(ref asf) = adapter_sf {
+                if asf.contains(name) {
+                    return asf.load_tensor(name, device, dt);
+                }
+            }
+            sf.load_tensor(name, device, dt)
+        };
 
-        let adaln_t_table = sf.load_tensor("adaln_t_table", device, DType::F32)?;
-        let inv_freq = sf.load_tensor("rope.inv_freq", device, DType::F32)?;
+        let h_256_f32 = build_hadamard_matrix(256, device, DType::F32)?;
+        let h_256 = h_256_f32.to_dtype(dtype)?;
+
+        let adaln_t_table = load_overlay("adaln_t_table", DType::F32)?;
+        let inv_freq = load_overlay("rope.inv_freq", DType::F32)?;
 
         // Keep input/output patch projections in FP32 to match upstream reference precision
-        let video_patch_proj_w = sf.load_tensor("video_patch_proj.weight", device, DType::F32)?;
-        let video_patch_proj_b = sf.load_tensor("video_patch_proj.bias", device, DType::F32)?;
-        let audio_patch_proj_w = sf.load_tensor("audio_patch_proj.weight", device, DType::F32)?;
-        let audio_patch_proj_b = sf.load_tensor("audio_patch_proj.bias", device, DType::F32)?;
+        let video_patch_proj_w = load_overlay("video_patch_proj.weight", DType::F32)?;
+        let video_patch_proj_b = load_overlay("video_patch_proj.bias", DType::F32)?;
+        let audio_patch_proj_w = load_overlay("audio_patch_proj.weight", DType::F32)?;
+        let audio_patch_proj_b = load_overlay("audio_patch_proj.bias", DType::F32)?;
 
-        let condition_proj_w = sf.load_tensor("condition_proj.weight", device, dtype)?;
-        let condition_proj_b = sf.load_tensor("condition_proj.bias", device, dtype)?;
-        let refiner_final_norm = sf.load_tensor("token_refiner.final_norm.weight", device, dtype)?;
+        let condition_proj_w = load_overlay("condition_proj.weight", dtype)?;
+        let condition_proj_b = load_overlay("condition_proj.bias", dtype)?;
+        let refiner_final_norm = load_overlay("token_refiner.final_norm.weight", dtype)?;
 
-        let final_norm_w = sf.load_tensor("final_layer.norm.weight", device, dtype)?;
-        let final_adaln_w = sf.load_tensor("final_layer.adaln_proj.linear.weight", device, DType::F32)?;
-        let final_adaln_b = sf.load_tensor("final_layer.adaln_proj.linear.bias", device, DType::F32)?;
-        let final_video_out_w = sf.load_tensor("final_layer.video_out.weight", device, DType::F32)?;
-        let final_video_out_b = sf.load_tensor("final_layer.video_out.bias", device, DType::F32)?;
-        let final_audio_out_w = sf.load_tensor("final_layer.audio_out.weight", device, DType::F32)?;
-        let final_audio_out_b = sf.load_tensor("final_layer.audio_out.bias", device, DType::F32)?;
+        let final_norm_w = load_overlay("final_layer.norm.weight", dtype)?;
+        let final_adaln_w = load_overlay("final_layer.adaln_proj.linear.weight", DType::F32)?;
+        let final_adaln_b = load_overlay("final_layer.adaln_proj.linear.bias", DType::F32)?;
+        let final_video_out_w = load_overlay("final_layer.video_out.weight", DType::F32)?;
+        let final_video_out_b = load_overlay("final_layer.video_out.bias", DType::F32)?;
+        let final_audio_out_w = load_overlay("final_layer.audio_out.weight", DType::F32)?;
+        let final_audio_out_b = load_overlay("final_layer.audio_out.bias", DType::F32)?;
 
         let mut tr_blocks = Vec::with_capacity(2);
         for b in 0..2 {
             let p = format!("token_refiner.blocks.{}.", b);
             tr_blocks.push(TokenRefinerBlockWeights {
-                norm1: sf.load_tensor(&format!("{}norm1.weight", p), device, dtype)?,
-                qkv_w: sf.load_tensor(&format!("{}attn.qkv_proj.weight", p), device, dtype)?,
-                qn_w: sf.load_tensor(&format!("{}attn.q_norm.weight", p), device, dtype)?,
-                kn_w: sf.load_tensor(&format!("{}attn.k_norm.weight", p), device, dtype)?,
-                out_w: sf.load_tensor(&format!("{}attn.out_proj.weight", p), device, dtype)?,
-                norm2: sf.load_tensor(&format!("{}norm2.weight", p), device, dtype)?,
-                fc1_w: sf.load_tensor(&format!("{}mlp.fc1.weight", p), device, dtype)?,
-                fc2_w: sf.load_tensor(&format!("{}mlp.fc2.weight", p), device, dtype)?,
+                norm1: load_overlay(&format!("{}norm1.weight", p), dtype)?,
+                qkv_w: load_overlay(&format!("{}attn.qkv_proj.weight", p), dtype)?,
+                qn_w: load_overlay(&format!("{}attn.q_norm.weight", p), dtype)?,
+                kn_w: load_overlay(&format!("{}attn.k_norm.weight", p), dtype)?,
+                out_w: load_overlay(&format!("{}attn.out_proj.weight", p), dtype)?,
+                norm2: load_overlay(&format!("{}norm2.weight", p), dtype)?,
+                fc1_w: load_overlay(&format!("{}mlp.fc1.weight", p), dtype)?,
+                fc2_w: load_overlay(&format!("{}mlp.fc2.weight", p), dtype)?,
             });
         }
 
-        println!("[RTI Pure Rust DiT] Loading 50 Transformer blocks with INT8-resident ConvRot weights (dequantized per use)...");
+        let opt_profile = detect_hardware_opt_profile(device);
+        println!(
+            "[RTI Pure Rust DiT] Hardware Opt Profile: unified_ram={} GiB | fused_unrot_bf16={} | flash_attn={} | resident_cache={} | attn_budget={} MiB",
+            opt_profile.total_mem_gib,
+            opt_profile.fuse_bf16_unrotated_weights,
+            opt_profile.use_flash_attn,
+            opt_profile.keep_models_resident,
+            opt_profile.attention_score_budget_bytes / (1024 * 1024)
+        );
+        if opt_profile.fuse_bf16_unrotated_weights {
+            println!("[RTI Pure Rust DiT] Loading 50 Transformer blocks with FUSED unrotated BF16 + Scale + LoRA weights...");
+        } else {
+            println!("[RTI Pure Rust DiT] Loading 50 Transformer blocks with INT8-resident ConvRot weights...");
+        }
         let mut blocks = Vec::with_capacity(50);
+        let mut lora_layers_loaded = 0usize;
+        let mut full_replaced_layers = 0usize;
+
         for i in 0..50 {
             let p = format!("blocks.{}.", i);
-            let load_int8 = |name: &str| -> CandleResult<Int8Linear> {
-                Int8Linear::load(&sf, &format!("{}{}.weight", p, name), &format!("{}{}.weight_scale", p, name), device)
+            let mut load_int8_overlay = |name: &str| -> CandleResult<Int8Linear> {
+                let layer_prefix = format!("{}{}", p, name);
+                let w_key = format!("{}.weight", layer_prefix);
+                let s_key = format!("{}.weight_scale", layer_prefix);
+                if let Some(ref asf) = adapter_sf {
+                    if asf.contains(&w_key) && asf.contains(&s_key) {
+                        full_replaced_layers += 1;
+                        return if opt_profile.fuse_bf16_unrotated_weights {
+                            Int8Linear::load_fused_unrotated(asf, &w_key, &s_key, None, &h_256_f32, device, dtype)
+                        } else {
+                            Int8Linear::load(asf, &w_key, &s_key, device)
+                        };
+                    }
+                    let lora_a_key = format!("{}.lora_A.weight", layer_prefix);
+                    let lora_b_key = format!("{}.lora_B.weight", layer_prefix);
+                    if asf.contains(&lora_a_key) && asf.contains(&lora_b_key) {
+                        lora_layers_loaded += 1;
+                        return if opt_profile.fuse_bf16_unrotated_weights {
+                            Int8Linear::load_fused_unrotated(
+                                &sf,
+                                &w_key,
+                                &s_key,
+                                Some((asf, &layer_prefix)),
+                                &h_256_f32,
+                                device,
+                                dtype,
+                            )
+                        } else {
+                            let lora = LoraBranch::load_convrot(asf, &layer_prefix, &h_256_f32, device, dtype)?;
+                            Int8Linear::load_with_lora(&sf, &w_key, &s_key, Some(lora), device)
+                        };
+                    }
+                }
+                if opt_profile.fuse_bf16_unrotated_weights {
+                    Int8Linear::load_fused_unrotated(&sf, &w_key, &s_key, None, &h_256_f32, device, dtype)
+                } else {
+                    Int8Linear::load(&sf, &w_key, &s_key, device)
+                }
             };
-            let adaln_w = sf.load_tensor(&format!("{}adaln_proj.linear.weight", p), device, DType::F32)?;
+
+            let adaln_w = load_overlay(&format!("{}adaln_proj.linear.weight", p), DType::F32)?;
             let adaln_wt = adaln_w.t()?.contiguous()?;
             drop(adaln_w);
 
+            let adaln_b = load_overlay(&format!("{}adaln_proj.linear.bias", p), DType::F32)?;
+            let norm1_w = load_overlay(&format!("{}norm1.weight", p), dtype)?;
+            let norm2_w = load_overlay(&format!("{}norm2.weight", p), dtype)?;
+            let q_norm_w = load_overlay(&format!("{}attn.q_norm.weight", p), dtype)?;
+            let k_norm_w = load_overlay(&format!("{}attn.k_norm.weight", p), dtype)?;
+            let qkv = load_int8_overlay("attn.qkv_proj")?;
+            let out = load_int8_overlay("attn.out_proj")?;
+            let fc1 = load_int8_overlay("mlp.fc1")?;
+            let fc2 = load_int8_overlay("mlp.fc2")?;
+
             blocks.push(MiniMaxDiTBlockWeights {
                 adaln_wt,
-                adaln_b: sf.load_tensor(&format!("{}adaln_proj.linear.bias", p), device, DType::F32)?,
-                norm1_w: sf.load_tensor(&format!("{}norm1.weight", p), device, dtype)?,
-                norm2_w: sf.load_tensor(&format!("{}norm2.weight", p), device, dtype)?,
-                q_norm_w: sf.load_tensor(&format!("{}attn.q_norm.weight", p), device, dtype)?,
-                k_norm_w: sf.load_tensor(&format!("{}attn.k_norm.weight", p), device, dtype)?,
-                qkv: load_int8("attn.qkv_proj")?,
-                out: load_int8("attn.out_proj")?,
-                fc1: load_int8("mlp.fc1")?,
-                fc2: load_int8("mlp.fc2")?,
+                adaln_b,
+                norm1_w,
+                norm2_w,
+                q_norm_w,
+                k_norm_w,
+                qkv,
+                out,
+                fc1,
+                fc2,
             });
         }
 
-        let h_256 = build_hadamard_matrix(256, device, dtype)?;
-        println!("[RTI Pure Rust DiT] Loaded in {:.2?}!", t0.elapsed());
+        if adapter_sf.is_some() {
+            println!(
+                "[RTI Pure Rust DiT] Loaded base + adapter in {:.2?} (LoRA layers={}, full INT8 ConvRot replacements={})!",
+                t0.elapsed(),
+                lora_layers_loaded,
+                full_replaced_layers
+            );
+        } else {
+            println!("[RTI Pure Rust DiT] Loaded in {:.2?}!", t0.elapsed());
+        }
 
         Ok(Self {
             adaln_t_table,
@@ -570,6 +1096,7 @@ impl MiniMaxDiT {
             tr_blocks,
             blocks,
             h_256,
+            opt_profile,
         })
     }
 
@@ -666,19 +1193,24 @@ impl MiniMaxDiT {
         Tensor::stack(&t_embs, 0)
     }
 
-    /// Evaluates the 50 DiT blocks and FinalLayer over a packed sequence `[S, 5376]`, returning `(v_pred_video, v_pred_audio)`.
+    /// Evaluates the 50 DiT blocks and FinalLayer over a packed sequence `[S, 5376]`.
+    /// When `capture_dwd == true`, captures pre-final-layer video hidden states `h[va:vb]` and
+    /// `t_emb_all[t_row_v]` for direct DWD pixel decoding AND ALSO evaluates `final_layer.video_out`
+    /// (< 2 ms) so dual-head latent tail handoff gets exact `v_pred_video` alongside DWD pixels.
+    /// When `hierakv_drop_range == Some((k, start, end))`, drops mid-anchor rows `[start..end)`
+    /// right before block `k` (MovieRoll HieraKV shallow-full / deep-sink-recent compression).
     #[allow(clippy::too_many_arguments)]
-    fn run_blocks_and_final(
+    fn run_blocks_and_final_ex(
         &self,
         mut h: Tensor,
         pos_ids: &Tensor,
         t_emb_all: &Tensor,
         unique_t_len: usize,
         mod_segments: &[(usize, usize, usize)],
-        video_seg_start: usize,
+        mut video_seg_start: usize,
         s_video: usize,
         t_row_v: usize,
-        audio_seg_start: usize,
+        mut audio_seg_start: usize,
         s_audio: usize,
         t_row_a: usize,
         t_lat: usize,
@@ -686,15 +1218,42 @@ impl MiniMaxDiT {
         w_lat: usize,
         audio_t: usize,
         dtype: DType,
-    ) -> CandleResult<(Tensor, Tensor)> {
-        let total_seq = h.dim(0)?;
-        let (cos, sin) = build_3d_rope_table(pos_ids, &self.inv_freq, dtype)?;
+        capture_dwd: bool,
+        hierakv_drop_range: Option<(usize, usize, usize)>,
+        on_block: Option<&dyn Fn(usize, usize)>,
+    ) -> CandleResult<DiTStepOutput> {
+        let mut total_seq = h.dim(0)?;
+        let (mut cos, mut sin) = build_3d_rope_table(pos_ids, &self.inv_freq, dtype)?;
+        let mut active_mod_segments: Vec<(usize, usize, usize)> = mod_segments.to_vec();
 
         let heads = 56;
         let head_dim = 128;
         let scale = 1.0 / (head_dim as f64).sqrt();
+        let num_blocks = self.blocks.len();
 
-        for block in &self.blocks {
+        for (block_idx, block) in self.blocks.iter().enumerate() {
+            if let Some((drop_at_block, drop_start, drop_end)) = hierakv_drop_range {
+                if block_idx == drop_at_block && drop_end > drop_start {
+                    let (h_c, cos_c, sin_c, segs_c, aud_c, vid_c) = compact_hierakv_sequence(
+                        &h,
+                        &cos,
+                        &sin,
+                        &active_mod_segments,
+                        audio_seg_start,
+                        video_seg_start,
+                        drop_start,
+                        drop_end,
+                    )?;
+                    h = h_c;
+                    cos = cos_c;
+                    sin = sin_c;
+                    active_mod_segments = segs_c;
+                    audio_seg_start = aud_c;
+                    video_seg_start = vid_c;
+                    total_seq = h.dim(0)?;
+                }
+            }
+
             let m = t_emb_all.dim(0)?;
             let adaln_out = t_emb_all
                 .matmul(&block.adaln_wt)?
@@ -710,8 +1269,8 @@ impl MiniMaxDiT {
             let gate_mlp = adaln_out.get_on_dim(1, 5)?;
 
             let h_norm1 = rms_norm(&h, &block.norm1_w, 1e-5)?;
-            let mut h_mod_vec = Vec::with_capacity(mod_segments.len());
-            for &(start, end, mod_row) in mod_segments {
+            let mut h_mod_vec = Vec::with_capacity(active_mod_segments.len());
+            for &(start, end, mod_row) in &active_mod_segments {
                 let seg = h_norm1.narrow(0, start, end - start)?;
                 let sc = scale_msa.get(mod_row)?;
                 let sh = shift_msa.get(mod_row)?;
@@ -719,8 +1278,12 @@ impl MiniMaxDiT {
             }
             let h_mod = Tensor::cat(&h_mod_vec.iter().collect::<Vec<_>>(), 0)?;
 
-            let qkv_rot = rotate_activation(&h_mod, &self.h_256, 256)?;
-            let qkv = block.qkv.forward(&qkv_rot)?;
+            let qkv = if block.qkv.is_unrotated_fused() {
+                block.qkv.forward(&h_mod)?
+            } else {
+                let qkv_rot = rotate_activation(&h_mod, &self.h_256, 256)?;
+                block.qkv.forward(&qkv_rot)?
+            };
             let q_raw = qkv.narrow(1, 0, heads * head_dim)?;
             let k_raw = qkv.narrow(1, heads * head_dim, heads * head_dim)?;
             let v_raw = qkv.narrow(1, 2 * heads * head_dim, heads * head_dim)?;
@@ -728,24 +1291,28 @@ impl MiniMaxDiT {
             let (q_rot, k_rot) = apply_split_half_rope(&q_raw, &k_raw, &cos, &sin, &block.q_norm_w, &block.k_norm_w)?;
             let v = v_raw.reshape((total_seq, heads, head_dim))?;
 
-            let q_t = q_rot.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
-            let k_t = k_rot.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
-            let v_t = v.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
+            let attn_flat = fast_sdpa(
+                &q_rot,
+                &k_rot,
+                &v,
+                scale,
+                heads,
+                head_dim,
+                total_seq,
+                dtype,
+                self.opt_profile.use_flash_attn,
+                self.opt_profile.attention_score_budget_bytes,
+            )?;
 
-            let q_scaled = (q_t * scale)?.contiguous()?;
-            let k_trans = k_t.transpose(2, 3)?.contiguous()?;
-            let attn_out = blocked_attention(&q_scaled, &k_trans, &v_t, heads, total_seq, dtype)?;
-            let attn_flat = attn_out
-                .squeeze(0)?
-                .transpose(0, 1)?
-                .contiguous()?
-                .reshape((total_seq, heads * head_dim))?;
+            let attn_proj = if block.out.is_unrotated_fused() {
+                block.out.forward(&attn_flat)?
+            } else {
+                let attn_rot = rotate_activation(&attn_flat, &self.h_256, 256)?;
+                block.out.forward(&attn_rot)?
+            };
 
-            let attn_rot = rotate_activation(&attn_flat, &self.h_256, 256)?;
-            let attn_proj = block.out.forward(&attn_rot)?;
-
-            let mut h_attn_vec = Vec::with_capacity(mod_segments.len());
-            for &(start, end, mod_row) in mod_segments {
+            let mut h_attn_vec = Vec::with_capacity(active_mod_segments.len());
+            for &(start, end, mod_row) in &active_mod_segments {
                 let x_seg = h.narrow(0, start, end - start)?;
                 let proj_seg = attn_proj.narrow(0, start, end - start)?;
                 let g = gate_msa.get(mod_row)?;
@@ -754,8 +1321,8 @@ impl MiniMaxDiT {
             h = Tensor::cat(&h_attn_vec.iter().collect::<Vec<_>>(), 0)?;
 
             let h_norm2 = rms_norm(&h, &block.norm2_w, 1e-5)?;
-            let mut h_mlp_vec = Vec::with_capacity(mod_segments.len());
-            for &(start, end, mod_row) in mod_segments {
+            let mut h_mlp_vec = Vec::with_capacity(active_mod_segments.len());
+            for &(start, end, mod_row) in &active_mod_segments {
                 let seg = h_norm2.narrow(0, start, end - start)?;
                 let sc = scale_mlp.get(mod_row)?;
                 let sh = shift_mlp.get(mod_row)?;
@@ -763,24 +1330,39 @@ impl MiniMaxDiT {
             }
             let h_mlp_mod = Tensor::cat(&h_mlp_vec.iter().collect::<Vec<_>>(), 0)?;
 
-            let fc1_rot = rotate_activation(&h_mlp_mod, &self.h_256, 256)?;
-            let fc1_out = block.fc1.forward(&fc1_rot)?;
+            let fc1_out = if block.fc1.is_unrotated_fused() {
+                block.fc1.forward(&h_mlp_mod)?
+            } else {
+                let fc1_rot = rotate_activation(&h_mlp_mod, &self.h_256, 256)?;
+                block.fc1.forward(&fc1_rot)?
+            };
             let inner_dim = fc1_out.dim(1)? / 2;
             let gate = fc1_out.narrow(1, 0, inner_dim)?;
             let up = fc1_out.narrow(1, inner_dim, inner_dim)?;
             let mlp_act = (silu(&gate)? * up)?;
 
-            let fc2_rot = rotate_activation(&mlp_act, &self.h_256, 256)?;
-            let mlp_out = block.fc2.forward(&fc2_rot)?;
+            let mlp_out = if block.fc2.is_unrotated_fused() {
+                block.fc2.forward(&mlp_act)?
+            } else {
+                let fc2_rot = rotate_activation(&mlp_act, &self.h_256, 256)?;
+                block.fc2.forward(&fc2_rot)?
+            };
 
-            let mut h_final_vec = Vec::with_capacity(mod_segments.len());
-            for &(start, end, mod_row) in mod_segments {
+            let mut h_final_vec = Vec::with_capacity(active_mod_segments.len());
+            for &(start, end, mod_row) in &active_mod_segments {
                 let x_seg = h.narrow(0, start, end - start)?;
                 let out_seg = mlp_out.narrow(0, start, end - start)?;
                 let g = gate_mlp.get(mod_row)?;
                 h_final_vec.push((x_seg + out_seg.broadcast_mul(&g)?)?);
             }
             h = Tensor::cat(&h_final_vec.iter().collect::<Vec<_>>(), 0)?;
+
+            let done = block_idx + 1;
+            if done % 5 == 0 || done == num_blocks {
+                if let Some(cb) = on_block {
+                    cb(done, num_blocks);
+                }
+            }
         }
 
         let fin_adaln = linear_2d(t_emb_all, &self.final_adaln_w, Some(&self.final_adaln_b))?
@@ -789,12 +1371,25 @@ impl MiniMaxDiT {
         let scale = fin_adaln.get_on_dim(1, 1)?;
 
         let video_h = h.narrow(0, video_seg_start, s_video)?;
-        let video_norm = rms_norm(&video_h, &self.final_norm_w, 1e-5)?.to_dtype(DType::F32)?;
-        let sc_v = scale.get(t_row_v)?;
-        let sh_v = shift.get(t_row_v)?;
-        let h_fin_v = video_norm.broadcast_mul(&(sc_v + 1.0)?)?.broadcast_add(&sh_v)?;
-        let video_out = linear_2d(&h_fin_v, &self.final_video_out_w, Some(&self.final_video_out_b))?;
-        let v_pred_video = unpatchify_video(&video_out, t_lat, h_lat / 2, w_lat / 2, 24)?.to_dtype(dtype)?;
+        let dwd_features = if capture_dwd {
+            let t_emb_video = t_emb_all.get(t_row_v)?.contiguous()?;
+            Some(DiTDwdFeatures {
+                video_hidden: video_h.contiguous()?,
+                t_emb_video,
+            })
+        } else {
+            None
+        };
+        // Always evaluate `final_layer.video_out` (< 2 ms) so pi-H3 DWD receives BOTH direct
+        // pixel hidden states AND exact denoised 3D latent velocity for zero-roundtrip continuation.
+        let v_pred_video = {
+            let video_norm = rms_norm(&video_h, &self.final_norm_w, 1e-5)?.to_dtype(DType::F32)?;
+            let sc_v = scale.get(t_row_v)?;
+            let sh_v = shift.get(t_row_v)?;
+            let h_fin_v = video_norm.broadcast_mul(&(sc_v + 1.0)?)?.broadcast_add(&sh_v)?;
+            let video_out = linear_2d(&h_fin_v, &self.final_video_out_w, Some(&self.final_video_out_b))?;
+            Some(unpatchify_video(&video_out, t_lat, h_lat / 2, w_lat / 2, 24)?.to_dtype(dtype)?)
+        };
 
         let audio_h = h.narrow(0, audio_seg_start, s_audio)?;
         let audio_norm = rms_norm(&audio_h, &self.final_norm_w, 1e-5)?.to_dtype(DType::F32)?;
@@ -804,7 +1399,11 @@ impl MiniMaxDiT {
         let audio_out = linear_2d(&h_fin_a, &self.final_audio_out_w, Some(&self.final_audio_out_b))?;
         let v_pred_audio = unpack_audio(&audio_out, 2, audio_t, 32)?.to_dtype(dtype)?;
 
-        Ok((v_pred_video, v_pred_audio))
+        Ok(DiTStepOutput {
+            v_pred_video,
+            v_pred_audio,
+            dwd_features,
+        })
     }
 
     /// Executes one flow-matching forward denoising step with explicit audio sigma override.
@@ -818,6 +1417,61 @@ impl MiniMaxDiT {
         time_offset: f64,
         device: &Device,
     ) -> CandleResult<(Tensor, Tensor)> {
+        let out = self.forward_step_with_audio_sigma_ex(
+            video_latents,
+            audio_latents,
+            sigma_val,
+            audio_sigma_override,
+            refined_text,
+            time_offset,
+            false,
+            device,
+        )?;
+        let v_pred_video = out
+            .v_pred_video
+            .ok_or_else(|| candle_core::Error::Msg("Expected video velocity output".into()))?;
+        Ok((v_pred_video, out.v_pred_audio))
+    }
+
+    /// Executes one flow-matching forward denoising step with explicit audio sigma override and optional DWD feature capture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_with_audio_sigma_ex(
+        &self,
+        video_latents: &Tensor,
+        audio_latents: &Tensor,
+        sigma_val: f64,
+        audio_sigma_override: Option<f64>,
+        refined_text: &Tensor,
+        time_offset: f64,
+        capture_dwd: bool,
+        device: &Device,
+    ) -> CandleResult<DiTStepOutput> {
+        self.forward_step_with_audio_sigma_progress(
+            video_latents,
+            audio_latents,
+            sigma_val,
+            audio_sigma_override,
+            refined_text,
+            time_offset,
+            capture_dwd,
+            device,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_with_audio_sigma_progress(
+        &self,
+        video_latents: &Tensor,
+        audio_latents: &Tensor,
+        sigma_val: f64,
+        audio_sigma_override: Option<f64>,
+        refined_text: &Tensor,
+        time_offset: f64,
+        capture_dwd: bool,
+        device: &Device,
+        on_block: Option<&dyn Fn(usize, usize)>,
+    ) -> CandleResult<DiTStepOutput> {
         let dtype = video_latents.dtype();
         let dims = video_latents.dims();
         let (_b, _c, t_lat, h_lat, w_lat) = (dims[0], dims[1], dims[2], dims[3], dims[4]);
@@ -874,7 +1528,7 @@ impl MiniMaxDiT {
             (s_text + s_audio, s_text + s_audio + s_video, t_row_v * 3 + 0),
         ];
 
-        self.run_blocks_and_final(
+        self.run_blocks_and_final_ex(
             h,
             &pos_ids,
             &t_emb_all,
@@ -891,6 +1545,9 @@ impl MiniMaxDiT {
             w_lat,
             audio_t,
             dtype,
+            capture_dwd,
+            None,
+            on_block,
         )
     }
 
@@ -907,8 +1564,75 @@ impl MiniMaxDiT {
         cond: &MiniMaxPackedConditioning,
         device: &Device,
     ) -> CandleResult<(Tensor, Tensor)> {
-        if cond.keyframes.is_empty() && cond.refs.is_empty() && cond.text_token_tags.is_none() {
-            return self.forward_step(video_latents, audio_latents, sigma_val, refined_text, device);
+        let out = self.forward_step_packed_dwd(
+            video_latents,
+            audio_latents,
+            sigma_val,
+            refined_text,
+            cond,
+            false,
+            device,
+        )?;
+        let v_pred_video = out
+            .v_pred_video
+            .ok_or_else(|| candle_core::Error::Msg("Expected video velocity output".into()))?;
+        Ok((v_pred_video, out.v_pred_audio))
+    }
+
+    /// Executes one packed flow-matching forward step with optional DWD pre-final-layer video hidden-state capture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_packed_dwd(
+        &self,
+        video_latents: &Tensor,
+        audio_latents: &Tensor,
+        sigma_val: f64,
+        refined_text: &Tensor,
+        cond: &MiniMaxPackedConditioning,
+        capture_dwd: bool,
+        device: &Device,
+    ) -> CandleResult<DiTStepOutput> {
+        self.forward_step_packed_dwd_with_progress(
+            video_latents,
+            audio_latents,
+            sigma_val,
+            refined_text,
+            cond,
+            capture_dwd,
+            device,
+            None,
+        )
+    }
+
+    /// Executes one packed flow-matching forward step with optional DWD capture and per-block progress callback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_packed_dwd_with_progress(
+        &self,
+        video_latents: &Tensor,
+        audio_latents: &Tensor,
+        sigma_val: f64,
+        refined_text: &Tensor,
+        cond: &MiniMaxPackedConditioning,
+        capture_dwd: bool,
+        device: &Device,
+        on_block: Option<&dyn Fn(usize, usize)>,
+    ) -> CandleResult<DiTStepOutput> {
+        if cond.keyframes.is_empty()
+            && cond.refs.is_empty()
+            && cond.sink_latent.is_none()
+            && cond.mid_anchors.is_empty()
+            && cond.text_token_tags.is_none()
+        {
+            return self.forward_step_with_audio_sigma_progress(
+                video_latents,
+                audio_latents,
+                sigma_val,
+                None,
+                refined_text,
+                0.0,
+                capture_dwd,
+                device,
+                on_block,
+            );
         }
 
         let dtype = video_latents.dtype();
@@ -919,6 +1643,10 @@ impl MiniMaxDiT {
 
         let vp_wt = self.video_patch_proj_w.t()?.contiguous()?;
         let ap_wt = self.audio_patch_proj_w.t()?.contiguous()?;
+        let sigma_ctx = cond
+            .context_noise_sigma
+            .unwrap_or(1.0 - VISUAL_COND_TIMESTEP)
+            .clamp(0.0, 0.25);
 
         let project_video_patches = |patches: &Tensor| -> CandleResult<Tensor> {
             patches
@@ -930,11 +1658,17 @@ impl MiniMaxDiT {
             let patches = patchify_video(&lat.to_dtype(DType::F32)?)?;
             project_video_patches(&patches)
         };
-        let project_cond_video = |lat: &Tensor| -> CandleResult<Tensor> {
+        let project_cond_video = |lat: &Tensor, stream_tag: u64| -> CandleResult<Tensor> {
             let patches = patchify_video(&lat.to_dtype(DType::F32)?)?;
-            // Match upstream `_cond_video_rows` condition noise augmentation (`VISUAL_COND_TIMESTEP = 0.999`)
-            let noise = Tensor::randn(0.0f32, 1.0f32, patches.dims(), device)?;
-            let aug_patches = ((&patches * VISUAL_COND_TIMESTEP)? + (&noise * (1.0 - VISUAL_COND_TIMESTEP))?)?;
+            // MovieRoll P5 context noise: perturb clean history by `sigma_ctx` while keeping
+            // AdaLN conditioning timestep pinned at `VISUAL_COND_TIMESTEP = 0.999`.
+            let aug_patches = apply_context_noise_patches(
+                &patches,
+                sigma_ctx,
+                cond.context_noise_seed,
+                stream_tag,
+                device,
+            )?;
             project_video_patches(&aug_patches)
         };
         let project_audio = |lat: &Tensor| -> CandleResult<Tensor> {
@@ -952,6 +1686,8 @@ impl MiniMaxDiT {
             Text,
             Cond,
             CondAudio,
+            Sink,
+            MidAnchor,
             RefImg,
             RefAudio,
             Audio,
@@ -961,7 +1697,7 @@ impl MiniMaxDiT {
             fn tag(self) -> usize {
                 match self {
                     SegKind::Text => 1,
-                    SegKind::Cond | SegKind::RefImg | SegKind::Video => 0,
+                    SegKind::Cond | SegKind::Sink | SegKind::MidAnchor | SegKind::RefImg | SegKind::Video => 0,
                     SegKind::CondAudio | SegKind::RefAudio | SegKind::Audio => 2,
                 }
             }
@@ -982,8 +1718,12 @@ impl MiniMaxDiT {
         }
         row += s_text;
 
-        // Reference span sum determines where target `cursor` begins
+        // Pre-cursor reference span sum (Sink + MidAnchors + Ref2VA refs) determines target `cursor`
         let mut cursor = s_text as f64;
+        if cond.sink_latent.is_some() {
+            cursor += 1.0;
+        }
+        cursor += cond.mid_anchors.len() as f64;
         for r in &cond.refs {
             match r {
                 MiniMaxRefCond::Image { .. } => cursor += 1.0,
@@ -993,13 +1733,13 @@ impl MiniMaxDiT {
             }
         }
 
-        // 2. Keyframe segments (`fl2va` / `AddGuide`) anchored on target `cursor` timeline
-        for kf in &cond.keyframes {
+        // 2. Keyframe segments (`fl2va` / `AddGuide` / multi-latent tail) anchored on target `cursor` timeline
+        for (kf_idx, kf) in cond.keyframes.iter().enumerate() {
             let cond_t = cursor + FRAME_RESCALE * (kf.resolved_frame_index as f64);
             if let Some(ref v_lat) = kf.video_latent {
                 let vt = v_lat.dim(2)?;
                 let n = vt * frame_rows;
-                h_pieces.push(project_cond_video(v_lat)?);
+                h_pieces.push(project_cond_video(v_lat, 100 + kf_idx as u64)?);
                 segments.push((row, row + n, SegKind::Cond));
                 for t_val in video_t_grid(vt, cond_t) {
                     for patch in &f_grid {
@@ -1031,16 +1771,57 @@ impl MiniMaxDiT {
             }
         }
 
-        // 3. Reference segments (`ref2va`) packed from `s_text` up to `cursor`
+        // 3A. Immutable Shot-0 Sink + optional HieraKV shallow-only Mid-Anchors packed pre-cursor
         let mut ref_cursor = s_text as f64;
-        for r in &cond.refs {
+        if let Some(ref sink_lat) = cond.sink_latent {
+            let r_h = sink_lat.dim(3)?;
+            let r_w = sink_lat.dim(4)?;
+            let (r_frame, _) = frame_grid(r_h, r_w);
+            let n = r_frame.len();
+            h_pieces.push(project_cond_video(sink_lat, 200)?);
+            segments.push((row, row + n, SegKind::Sink));
+            for patch in &r_frame {
+                coords.push(ref_cursor as f32);
+                coords.push(patch[0] as f32);
+                coords.push(patch[1] as f32);
+            }
+            row += n;
+            ref_cursor += 1.0;
+        }
+
+        let mid_row_start = row;
+        for (m_idx, mid_lat) in cond.mid_anchors.iter().enumerate() {
+            let r_h = mid_lat.dim(3)?;
+            let r_w = mid_lat.dim(4)?;
+            let (r_frame, _) = frame_grid(r_h, r_w);
+            let n = r_frame.len();
+            h_pieces.push(project_cond_video(mid_lat, 300 + m_idx as u64)?);
+            segments.push((row, row + n, SegKind::MidAnchor));
+            for patch in &r_frame {
+                coords.push(ref_cursor as f32);
+                coords.push(patch[0] as f32);
+                coords.push(patch[1] as f32);
+            }
+            row += n;
+            ref_cursor += 1.0;
+        }
+        let mid_row_end = row;
+        let hierakv_drop_range = match cond.hierakv_shallow_blocks {
+            Some(k) if k > 0 && k < self.blocks.len() && mid_row_end > mid_row_start => {
+                Some((k, mid_row_start, mid_row_end))
+            }
+            _ => None,
+        };
+
+        // 3B. Reference segments (`ref2va`) packed up to `cursor`
+        for (r_idx, r) in cond.refs.iter().enumerate() {
             match r {
                 MiniMaxRefCond::Image { latent } => {
                     let r_h = latent.dim(3)?;
                     let r_w = latent.dim(4)?;
                     let (r_frame, _) = frame_grid(r_h, r_w);
                     let n = r_frame.len();
-                    h_pieces.push(project_cond_video(latent)?);
+                    h_pieces.push(project_cond_video(latent, 400 + r_idx as u64)?);
                     segments.push((row, row + n, SegKind::RefImg));
                     for patch in &r_frame {
                         coords.push(ref_cursor as f32);
@@ -1122,7 +1903,7 @@ impl MiniMaxDiT {
             match k {
                 SegKind::Text | SegKind::Video => t_v,
                 SegKind::Audio => t_a,
-                SegKind::Cond | SegKind::RefImg => t_cond_v,
+                SegKind::Cond | SegKind::Sink | SegKind::MidAnchor | SegKind::RefImg => t_cond_v,
                 SegKind::CondAudio | SegKind::RefAudio => t_cond_a,
             }
         };
@@ -1164,7 +1945,7 @@ impl MiniMaxDiT {
             mod_segments.push((a, b, row_base + kind.tag()));
         }
 
-        self.run_blocks_and_final(
+        self.run_blocks_and_final_ex(
             h,
             &pos_ids,
             &t_emb_all,
@@ -1181,6 +1962,237 @@ impl MiniMaxDiT {
             w_lat,
             audio_t,
             dtype,
+            capture_dwd,
+            hierakv_drop_range,
+            on_block,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convrot_prerotated_lora_matches_unrotated_lora() -> CandleResult<()> {
+        let dev = Device::Cpu;
+        let h_256 = build_hadamard_matrix(256, &dev, DType::F32)?;
+        let n = 4usize;
+        let in_dim = 512usize;
+        let rank = 16usize;
+        let out_dim = 32usize;
+
+        let x_vals: Vec<f32> = (0..(n * in_dim)).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
+        let a_vals: Vec<f32> = (0..(rank * in_dim)).map(|i| ((i % 17) as f32 - 8.0) * 0.03).collect();
+        let b_vals: Vec<f32> = (0..(out_dim * rank)).map(|i| ((i % 13) as f32 - 6.0) * 0.04).collect();
+
+        let x = Tensor::from_vec(x_vals, (n, in_dim), &dev)?;
+        let lora_a = Tensor::from_vec(a_vals, (rank, in_dim), &dev)?;
+        let lora_b = Tensor::from_vec(b_vals, (out_dim, rank), &dev)?;
+
+        // Ground truth in unrotated basis: (x @ A^T) @ B^T
+        let expected = x.matmul(&lora_a.t()?)?.matmul(&lora_b.t()?)?;
+
+        // ConvRot path: rotate x and pre-rotate A by orthogonal H_256
+        let x_rot = rotate_activation(&x, &h_256, 256)?;
+        let a_rot = rotate_activation(&lora_a, &h_256, 256)?;
+        let branch = LoraBranch {
+            a_rot_t: a_rot.t()?.contiguous()?,
+            b_t: lora_b.t()?.contiguous()?,
+            scale: 1.0,
+        };
+        let actual = branch.forward(&x_rot)?;
+
+        let max_err = (actual - expected)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "ConvRot LoRA max error too large: {}", max_err);
+        Ok(())
+    }
+
+    #[test]
+    fn int8_linear_with_lora_adds_delta_accurately() -> CandleResult<()> {
+        let dev = Device::Cpu;
+        // 4x256 INT8 weight all = 2, scale = 0.5 -> effective weight = 1.0
+        let w_u8 = Tensor::from_vec(vec![2u8; 4 * 256], (4, 256), &dev)?;
+        let scale_row = Tensor::from_vec(vec![0.5f32; 4], (1, 4), &dev)?;
+        let a_rot_t = Tensor::from_vec(vec![0.25f32; 256 * 2], (256, 2), &dev)?;
+        let b_t = Tensor::from_vec(vec![0.5f32; 2 * 4], (2, 4), &dev)?;
+
+        let lin = Int8Linear {
+            w_u8: Some(w_u8),
+            w_signed_bf16: None,
+            w_fused_t: None,
+            scale_row,
+            lora: Some(LoraBranch {
+                a_rot_t,
+                b_t,
+                scale: 1.0,
+            }),
+        };
+
+        let x = Tensor::ones((1, 256), DType::F32, &dev)?;
+        let y = lin.forward(&x)?.flatten_all()?.to_vec1::<f32>()?;
+        // base = 256 * 1.0 = 256.0; lora = (256 * 0.25) * 0.5 * 2 = 64.0; total = 320.0
+        for val in y {
+            assert!((val - 320.0).abs() < 1e-3, "unexpected output {}", val);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_unrotated_weights_match_convrot_int8_plus_lora() -> CandleResult<()> {
+        let dev = Device::Cpu;
+        let h_256 = build_hadamard_matrix(256, &dev, DType::F32)?;
+        let n = 3usize;
+        let in_dim = 512usize;
+        let out_dim = 16usize;
+        let rank = 8usize;
+        let lora_scale = 0.75f64;
+
+        let x_vals: Vec<f32> = (0..(n * in_dim)).map(|i| ((i % 23) as f32 - 11.0) * 0.04).collect();
+        let w_u8_vals: Vec<u8> = (0..(out_dim * in_dim)).map(|i| ((i * 7 + 3) % 256) as u8).collect();
+        let scale_vals: Vec<f32> = (0..out_dim).map(|i| 0.01 + (i as f32) * 0.002).collect();
+        let a_vals: Vec<f32> = (0..(rank * in_dim)).map(|i| ((i % 19) as f32 - 9.0) * 0.02).collect();
+        let b_vals: Vec<f32> = (0..(out_dim * rank)).map(|i| ((i % 13) as f32 - 6.0) * 0.03).collect();
+
+        let x = Tensor::from_vec(x_vals, (n, in_dim), &dev)?;
+        let w_u8 = Tensor::from_vec(w_u8_vals, (out_dim, in_dim), &dev)?;
+        let scale_row = Tensor::from_vec(scale_vals.clone(), (1, out_dim), &dev)?;
+        let scale_col = Tensor::from_vec(scale_vals, (out_dim, 1), &dev)?;
+        let lora_a = Tensor::from_vec(a_vals, (rank, in_dim), &dev)?;
+        let lora_b = Tensor::from_vec(b_vals, (out_dim, rank), &dev)?;
+
+        // Reference path: rotate x by H_256, run INT8 ConvRot linear + pre-rotated LoRA
+        let a_rot = rotate_activation(&lora_a, &h_256, 256)?;
+        let ref_lin = Int8Linear {
+            w_u8: Some(w_u8.clone()),
+            w_signed_bf16: None,
+            w_fused_t: None,
+            scale_row: scale_row.clone(),
+            lora: Some(LoraBranch {
+                a_rot_t: a_rot.t()?.contiguous()?,
+                b_t: lora_b.t()?.contiguous()?,
+                scale: lora_scale,
+            }),
+        };
+        let x_rot = rotate_activation(&x, &h_256, 256)?;
+        let expected = ref_lin.forward(&x_rot)?;
+
+        // Fused unrotated path: bake (W_int8 * scale) @ H_256 + lora_scale * (B @ A), skip runtime rotation
+        let w_f32 = w_u8.to_dtype(DType::F32)?;
+        let is_neg = w_u8.ge(128u8)?;
+        let w_signed = is_neg.where_cond(&w_f32.affine(1.0, -256.0)?, &w_f32)?;
+        let w_unrot = rotate_activation(&w_signed.broadcast_mul(&scale_col)?, &h_256, 256)?;
+        let delta = (lora_b.matmul(&lora_a)? * lora_scale)?;
+        let w_fused_t = (w_unrot + delta)?.t()?.contiguous()?;
+        let fused_lin = Int8Linear {
+            w_u8: None,
+            w_signed_bf16: None,
+            w_fused_t: Some(w_fused_t),
+            scale_row,
+            lora: None,
+        };
+        assert!(fused_lin.is_unrotated_fused());
+        let actual = fused_lin.forward(&x)?;
+
+        let max_err = (actual - expected)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-3, "Fused unrotated linear max error too large: {}", max_err);
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_opt_profile_adapts_to_dgx_spark_vs_32gb_gpu() {
+        // 121 GiB DGX Spark with flash-attn compiled in -> all optimizations ON
+        let spark = build_hardware_opt_profile(121, true, false, true, false, None, None, None);
+        assert!(spark.fuse_bf16_unrotated_weights);
+        assert!(spark.keep_models_resident);
+        assert!(spark.use_flash_attn);
+        assert_eq!(spark.attention_score_budget_bytes, 4096 * 1024 * 1024);
+
+        // DGX Spark with auto-unload enabled -> resident cache OFF, fusion + flash-attn ON
+        let spark_unload = build_hardware_opt_profile(121, true, true, true, false, None, None, None);
+        assert!(spark_unload.fuse_bf16_unrotated_weights);
+        assert!(!spark_unload.keep_models_resident);
+        assert!(spark_unload.use_flash_attn);
+
+        // 32 GB discrete GPU -> keeps compact INT8 weights, no resident cache, uses flash-attn if compiled
+        let rtx = build_hardware_opt_profile(0, true, false, true, false, None, None, None);
+        assert!(!rtx.fuse_bf16_unrotated_weights);
+        assert!(!rtx.keep_models_resident);
+        assert!(rtx.use_flash_attn);
+        assert_eq!(rtx.attention_score_budget_bytes, 1024 * 1024 * 1024);
+
+        // CPU fallback -> no flash-attn, no resident cache
+        let cpu = build_hardware_opt_profile(128, false, false, true, false, None, None, None);
+        assert!(!cpu.use_flash_attn);
+        assert!(!cpu.keep_models_resident);
+    }
+
+    #[test]
+    fn context_noise_is_deterministic_and_preserves_clean_at_zero() -> CandleResult<()> {
+        let dev = Device::Cpu;
+        let clean = Tensor::ones((8, 16), DType::F32, &dev)?;
+        let untouched = apply_context_noise_patches(&clean, 0.0, Some(42), 1, &dev)?;
+        let max_zero_diff = (untouched - &clean)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert_eq!(max_zero_diff, 0.0);
+
+        let a = apply_context_noise_patches(&clean, 0.05, Some(12345), 100, &dev)?;
+        let b = apply_context_noise_patches(&clean, 0.05, Some(12345), 100, &dev)?;
+        let c = apply_context_noise_patches(&clean, 0.05, Some(12345), 101, &dev)?;
+        let max_ab = (&a - &b)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert_eq!(max_ab, 0.0, "context noise must be deterministic per seed+tag");
+        let max_ac = (&a - &c)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert!(max_ac > 1e-3, "distinct stream tags must draw independent noise");
+        Ok(())
+    }
+
+    #[test]
+    fn hierakv_sequence_compaction_drops_mid_anchors_and_remaps_offsets() -> CandleResult<()> {
+        let dev = Device::Cpu;
+        // Sequence layout: [Text 0..3 | Cond 3..5 | Sink 5..7 | Mid 7..11 | Audio 11..13 | Video 13..16]
+        let rows: Vec<f32> = (0..16).flat_map(|r| [r as f32, (r * 10) as f32]).collect();
+        let h = Tensor::from_vec(rows, (16, 2), &dev)?;
+        let cos = Tensor::arange(0u32, 16u32, &dev)?.to_dtype(DType::F32)?.reshape((16, 1, 1))?;
+        let sin = (&cos * 2.0)?;
+        let segs = vec![(0, 3, 1), (3, 5, 0), (5, 7, 0), (7, 11, 0), (11, 13, 2), (13, 16, 0)];
+
+        let (h_c, cos_c, sin_c, segs_c, aud_c, vid_c) =
+            compact_hierakv_sequence(&h, &cos, &sin, &segs, 11, 13, 7, 11)?;
+
+        assert_eq!(h_c.dims(), &[12, 2]);
+        assert_eq!(cos_c.dims(), &[12, 1, 1]);
+        assert_eq!(sin_c.dims(), &[12, 1, 1]);
+        assert_eq!(aud_c, 7);
+        assert_eq!(vid_c, 9);
+        assert_eq!(segs_c, vec![(0, 3, 1), (3, 5, 0), (5, 7, 0), (7, 9, 2), (9, 12, 0)]);
+
+        // Verify audio/video rows kept exact original values (rows 11..16 -> indices 7..12)
+        let kept_first_col: Vec<f32> = h_c.narrow(1, 0, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(kept_first_col, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 11.0, 12.0, 13.0, 14.0, 15.0]);
+        Ok(())
     }
 }

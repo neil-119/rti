@@ -1,9 +1,28 @@
-import { RtiDatabase, validateSafetensorsPolicy } from './db.js';
-import { ClipTrimOptions, extractContinuationState, resolveAssetPath, stitchVideoFiles } from './stitcher.js';
+import {
+  applyProfileAudioPolicy,
+  AudioPolicyMode,
+  RtiDatabase,
+  validatePromptAgainstProfile,
+  validateSafetensorsPolicy
+} from './db.js';
+import {
+  ClipTransitionType,
+  ClipTrimOptions,
+  extractContinuationState,
+  extractThumbnailFrame,
+  normalizeClipTransition,
+  probeClipInfo,
+  resolveAssetPath,
+  ScoreMuteRange,
+  stitchVideoFiles,
+  VALID_CLIP_TRANSITIONS
+} from './stitcher.js';
 import {
   renderSequenceStitcherWidget,
   renderTakeConfigWidget,
-  renderTakePlayerWidget
+  renderTakePlayerWidget,
+  renderTimelineWidget,
+  TimelineShotItem
 } from './widgets.js';
 
 export interface McpToolDefinition {
@@ -34,6 +53,49 @@ export const SAFETENSORS_MODEL_CATALOG = [
     capabilities: ['text-to-video-audio', 'first-last-frame-conditioning', 'native-speech-audio']
   },
   {
+    model_id: 'minimax-h3-pi-4step-dwd-int8.safetensors',
+    family: 'Lakonik pi-H3 4-Step DWD (High-Fidelity MiniMax H3 without Video VAE Decoder)',
+    weights_format: 'safetensors',
+    quantization: 'INT8 ConvRot base + pi-H3 4-step DWD INT8 ConvRot adapter safetensors',
+    files: [
+      'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
+      'pi_h3_4step_dwd_adapter_int8_convrot.safetensors',
+      'minimax_h3_audio_vae_fp32.safetensors',
+      'qwen3vl_32b_minimax_h3_int8_convrot.safetensors'
+    ],
+    capabilities: [
+      '4-step-dwd-video-audio',
+      'high-fidelity-cinema',
+      'text-to-video-audio',
+      'first-last-frame-conditioning',
+      'native-speech-audio',
+      'decoder-free-video',
+      'dual-head-latent-continuation',
+      'movieroll-context-noise',
+      'hierakv-sink-recent',
+      'multidiffusion-long-take'
+    ]
+  },
+  {
+    model_id: 'minimax-h3-pi-2step-dwd-int8.safetensors',
+    family: 'Lakonik pi-H3 2-Step DWD (MiniMax H3 without Video VAE Decoder)',
+    weights_format: 'safetensors',
+    quantization: 'INT8 ConvRot base + pi-H3 2-step DWD INT8 ConvRot adapter safetensors',
+    files: [
+      'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
+      'pi_h3_2step_dwd_adapter_int8_convrot.safetensors',
+      'minimax_h3_audio_vae_fp32.safetensors',
+      'qwen3vl_32b_minimax_h3_int8_convrot.safetensors'
+    ],
+    capabilities: [
+      '2-step-dwd-video-audio',
+      'text-to-video-audio',
+      'first-last-frame-conditioning',
+      'native-speech-audio',
+      'decoder-free-video'
+    ]
+  },
+  {
     model_id: 'minimax-h3-ref2va-int8.safetensors',
     family: 'MiniMax H3 Ref2VA Multi-Reference Video+Audio',
     weights_format: 'safetensors',
@@ -61,6 +123,24 @@ export const SAFETENSORS_MODEL_CATALOG = [
     quantization: 'FP8 Scaled safetensors',
     files: ['wan2.1_t2v_14B_fp8_e4m3fn.safetensors'],
     capabilities: ['high-resolution-video', 'complex-motion']
+  },
+  {
+    model_id: 'ace-step-1.5-turbo.safetensors',
+    family: 'ACE-Step 1.5 Turbo Music Generator (48 kHz Stereo)',
+    weights_format: 'safetensors',
+    quantization: 'BF16 Turbo DiT + Qwen3-Embedding-0.6B + FP32 AutoencoderOobleck safetensors bundle',
+    files: [
+      'acestep_v15_turbo.safetensors',
+      'acestep_qwen3_embedding_0.6b.safetensors',
+      'acestep_oobleck_vae.safetensors'
+    ],
+    capabilities: [
+      'text-to-music',
+      '48khz-stereo-music',
+      'instrumental-score',
+      'vocal-song-synthesis',
+      'reference-timbre-conditioning'
+    ]
   },
   {
     model_id: 'ming-3.0-tts-0.5b.safetensors',
@@ -173,17 +253,100 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: 'string',
           description: 'Optional initial frame image/video path for seamless shot continuation'
         },
+        last_frame_path: {
+          type: 'string',
+          description: 'Optional final frame image/video path for first-last-frame-to-video (FL2VA / pi-H3 DWD) conditioning'
+        },
+        context_noise_sigma: {
+          type: 'number',
+          description:
+            'MovieRoll P5 context noise sigma (0.0–0.25) applied to clean visual history latents while pinning AdaLN timestep at 0.999 to suppress long-horizon drift (recommended 0.02–0.05 on chained clips).'
+        },
+        latent_tail_path: {
+          type: 'string',
+          description:
+            'Dual-head zero-roundtrip continuation: `.safetensors` latent tail asset ID from previous take (bypasses H.264 + Video VAE re-encoding).'
+        },
+        latent_tail_frames: {
+          type: 'integer',
+          description:
+            'Modulo-5 aligned trailing frames to condition from latent_tail_path (`5` = 2 latents / 0.21s default, or `22` = 7 latents / 0.92s).'
+        },
+        emit_latent_tail: {
+          type: 'boolean',
+          description:
+            'Save a `.safetensors` dual-head latent tail checkpoint alongside the output MP4 (default: true for pi-H3 DWD).'
+        },
+        sink_frame_path: {
+          type: 'string',
+          description:
+            'MovieRoll Sink+Recent: immutable Shot-0 anchor image or `.safetensors` checkpoint locking long-horizon character/set identity.'
+        },
+        mid_anchor_paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'MovieRoll HieraKV: optional event-middle anchor images or `.safetensors` checkpoints attended by shallow blocks only.'
+        },
+        hierakv_shallow_blocks: {
+          type: 'integer',
+          description:
+            'MovieRoll HieraKV shallow block cutoff (1–49; default 6 when mid_anchor_paths is provided). Deep blocks drop mid-anchors to attend only to {Sink, Recent}.'
+        },
+        window_prompts: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Continuous MultiDiffusion: optional ordered per-window event prompts for uninterrupted >15s single-take videos.'
+        },
+        window_overlap_sec: {
+          type: 'number',
+          description:
+            'Continuous MultiDiffusion: raised-cosine overlap duration in seconds between adjacent windows (default 2.33s, snapped to modulo-5 latent boundaries).'
+        },
         enable_scene_cuts: {
           type: 'boolean',
           description: 'Allow internal scene cuts on non-continuation takes (default: false — single continuous camera shot)'
         },
         duration_sec: {
           type: 'number',
-          description: 'Optional target clip duration in seconds (configurable 5.0s to 15.0s on MiniMax H3\'s native 17k+5 frame grid at 24 fps)'
+          description:
+            'Optional target clip duration in seconds (5.0s–15.0s native MiniMax H3; 16.0s–60.0s via continuous MultiDiffusion on pi-H3; 10.0s–600.0s on ACE-Step 1.5 music)'
+        },
+        lyrics: {
+          type: 'string',
+          description:
+            'Optional lyrics for ACE-Step 1.5 music generation (omit or pass "[Instrumental]" for pure orchestral/cinematic scores)'
+        },
+        bpm: {
+          type: 'integer',
+          description: 'Optional tempo in BPM (30–300) for ACE-Step 1.5 music generation'
+        },
+        keyscale: {
+          type: 'string',
+          description: 'Optional musical key & mode (e.g. "D minor", "C major", "F# minor") for ACE-Step 1.5'
+        },
+        timesignature: {
+          type: 'string',
+          description: 'Optional time signature ("2", "3", "4", "6") for ACE-Step 1.5'
+        },
+        vocal_language: {
+          type: 'string',
+          description: 'Optional vocal language code (e.g. "en", "zh", or "unknown" for instrumental) for ACE-Step 1.5'
+        },
+        shift: {
+          type: 'number',
+          description: 'Optional flow-matching shift (1.0, 2.0, or 3.0; default 3.0) for ACE-Step 1.5 Turbo'
+        },
+        infer_method: {
+          type: 'string',
+          enum: ['ode', 'sde'],
+          description: 'Optional sampling method for ACE-Step 1.5 ("ode" default, or "sde")'
         },
         steps: {
           type: 'integer',
-          description: 'Optional denoising step count (default: 20 for standard MiniMax H3; 4-50 supported)'
+          description:
+            'Optional denoising step count (default: 4 for minimax-h3-pi-4step-dwd-int8.safetensors, 2 for minimax-h3-pi-2step-dwd-int8.safetensors, 20 for standard MiniMax H3; 1-50 supported)'
         },
         enable_video: {
           type: 'boolean',
@@ -195,17 +358,186 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
         speech_prompt: {
           type: 'string',
-          description: 'Optional spoken dialogue text when enable_speech is true'
+          description:
+            'Spoken dialogue text when enable_speech is true. For Ming 3.0 TTS, supports trained inline paralinguistic tags ([Breathing], [Laughter], [Sigh], [Cough], [Uhm], [Surprise-ah], [Surprise-oh], [Dissatisfaction-hnn], [Confirmation-en], [Question-ei], [Question-ah], [Question-en], [Question-oh], [Question-huh]). Use normal casing with punctuation/pauses rather than ALL-CAPS for clean emphasis.'
+        },
+        speech_speed: {
+          type: 'string',
+          enum: ['slow', 'medium', 'fast'],
+          description:
+            'Native Ming 3.0 TTS speaking speed preset (maps to trained "语速": "慢速" | "中速" | "快速"). Works with zero-shot reference audio cloning and built-in voices.'
+        },
+        speed: {
+          type: 'number',
+          description:
+            'Optional fine-grained numeric tempo multiplier (0.25 to 4.0, e.g. 0.85 for slower cadence, 1.0 = normal). Can be combined with speech_speed for extra-slow delivery.'
+        },
+        speech_pitch: {
+          type: 'string',
+          enum: ['low', 'medium', 'high'],
+          description: 'Native Ming 3.0 TTS pitch preset (maps to trained "基频": "低" | "中" | "高").'
+        },
+        speech_volume: {
+          type: 'string',
+          enum: ['low', 'medium', 'high'],
+          description: 'Native Ming 3.0 TTS volume preset (maps to trained "音量": "低" | "中" | "高").'
+        },
+        emotion: {
+          type: 'string',
+          description:
+            'Optional Ming 3.0 TTS emotion label (e.g. "happy", "sad", "angry", "surprised", "fearful", "disgusted", "calm", "neutral", or custom label).'
+        },
+        speech_style: {
+          type: 'string',
+          description:
+            'Optional Ming 3.0 TTS delivery style ("风格") that works alongside zero-shot reference audio cloning (e.g. "slow deliberate campaign speech").'
+        },
+        voice_id: {
+          type: 'string',
+          enum: ['US_Emma', 'US_James', 'UK_George', 'UK_Charlotte', 'US_Stella'],
+          description:
+            'Built-in Ming 3.0 TTS voice preset when not using reference_audio_path for zero-shot cloning.'
+        },
+        reference_text: {
+          type: 'string',
+          description:
+            'Optional exact transcript of reference_audio_path to enable acoustic prompt-latent continuation during Ming 3.0 zero-shot voice cloning.'
         },
         voice_description: {
           type: 'string',
-          description: 'Optional voice timbre/style description for zero-shot speech synthesis'
+          description:
+            'Optional free-form voice/delivery description (Director Mode when no reference_audio_path/voice_id, or folded into "风格" when cloning with reference_audio_path).'
         },
         quant: {
           type: 'string',
           description: 'Optional .safetensors quantization profile identifier (e.g. int8, fp8, fp16, fp32)'
+        },
+        profile_id: {
+          type: 'string',
+          description:
+            'Optional Continuity Profile ID (created via rti_upsert_profile). Enforces forbidden_terms guardrails, diegetic_only audio policy (`non_diegetic_music: N/A`), and optional default_seed.'
         }
       }
+    }
+  },
+  {
+    name: 'rti_generate_music',
+    description:
+      'Generate a cohesive 48 kHz stereo soundtrack, cinematic score, or vocal song using the pure-Rust Candle ACE-Step 1.5 Turbo model (`ace-step-1.5-turbo.safetensors`). Use this for ALL music generation instead of relying on MiniMax-H3 background music; mix the resulting WAV under video takes via rti_stitch_takes (`score_audio_asset_id`).',
+    inputSchema: {
+      type: 'object',
+      required: ['prompt'],
+      properties: {
+        label: { type: 'string', description: 'Human-readable track title (e.g., "The Last Orbit - Main Score")' },
+        prompt: {
+          type: 'string',
+          description:
+            'Rich musical caption describing instrumentation, atmosphere, dynamics, genre, texture, and emotional arc'
+        },
+        lyrics: {
+          type: 'string',
+          description: 'Optional lyrics; omit or pass "[Instrumental]" for pure instrumental film scores'
+        },
+        duration_sec: {
+          type: 'number',
+          description: 'Target music track duration in seconds (10.0 to 600.0; default: 60.0)'
+        },
+        bpm: {
+          type: 'integer',
+          description: 'Optional tempo in BPM (30 to 300)'
+        },
+        keyscale: {
+          type: 'string',
+          description: 'Optional musical key & scale (e.g., "D minor", "C minor", "A minor")'
+        },
+        timesignature: {
+          type: 'string',
+          description: 'Optional time signature ("2", "3", "4", or "6")'
+        },
+        vocal_language: {
+          type: 'string',
+          description: 'Optional vocal language code (defaults to "unknown" for instrumental, "en" for lyrics)'
+        },
+        shift: {
+          type: 'number',
+          description: 'Flow-matching shift (1.0, 2.0, or 3.0; default: 3.0)'
+        },
+        infer_method: {
+          type: 'string',
+          enum: ['ode', 'sde'],
+          description: 'Sampling method ("ode" default, or "sde")'
+        },
+        seed: {
+          type: 'integer',
+          description: 'Optional deterministic seed for reproducible music generation'
+        },
+        reference_audio_path: {
+          type: 'string',
+          description: 'Optional reference audio WAV filename for timbre conditioning'
+        },
+        runner_id: {
+          type: 'string',
+          description: 'Optional specific runner ID with ace-step-1.5 installed'
+        }
+      }
+    }
+  },
+  {
+    name: 'rti_upsert_profile',
+    description:
+      'Create or update a persistent Continuity Profile (character/set bible, forbidden terms guardrail, diegetic-only audio policy, reference images, voice ref, default seed) to prevent character, set, and audio drift across multi-take projects.',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'string', description: 'Stable profile slug/ID (e.g. "the-last-orbit-v2")' },
+        name: { type: 'string', description: 'Human-readable profile title' },
+        character_bible: { type: 'string', description: 'Canonical character appearance, wardrobe, and voice notes' },
+        set_bible: { type: 'string', description: 'Canonical set/environment geometry and lighting notes' },
+        audio_policy: {
+          type: 'string',
+          enum: ['default', 'diegetic_only'],
+          description:
+            'When "diegetic_only", prompts automatically enforce zero background music/score so takes stitch cleanly beneath a unified master score bed.'
+        },
+        forbidden_terms: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Words/phrases rejected in rti_generate_take when using this profile (e.g. ["cockpit", "pilot", "controls"])'
+        },
+        reference_image_paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Canonical reference image asset IDs/paths for character & set anchors'
+        },
+        voice_ref_audio: {
+          type: 'string',
+          description: 'Optional canonical voice reference WAV asset ID/path'
+        },
+        default_seed: {
+          type: 'integer',
+          description: 'Optional default deterministic seed'
+        }
+      }
+    }
+  },
+  {
+    name: 'rti_get_profile',
+    description: 'Fetch a Continuity Profile by ID.',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'string', description: 'Profile ID' }
+      }
+    }
+  },
+  {
+    name: 'rti_list_profiles',
+    description: 'List all saved Continuity Profiles for the workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {}
     }
   },
   {
@@ -265,10 +597,29 @@ export const MCP_TOOLS: McpToolDefinition[] = [
               take_id: { type: 'string' },
               asset_id: { type: 'string' },
               trim_start: { type: 'number' },
-              trim_end: { type: 'number' }
+              trim_end: { type: 'number' },
+              transition: {
+                type: 'string',
+                enum: [...VALID_CLIP_TRANSITIONS],
+                description:
+                  'Per-cut transition INTO this clip from the preceding clip. Prefer cinema cuts ("cut" with dedup_first_frame: true) or motivated dissolves ("dissolve", "smoothleft", "wipeleft") rather than generic fadeblack.'
+              },
+              transition_duration_sec: {
+                type: 'number',
+                description: 'Overlap duration in seconds for non-cut transitions (default: 0.5)'
+              },
+              dedup_first_frame: {
+                type: 'boolean',
+                description: 'Trim 1 frame (0.042s) from the start of chained I2VA takes to eliminate 1-frame freeze seams'
+              },
+              mute_audio: {
+                type: 'boolean',
+                description:
+                  'Replace this clip’s audio with digital silence (use true on vacuum space shots, title cards, or non-dialogue visuals scored by ACE-Step 1.5 so H3 ambient noise cannot compete or trigger false ducking)'
+              }
             }
           },
-          description: 'Optional array of clips with per-clip trim in/out handles'
+          description: 'Optional array of clips with per-clip trim handles, per-cut transitions, and chained-take frame de-duplication'
         },
         label: {
           type: 'string',
@@ -276,12 +627,44 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
         transition: {
           type: 'string',
-          enum: ['cut', 'crossfade'],
-          description: 'Transition mode between clips (default: "cut")'
+          enum: [...VALID_CLIP_TRANSITIONS, 'crossfade'],
+          description: 'Default transition mode between clips when per-clip transition is omitted (default: "cut")'
         },
         crossfade_duration_sec: {
           type: 'number',
-          description: 'Crossfade duration in seconds when transition is "crossfade"'
+          description: 'Default overlap duration in seconds for non-cut transitions'
+        },
+        normalize_audio: {
+          type: 'boolean',
+          description: 'Apply per-clip EBU R128 loudness normalization (loudnorm) so diegetic audio levels match smoothly across takes'
+        },
+        audio_micro_fade_sec: {
+          type: 'number',
+          description: 'De-click audio micro-fade (seconds, default: 0.035) at hard-cut seams while preserving exact 0.000s A/V sync'
+        },
+        score_audio_asset_id: {
+          type: 'string',
+          description: 'Optional asset filename or take ID (e.g. from rti_generate_music / ACE-Step 1.5) for a continuous master score bed WAV/MP3 mixed underneath diegetic audio'
+        },
+        score_volume_db: {
+          type: 'number',
+          description: 'Gain in dB for the score bed (default: -10)'
+        },
+        ducking: {
+          type: 'boolean',
+          description: 'Sidechain-duck the score bed whenever diegetic dialogue/SFX peaks (default: true when score_audio_asset_id is set)'
+        },
+        score_mute_ranges: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['start_sec', 'end_sec'],
+            properties: {
+              start_sec: { type: 'number', description: 'Timeline start timestamp in seconds where score drops silent' },
+              end_sec: { type: 'number', description: 'Timeline end timestamp in seconds where score resumes' }
+            }
+          },
+          description: 'Optional timeline intervals where the master score drops to complete silence (e.g. dramatic smash-cut to cold room silence)'
         }
       }
     }
@@ -314,24 +697,54 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     }
   },
   {
+    name: 'rti_generate_timeline',
+    description:
+      'Generate an ordered interactive timeline (metadata, probed durations, thumbnails, cumulative timecodes, stitch-ready args, and self-contained HTML widget) from an ordered list of take IDs or asset filenames. Supports sequential playback, live progress for generating shots, 1-click scene continuation, and optional FFmpeg stitching via rti_stitch_takes.',
+    inputSchema: {
+      type: 'object',
+      required: ['take_ids'],
+      properties: {
+        take_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Ordered array of take IDs (or asset filenames) to place on the timeline'
+        },
+        title: {
+          type: 'string',
+          description: 'Display title for the timeline (default: "Timeline")'
+        },
+        transition: {
+          type: 'string',
+          enum: ['cut', 'crossfade'],
+          description: 'Planned transition mode between shots (default: "cut")'
+        },
+        crossfade_duration_sec: {
+          type: 'number',
+          description: 'Crossfade overlap duration in seconds when transition is "crossfade" (default: 0.25)'
+        }
+      }
+    }
+  },
+  {
     name: 'rti_render_widget',
     description:
-      'Render a self-contained HTML5 Generative UI widget (take-config, take-player, or sequence-stitcher) for inline embedding inside chat.',
+      'Render a self-contained HTML5 Generative UI widget (take-config, take-player, sequence-stitcher, or timeline) for inline embedding inside chat.',
     inputSchema: {
       type: 'object',
       required: ['widget'],
       properties: {
         widget: {
           type: 'string',
-          enum: ['take-config', 'take-player', 'sequence-stitcher'],
+          enum: ['take-config', 'take-player', 'sequence-stitcher', 'timeline'],
           description: 'Widget type to render'
         },
         take_id: { type: 'string', description: 'Optional take_id for take-player' },
         take_ids: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional pre-selected take_ids for sequence-stitcher'
+          description: 'Ordered take_ids for timeline or pre-selected take_ids for sequence-stitcher'
         },
+        title: { type: 'string', description: 'Optional title for timeline widget' },
         default_prompt: { type: 'string', description: 'Optional initial prompt for take-config' },
         first_frame_path: { type: 'string', description: 'Optional continuation frame for take-config' }
       }
@@ -359,13 +772,99 @@ export async function executeMcpTool(
       };
     }
 
+    case 'rti_upsert_profile': {
+      const id = String(args.id || '').trim();
+      if (!id) {
+        throw new Error('id is required');
+      }
+      const audioPolicy: AudioPolicyMode | undefined =
+        args.audio_policy === 'diegetic_only'
+          ? 'diegetic_only'
+          : args.audio_policy === 'default'
+            ? 'default'
+            : undefined;
+      const profile = db.upsertProfile({
+        id,
+        tenant_id: tenantId,
+        name: typeof args.name === 'string' ? args.name : undefined,
+        character_bible: typeof args.character_bible === 'string' ? args.character_bible : undefined,
+        set_bible: typeof args.set_bible === 'string' ? args.set_bible : undefined,
+        audio_policy: audioPolicy,
+        forbidden_terms: Array.isArray(args.forbidden_terms) ? args.forbidden_terms.map(String) : undefined,
+        reference_image_paths: Array.isArray(args.reference_image_paths)
+          ? args.reference_image_paths.map(String)
+          : undefined,
+        voice_ref_audio:
+          typeof args.voice_ref_audio === 'string'
+            ? args.voice_ref_audio
+            : args.voice_ref_audio === null
+              ? null
+              : undefined,
+        default_seed:
+          typeof args.default_seed === 'number' && Number.isFinite(args.default_seed)
+            ? Math.floor(args.default_seed)
+            : args.default_seed === null
+              ? null
+              : undefined
+      });
+      return { profile };
+    }
+
+    case 'rti_get_profile': {
+      const id = String(args.id || '').trim();
+      const profile = db.getProfile(id);
+      if (!profile) {
+        throw new Error(`Continuity Profile '${id}' not found`);
+      }
+      return { profile };
+    }
+
+    case 'rti_list_profiles': {
+      const profiles = db.listProfiles(tenantId);
+      return { profiles, count: profiles.length };
+    }
+
+    case 'rti_generate_music': {
+      const musicArgs: Record<string, unknown> = {
+        ...args,
+        model_id:
+          typeof args.model_id === 'string' && args.model_id.trim()
+            ? args.model_id.trim()
+            : 'ace-step-1.5-turbo.safetensors',
+        action: 'Music',
+        label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : 'ACE-Step 1.5 Music Track',
+        enable_video: false,
+        duration_sec: typeof args.duration_sec === 'number' ? args.duration_sec : 60.0
+      };
+      return executeMcpTool(db, baseUrl, 'rti_generate_take', musicArgs, tenantId);
+    }
+
     case 'rti_generate_take': {
-      const prompt = String(args.prompt || '').trim();
+      let prompt = String(args.prompt || '').trim();
       if (!prompt) {
         throw new Error('prompt is required');
       }
       const label = String(args.label || 'Take').trim();
       const modelId = String(args.model_id || 'minimax-h3-fl2va-int8.safetensors');
+      const modelLower = modelId.toLowerCase();
+      const isAceStep = modelLower.includes('ace-step') || modelLower.includes('acestep');
+      const isAudioOnlyModel = isAceStep || modelLower.includes('ming');
+
+      const profileId = typeof args.profile_id === 'string' && args.profile_id.trim() ? args.profile_id.trim() : null;
+      const profile = profileId ? db.getProfile(profileId) : null;
+      if (profileId && !profile) {
+        throw new Error(`Continuity Profile '${profileId}' not found`);
+      }
+      if (profile) {
+        const promptCheck = validatePromptAgainstProfile(prompt, profile);
+        if (!promptCheck.valid) {
+          throw new Error(promptCheck.reason);
+        }
+        if (!isAudioOnlyModel) {
+          prompt = applyProfileAudioPolicy(prompt, profile);
+        }
+      }
+
       const policyCheck = validateSafetensorsPolicy({ model_id: modelId, ...args });
       if (!policyCheck.valid) {
         throw new Error(policyCheck.reason);
@@ -375,6 +874,9 @@ export async function executeMcpTool(
         model_id: modelId,
         weights_format: 'safetensors'
       };
+      if (profile) {
+        payload.profile_id = profile.id;
+      }
       if (typeof args.aspect_ratio === 'string') {
         payload.aspect_ratio = args.aspect_ratio;
       }
@@ -383,6 +885,8 @@ export async function executeMcpTool(
       }
       if (typeof args.seed === 'number' && Number.isFinite(args.seed) && args.seed >= 0) {
         payload.seed = Math.floor(args.seed);
+      } else if (profile?.default_seed != null && profile.default_seed >= 0) {
+        payload.seed = profile.default_seed;
       }
       if (Array.isArray(args.reference_image_paths)) {
         payload.reference_image_paths = args.reference_image_paths;
@@ -400,25 +904,117 @@ export async function executeMcpTool(
         payload.first_frame_path = args.first_frame_path;
         payload.first_frame = args.first_frame_path;
       }
+      if (typeof args.last_frame_path === 'string') {
+        payload.last_frame_path = args.last_frame_path;
+        payload.last_frame = args.last_frame_path;
+      }
+      if (typeof args.context_noise_sigma === 'number' && Number.isFinite(args.context_noise_sigma)) {
+        payload.context_noise_sigma = Math.min(0.25, Math.max(0.0, args.context_noise_sigma));
+      }
+      if (typeof args.latent_tail_path === 'string' && args.latent_tail_path.trim()) {
+        payload.latent_tail_path = args.latent_tail_path.trim();
+      }
+      if (typeof args.latent_tail_frames === 'number' && Number.isFinite(args.latent_tail_frames)) {
+        payload.latent_tail_frames = Math.max(1, Math.min(39, Math.round(args.latent_tail_frames)));
+      }
+      if (typeof args.emit_latent_tail === 'boolean') {
+        payload.emit_latent_tail = args.emit_latent_tail;
+      }
+      if (typeof args.sink_frame_path === 'string' && args.sink_frame_path.trim()) {
+        payload.sink_frame_path = args.sink_frame_path.trim();
+      }
+      if (Array.isArray(args.mid_anchor_paths) && args.mid_anchor_paths.length > 0) {
+        payload.mid_anchor_paths = args.mid_anchor_paths.map((v) => String(v).trim()).filter(Boolean);
+      }
+      if (typeof args.hierakv_shallow_blocks === 'number' && Number.isFinite(args.hierakv_shallow_blocks)) {
+        payload.hierakv_shallow_blocks = Math.max(1, Math.min(49, Math.round(args.hierakv_shallow_blocks)));
+      }
+      if (Array.isArray(args.window_prompts) && args.window_prompts.length > 0) {
+        payload.window_prompts = args.window_prompts.map((v) => String(v).trim()).filter(Boolean);
+      }
+      if (typeof args.window_overlap_sec === 'number' && Number.isFinite(args.window_overlap_sec)) {
+        payload.window_overlap_sec = Math.min(4.0, Math.max(0.7, args.window_overlap_sec));
+      }
       if (typeof args.enable_scene_cuts === 'boolean') {
         payload.enable_scene_cuts = args.enable_scene_cuts;
       }
-      if (typeof args.duration_sec === 'number') {
-        const clampedDur = Math.min(15.0, Math.max(1.0, args.duration_sec));
+      if (typeof args.duration_sec === 'number' && Number.isFinite(args.duration_sec)) {
+        const clampedDur = isAceStep
+          ? Math.min(600.0, Math.max(10.0, args.duration_sec))
+          : Math.min(60.0, Math.max(1.0, args.duration_sec));
         payload.duration_sec = clampedDur;
         payload.duration = clampedDur;
       }
       if (typeof args.steps === 'number' && Number.isFinite(args.steps)) {
-        payload.steps = Math.min(50, Math.max(4, Math.floor(args.steps)));
+        const minSteps =
+          modelLower.includes('pi-2step-dwd') ||
+          modelLower.includes('pi-4step-dwd') ||
+          modelLower.includes('pi-h3')
+            ? 1
+            : 2;
+        payload.steps = Math.min(50, Math.max(minSteps, Math.floor(args.steps)));
+      } else if (modelLower.includes('pi-4step-dwd')) {
+        payload.steps = 4;
+      } else if (modelLower.includes('pi-2step-dwd')) {
+        payload.steps = 2;
       }
       if (typeof args.enable_video === 'boolean') {
         payload.enable_video = args.enable_video;
+      } else if (isAceStep) {
+        payload.enable_video = false;
+      }
+      if (typeof args.lyrics === 'string') {
+        payload.lyrics = args.lyrics;
+      }
+      if (typeof args.bpm === 'number' && Number.isFinite(args.bpm)) {
+        payload.bpm = Math.min(300, Math.max(30, Math.round(args.bpm)));
+      }
+      if (typeof args.keyscale === 'string' && args.keyscale.trim()) {
+        payload.keyscale = args.keyscale.trim();
+      }
+      if (typeof args.timesignature === 'string' && args.timesignature.trim()) {
+        payload.timesignature = args.timesignature.trim();
+      }
+      if (typeof args.vocal_language === 'string' && args.vocal_language.trim()) {
+        payload.vocal_language = args.vocal_language.trim();
+      }
+      if (typeof args.shift === 'number' && Number.isFinite(args.shift)) {
+        payload.shift = args.shift;
+      }
+      if (typeof args.infer_method === 'string' && args.infer_method.trim()) {
+        payload.infer_method = args.infer_method.trim();
       }
       if (typeof args.enable_speech === 'boolean') {
         payload.enable_speech = args.enable_speech;
       }
       if (typeof args.speech_prompt === 'string' && args.speech_prompt.trim()) {
         payload.speech_prompt = args.speech_prompt.trim();
+      }
+      if (typeof args.speech_speed === 'string' && args.speech_speed.trim()) {
+        payload.speech_speed = args.speech_speed.trim();
+      }
+      if (typeof args.speed === 'number' && Number.isFinite(args.speed)) {
+        payload.speed = Math.min(4.0, Math.max(0.25, args.speed));
+      } else if (typeof args.speed === 'string' && args.speed.trim()) {
+        payload.speech_speed = args.speed.trim();
+      }
+      if (typeof args.speech_pitch === 'string' && args.speech_pitch.trim()) {
+        payload.speech_pitch = args.speech_pitch.trim();
+      }
+      if (typeof args.speech_volume === 'string' && args.speech_volume.trim()) {
+        payload.speech_volume = args.speech_volume.trim();
+      }
+      if (typeof args.emotion === 'string' && args.emotion.trim()) {
+        payload.emotion = args.emotion.trim();
+      }
+      if (typeof args.speech_style === 'string' && args.speech_style.trim()) {
+        payload.speech_style = args.speech_style.trim();
+      }
+      if (typeof args.voice_id === 'string' && args.voice_id.trim()) {
+        payload.voice_id = args.voice_id.trim();
+      }
+      if (typeof args.reference_text === 'string' && args.reference_text.trim()) {
+        payload.reference_text = args.reference_text.trim();
       }
       if (typeof args.voice_description === 'string' && args.voice_description.trim()) {
         payload.voice_description = args.voice_description.trim();
@@ -451,7 +1047,11 @@ export async function executeMcpTool(
       return {
         job,
         take,
-        asset_url: take?.image ? `${baseUrl}/assets/${encodeURIComponent(take.image)}` : null
+        asset_url: take?.image ? `${baseUrl}/assets/${encodeURIComponent(take.image)}` : null,
+        latent_tail_asset_id: take?.latent_tail_asset_id ?? null,
+        latent_tail_url: take?.latent_tail_asset_id
+          ? `${baseUrl}/assets/${encodeURIComponent(take.latent_tail_asset_id)}`
+          : null
       };
     }
 
@@ -497,6 +1097,10 @@ export async function executeMcpTool(
         audio_tail_path: state.audioTailOutputPath,
         audio_tail_url: state.audioTailAssetId
           ? `${baseUrl}/assets/${encodeURIComponent(state.audioTailAssetId)}`
+          : null,
+        latent_tail_asset_id: take?.latent_tail_asset_id ?? null,
+        latent_tail_url: take?.latent_tail_asset_id
+          ? `${baseUrl}/assets/${encodeURIComponent(take.latent_tail_asset_id)}`
           : null
       };
     }
@@ -517,10 +1121,20 @@ export async function executeMcpTool(
           if (!resolved) {
             throw new Error(`Media file not found for clip '${item}' (asset '${assetName}')`);
           }
+          const clipTransition: ClipTransitionType | undefined = normalizeClipTransition(c.transition);
           stitchClips.push({
             file: resolved,
             trimStartSec: typeof c.trim_start === 'number' ? c.trim_start : undefined,
-            trimEndSec: typeof c.trim_end === 'number' ? c.trim_end : undefined
+            trimEndSec: typeof c.trim_end === 'number' ? c.trim_end : undefined,
+            transition: clipTransition,
+            transitionDurationSec:
+              typeof c.transition_duration_sec === 'number'
+                ? c.transition_duration_sec
+                : typeof c.transitionDurationSec === 'number'
+                  ? c.transitionDurationSec
+                  : undefined,
+            dedupFirstFrame: Boolean(c.dedup_first_frame ?? c.dedupFirstFrame),
+            muteAudio: Boolean(c.mute_audio ?? c.muteAudio)
           });
           resolvedLabels.push(take ? take.label : assetName);
         }
@@ -540,14 +1154,68 @@ export async function executeMcpTool(
       }
 
       const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : 'Stitched Master Cut';
-      const transition = args.transition === 'crossfade' ? 'crossfade' : 'cut';
+      const transition: ClipTransitionType = normalizeClipTransition(args.transition) ?? 'cut';
       const crossfadeDurationSec =
-        typeof args.crossfade_duration_sec === 'number' ? args.crossfade_duration_sec : 0.25;
+        typeof args.crossfade_duration_sec === 'number'
+          ? args.crossfade_duration_sec
+          : typeof args.crossfadeDurationSec === 'number'
+            ? args.crossfadeDurationSec
+            : 0.5;
+      const normalizeAudio = Boolean(args.normalize_audio ?? args.normalizeAudio);
+      const audioMicroFadeSec =
+        typeof args.audio_micro_fade_sec === 'number'
+          ? args.audio_micro_fade_sec
+          : typeof args.audioMicroFadeSec === 'number'
+            ? args.audioMicroFadeSec
+            : undefined;
+
+      let scoreAudioFile: string | undefined;
+      const scoreRef =
+        typeof args.score_audio_asset_id === 'string' && args.score_audio_asset_id.trim()
+          ? args.score_audio_asset_id.trim()
+          : typeof args.scoreAudioAssetId === 'string' && args.scoreAudioAssetId.trim()
+            ? args.scoreAudioAssetId.trim()
+            : null;
+      if (scoreRef) {
+        const scoreTake = db.getTake(scoreRef);
+        const scoreAsset = scoreTake?.image || scoreRef;
+        const resolvedScore = resolveAssetPath(scoreAsset);
+        if (!resolvedScore) {
+          throw new Error(`Score audio asset not found: '${scoreRef}' (resolved name '${scoreAsset}')`);
+        }
+        scoreAudioFile = resolvedScore;
+      }
+
+      const scoreVolumeDb =
+        typeof args.score_volume_db === 'number'
+          ? args.score_volume_db
+          : typeof args.scoreVolumeDb === 'number'
+            ? args.scoreVolumeDb
+            : undefined;
+      const ducking =
+        typeof args.ducking === 'boolean' ? args.ducking : undefined;
+      const rawMuteRanges = Array.isArray(args.score_mute_ranges)
+        ? (args.score_mute_ranges as Array<Record<string, unknown>>)
+        : Array.isArray(args.scoreMuteRanges)
+          ? (args.scoreMuteRanges as Array<Record<string, unknown>>)
+          : [];
+      const scoreMuteRanges: ScoreMuteRange[] = rawMuteRanges
+        .map((r) => ({
+          startSec: Number(r.start_sec ?? r.startSec),
+          endSec: Number(r.end_sec ?? r.endSec)
+        }))
+        .filter((r) => Number.isFinite(r.startSec) && Number.isFinite(r.endSec) && r.endSec > r.startSec);
 
       const { assetId, outputPath } = await stitchVideoFiles({
         clips: stitchClips,
         transition,
-        crossfadeDurationSec
+        crossfadeDurationSec,
+        normalizeAudio,
+        audioMicroFadeSec,
+        scoreAudioFile,
+        scoreVolumeDb,
+        ducking,
+        scoreMuteRanges
       });
 
       const stitchedTake = db.createCompletedTake({
@@ -571,8 +1239,132 @@ export async function executeMcpTool(
       return db.cancelJobOrTake(id);
     }
 
+    case 'rti_generate_timeline': {
+      const rawIds = Array.isArray(args.take_ids)
+        ? args.take_ids.map((v) => String(v || '').trim()).filter(Boolean)
+        : [];
+      if (rawIds.length === 0) {
+        throw new Error('take_ids must be a non-empty ordered array of take IDs or asset filenames.');
+      }
+      const title =
+        typeof args.title === 'string' && args.title.trim().length > 0 ? args.title.trim() : 'Timeline';
+      const transition = args.transition === 'crossfade' ? 'crossfade' : 'cut';
+      const crossfadeSec =
+        typeof args.crossfade_duration_sec === 'number' && Number.isFinite(args.crossfade_duration_sec)
+          ? Math.max(0, Math.min(2.0, args.crossfade_duration_sec))
+          : 0.25;
+
+      const shots: TimelineShotItem[] = [];
+      let cursor = 0;
+
+      for (let i = 0; i < rawIds.length; i++) {
+        const ref = rawIds[i];
+        const take = db.getTake(ref);
+        const assetName = take ? take.image : ref;
+        const resolvedPath = assetName ? resolveAssetPath(assetName) : null;
+        let durationSec: number | null = null;
+        let width: number | null = null;
+        let height: number | null = null;
+        let hasAudio = false;
+        let thumbnailUrl: string | null = null;
+
+        if (resolvedPath) {
+          const info = await probeClipInfo(resolvedPath);
+          durationSec = Number(info.duration.toFixed(3));
+          width = info.width;
+          height = info.height;
+          hasAudio = info.hasAudio;
+          const thumbAsset = await extractThumbnailFrame(resolvedPath, take ? take.id : ref);
+          if (thumbAsset) {
+            thumbnailUrl = `${baseUrl}/assets/${encodeURIComponent(thumbAsset)}`;
+          }
+        }
+
+        const startSec = Number(cursor.toFixed(3));
+        const endSec = durationSec != null ? Number((cursor + durationSec).toFixed(3)) : startSec;
+        if (durationSec != null && durationSec > 0) {
+          cursor += durationSec;
+          if (transition === 'crossfade' && i < rawIds.length - 1 && durationSec > crossfadeSec) {
+            cursor = Math.max(0, cursor - crossfadeSec);
+          }
+        }
+
+        shots.push({
+          index: i,
+          take_id: take ? take.id : ref,
+          label: take ? take.label : assetName || `Shot ${i + 1}`,
+          prompt: take ? take.prompt : '',
+          status: take ? take.status : resolvedPath ? 'completed' : 'missing',
+          image: assetName ?? null,
+          asset_url: assetName ? `${baseUrl}/assets/${encodeURIComponent(assetName)}` : null,
+          thumbnail_url: thumbnailUrl,
+          duration_sec: durationSec,
+          start_sec: startSec,
+          end_sec: endSec,
+          width,
+          height,
+          has_audio: hasAudio,
+          progress: take ? take.progress : resolvedPath ? 100 : 0,
+          step: take ? take.step : null,
+          total_steps: take ? take.total_steps : null,
+          stage: take ? take.stage : resolvedPath ? 'Complete' : 'Not found',
+          elapsed_seconds: take ? take.elapsed_seconds : 0,
+          eta_seconds: take ? take.eta_seconds : null,
+          created_at: take ? take.created_at : db.nowEpochSeconds()
+        });
+      }
+
+      const completedTakeIds = shots
+        .filter((s) => s.status === 'completed' && Boolean(s.image))
+        .map((s) => s.take_id);
+      const totalDurationSec = Number(cursor.toFixed(3));
+      const stitchArgs = {
+        take_ids: completedTakeIds,
+        label: `${title} (Master Cut)`,
+        transition,
+        crossfade_duration_sec: transition === 'crossfade' ? crossfadeSec : 0
+      };
+      const html = renderTimelineWidget({
+        baseUrl,
+        timelineTitle: title,
+        timelineTransition: transition,
+        timelineCrossfadeSec: crossfadeSec,
+        timelineShots: shots
+      });
+
+      return {
+        widget: 'timeline',
+        title,
+        shot_count: shots.length,
+        completed_count: completedTakeIds.length,
+        total_duration_sec: totalDurationSec,
+        transition,
+        crossfade_duration_sec: crossfadeSec,
+        stitch_ready: completedTakeIds.length > 0,
+        shots,
+        stitch_args: stitchArgs,
+        html
+      };
+    }
+
     case 'rti_render_widget': {
       const widget = String(args.widget || 'sequence-stitcher');
+      if (widget === 'timeline') {
+        const ids = Array.isArray(args.take_ids) && args.take_ids.length > 0
+          ? args.take_ids.map(String)
+          : db.listTakes().map((t) => t.id).reverse();
+        return executeMcpTool(
+          db,
+          baseUrl,
+          'rti_generate_timeline',
+          {
+            take_ids: ids,
+            title: typeof args.title === 'string' ? args.title : 'Timeline',
+            transition: args.transition === 'crossfade' ? 'crossfade' : 'cut'
+          },
+          tenantId
+        );
+      }
       if (widget === 'take-config') {
         const html = renderTakeConfigWidget({
           baseUrl,

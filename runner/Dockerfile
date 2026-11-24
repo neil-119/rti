@@ -18,6 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
         curl \
+        git \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
@@ -31,7 +32,12 @@ COPY src-tauri/src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=rti-cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=rti-cargo-git \
     --mount=type=cache,target=/app/src-tauri/target,id=rti-runner-arm64-target \
-    cargo build --release --no-default-features --features cuda --bin rti-runner \
+    mkdir -p /app/src-tauri/target/candle-flash-attn \
+    && if [ ! -f /app/src-tauri/target/candle-flash-attn/libflashattention.a ]; then \
+         rm -rf /app/src-tauri/target/release/build/candle-flash-attn* /app/src-tauri/target/release/.fingerprint/candle-flash-attn*; \
+       fi \
+    && CANDLE_FLASH_ATTN_BUILD_DIR=/app/src-tauri/target/candle-flash-attn \
+    cargo build --release --no-default-features --features cuda,flash-attn --bin rti-runner \
     && cp /app/src-tauri/target/release/rti-runner /usr/local/bin/rti-runner \
     && (strip /usr/local/bin/rti-runner || true)
 

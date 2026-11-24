@@ -17,6 +17,7 @@ path = "src/main.rs"
 default = ["desktop", "cuda"]
 desktop = ["dep:tauri"]
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
+flash-attn = ["cuda", "dep:candle-flash-attn"]
 
 [build-dependencies]
 tauri-build = "2"
@@ -41,7 +42,8 @@ open = "5.4.1"
 uuid = { version = "1", features = ["v4"] }
 candle-core = "0.11"
 candle-nn = "0.11"
-tokenizers = { version = "0.22", default-features = false }
+candle-flash-attn = { version = "0.11.0", optional = true }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 safetensors = "0.8"
 memmap2 = "0.9"
 half = "2.7"

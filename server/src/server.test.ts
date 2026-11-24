@@ -802,7 +802,15 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
             model_id: 'ming-3.0-tts-0.5b',
             enable_video: false,
             enable_speech: true,
-            speech_prompt: 'Speak clearly',
+            speech_prompt: 'Speak clearly [Breathing] VERY clearly.',
+            speech_speed: 'slow',
+            speed: 0.9,
+            speech_pitch: 'low',
+            speech_volume: 'high',
+            emotion: 'calm',
+            speech_style: 'deliberate campaign speech',
+            voice_id: 'US_James',
+            reference_text: 'Reference transcript sample',
             voice_description: 'Deep broadcaster',
             quant: 'bf16'
           }
@@ -816,8 +824,628 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
     const p = ttsBody.result.structuredContent.job.payload;
     assert.equal(p.enable_video, false);
     assert.equal(p.enable_speech, true);
-    assert.equal(p.speech_prompt, 'Speak clearly');
+    assert.equal(p.speech_prompt, 'Speak clearly [Breathing] VERY clearly.');
+    assert.equal(p.speech_speed, 'slow');
+    assert.equal(p.speed, 0.9);
+    assert.equal(p.speech_pitch, 'low');
+    assert.equal(p.speech_volume, 'high');
+    assert.equal(p.emotion, 'calm');
+    assert.equal(p.speech_style, 'deliberate campaign speech');
+    assert.equal(p.voice_id, 'US_James');
+    assert.equal(p.reference_text, 'Reference transcript sample');
     assert.equal(p.voice_description, 'Deep broadcaster');
     assert.equal(p.quant, 'bf16');
+
+    // Verify take-player progress widget supports live flat /takes/:id polling, step/chunk/ETA,
+    // terminal failed/cancelled states, and universal video/audio/image media playback
+    const progTakeId = (ttsBody.result.structuredContent as { take?: { id: string } }).take?.id;
+    assert.ok(progTakeId);
+    db.updateTake(progTakeId, {
+      status: 'generating',
+      progress: 40,
+      step: 8,
+      total_steps: 20,
+      chunk: 2,
+      total_chunks: 4,
+      stage: 'Diffusion Sampling',
+      eta_seconds: 125
+    });
+    const widgetRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 204,
+        method: 'tools/call',
+        params: { name: 'rti_render_widget', arguments: { widget: 'take-player', take_id: progTakeId } }
+      })
+    });
+    assert.equal(widgetRes.status, 200);
+    const widgetBody = (await widgetRes.json()) as {
+      result: { structuredContent: { html: string } };
+    };
+    const html = widgetBody.result.structuredContent.html;
+    assert.ok(html.includes('Step 8/20'));
+    assert.ok(html.includes('Chunk 2/4'));
+    assert.ok(html.includes('40%'));
+    assert.ok(html.includes('Elapsed'));
+    assert.ok(html.includes('Est. ~2m 05s left'));
+    assert.ok(html.includes('(data && data.take) ? data.take : data'));
+    assert.ok(html.includes('playerAudio'));
+    assert.ok(html.includes('playerImage'));
+    assert.ok(html.includes("t.status === 'failed' || t.status === 'cancelled'"));
+
+    // Verify /takes/:id exposes elapsed_seconds and server auto-computes eta_seconds when omitted
+    db.updateTake(progTakeId, { status: 'generating', progress: 50, eta_seconds: null });
+    const takeCheckRes = await fetch(`${baseUrl}/takes/${progTakeId}`);
+    assert.equal(takeCheckRes.status, 200);
+    const takeCheckBody = (await takeCheckRes.json()) as {
+      elapsed_seconds: number;
+      progress: number;
+    };
+    assert.equal(takeCheckBody.progress, 50);
+    assert.equal(typeof takeCheckBody.elapsed_seconds, 'number');
+    assert.ok(takeCheckBody.elapsed_seconds >= 0);
+
+    // Verify pi-H3 2-step DWD catalog entry and steps=2 + last_frame_path dispatch
+    const catRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 205,
+        method: 'tools/call',
+        params: { name: 'rti_get_model_catalog', arguments: {} }
+      })
+    });
+    assert.equal(catRes.status, 200);
+    const catBody = (await catRes.json()) as {
+      result: { structuredContent: { models: Array<{ model_id: string; files: string[] }> } };
+    };
+    const piEntry = catBody.result.structuredContent.models.find(
+      (m) => m.model_id === 'minimax-h3-pi-2step-dwd-int8.safetensors'
+    );
+    assert.ok(piEntry, 'pi-H3 2-step DWD model missing from catalog');
+    assert.ok(piEntry.files.includes('pi_h3_2step_dwd_adapter_int8_convrot.safetensors'));
+
+    const dwdRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 206,
+        method: 'tools/call',
+        params: {
+          name: 'rti_generate_take',
+          arguments: {
+            label: 'pi-H3 2-Step DWD Test',
+            prompt: 'A red fox trotting through snowy pine forest',
+            model_id: 'minimax-h3-pi-2step-dwd-int8.safetensors',
+            steps: 2,
+            duration_sec: 5.0,
+            last_frame_path: 'frame_end.png'
+          }
+        }
+      })
+    });
+    assert.equal(dwdRes.status, 200);
+    const dwdBody = (await dwdRes.json()) as {
+      result: { structuredContent: { job: { payload: Record<string, unknown> } } };
+    };
+    assert.equal(dwdBody.result.structuredContent.job.payload.steps, 2);
+    assert.equal(dwdBody.result.structuredContent.job.payload.last_frame_path, 'frame_end.png');
+    assert.equal(
+      dwdBody.result.structuredContent.job.payload.model_id,
+      'minimax-h3-pi-2step-dwd-int8.safetensors'
+    );
+
+    const pi4Entry = catBody.result.structuredContent.models.find(
+      (m) => m.model_id === 'minimax-h3-pi-4step-dwd-int8.safetensors'
+    );
+    assert.ok(pi4Entry, 'pi-H3 4-step DWD model missing from catalog');
+    assert.ok(pi4Entry.files.includes('pi_h3_4step_dwd_adapter_int8_convrot.safetensors'));
+
+    const dwd4Res = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 207,
+        method: 'tools/call',
+        params: {
+          name: 'rti_generate_take',
+          arguments: {
+            label: 'pi-H3 4-Step DWD Test',
+            prompt: 'A cinematic space vessel orbiting a golden black hole',
+            model_id: 'minimax-h3-pi-4step-dwd-int8.safetensors',
+            duration_sec: 10.0,
+            last_frame_path: 'frame_end.png'
+          }
+        }
+      })
+    });
+    assert.equal(dwd4Res.status, 200);
+    const dwd4Body = (await dwd4Res.json()) as {
+      result: { structuredContent: { job: { payload: Record<string, unknown> } } };
+    };
+    assert.equal(dwd4Body.result.structuredContent.job.payload.steps, 4);
+    assert.equal(
+      dwd4Body.result.structuredContent.job.payload.model_id,
+      'minimax-h3-pi-4step-dwd-int8.safetensors'
+    );
+
+    // Verify all MovieRoll x pi-H3 long-horizon parameters & safetensors latent tail persistence
+    const lhRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 208,
+        method: 'tools/call',
+        params: {
+          name: 'rti_generate_take',
+          arguments: {
+            label: 'pi-H3 Long-Horizon MultiDiffusion Test',
+            prompt: 'Continuous tracking shot inside orbital pod',
+            model_id: 'minimax-h3-pi-4step-dwd-int8.safetensors',
+            duration_sec: 25.0,
+            context_noise_sigma: 0.03,
+            latent_tail_path: 'latent_tail_prev.safetensors',
+            latent_tail_frames: 5,
+            emit_latent_tail: true,
+            sink_frame_path: 'sink_shot0.safetensors',
+            mid_anchor_paths: ['mid_anchor_1.png'],
+            hierakv_shallow_blocks: 6,
+            window_prompts: ['Event 1 prompt', 'Event 2 prompt', 'Event 3 prompt'],
+            window_overlap_sec: 2.33
+          }
+        }
+      })
+    });
+    assert.equal(lhRes.status, 200);
+    const lhBody = (await lhRes.json()) as {
+      result: { structuredContent: { take: { id: string }; job: { id: string; payload: Record<string, unknown> } } };
+    };
+    const lhPayload = lhBody.result.structuredContent.job.payload;
+    assert.equal(lhPayload.duration_sec, 25.0);
+    assert.equal(lhPayload.context_noise_sigma, 0.03);
+    assert.equal(lhPayload.latent_tail_path, 'latent_tail_prev.safetensors');
+    assert.equal(lhPayload.latent_tail_frames, 5);
+    assert.equal(lhPayload.sink_frame_path, 'sink_shot0.safetensors');
+    assert.deepEqual(lhPayload.mid_anchor_paths, ['mid_anchor_1.png']);
+    assert.equal(lhPayload.hierakv_shallow_blocks, 6);
+    assert.equal((lhPayload.window_prompts as string[]).length, 3);
+
+    // Reject non-.safetensors latent_tail_path per strict safetensors policy
+    const badTailRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 209,
+        method: 'tools/call',
+        params: {
+          name: 'rti_generate_take',
+          arguments: {
+            prompt: 'Bad latent tail extension test',
+            model_id: 'minimax-h3-pi-4step-dwd-int8.safetensors',
+            latent_tail_path: 'unsafe_tail.pt'
+          }
+        }
+      })
+    });
+    const badTailBody = (await badTailRes.json()) as { result: { isError?: boolean } };
+    assert.equal(badTailBody.result.isError, true);
+
+    // Verify runner .safetensors latent tail upload + job_complete persistence
+    const tailName = `latent_tail_test_${Date.now()}.safetensors`;
+    const upRes = await fetch(`${baseUrl}/assets/${tailName}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from('SAFETENSORS_TEST_BYTES')
+    });
+    assert.equal(upRes.status, 201);
+    db.recordRunnerMessage({
+      runner_id: 'runner-test',
+      client_message_id: `done-${lhBody.result.structuredContent.job.id}`,
+      kind: 'job_complete',
+      payload: {
+        job_id: lhBody.result.structuredContent.job.id,
+        take_id: lhBody.result.structuredContent.take.id,
+        asset_id: 'test_out.mp4',
+        latent_tail_asset_id: tailName
+      }
+    });
+    const updatedTake = db.getTake(lhBody.result.structuredContent.take.id);
+    assert.equal(updatedTake?.latent_tail_asset_id, tailName);
+    const tailPath = path.resolve(process.cwd(), 'static/assets', tailName);
+    if (fs.existsSync(tailPath)) fs.unlinkSync(tailPath);
+  });
+
+  it('generates an ordered interactive timeline from takes and optionally stitches via rti_stitch_takes', async () => {
+    const outDir = path.resolve(process.cwd(), 'static/assets');
+    fs.mkdirSync(outDir, { recursive: true });
+    const f1 = `tl_clip1_${Date.now()}.mp4`;
+    const f2 = `tl_clip2_${Date.now()}.mp4`;
+    const p1 = path.join(outDir, f1);
+    const p2 = path.join(outDir, f2);
+    const cleanupPaths = [p1, p2];
+
+    try {
+      execFileSync('ffmpeg', [
+        '-y', '-f', 'lavfi', '-i', 'testsrc=duration=1.5:size=320x240:rate=24',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.5',
+        '-c:v', 'libx264', '-c:a', 'aac', '-shortest', p1
+      ]);
+      execFileSync('ffmpeg', [
+        '-y', '-f', 'lavfi', '-i', 'testsrc2=duration=2.0:size=320x240:rate=24',
+        '-f', 'lavfi', '-i', 'sine=frequency=660:duration=2.0',
+        '-c:v', 'libx264', '-c:a', 'aac', '-shortest', p2
+      ]);
+
+      const t1 = db.createCompletedTake({
+        tenant_id: 'default-tenant',
+        label: 'Shot 1 - Opening',
+        prompt: 'Opening space view',
+        image: f1
+      });
+      const t2 = db.createCompletedTake({
+        tenant_id: 'default-tenant',
+        label: 'Shot 2 - Cockpit',
+        prompt: 'Inside cockpit',
+        image: f2
+      });
+      const pending = db.createTakeAndJob({
+        tenant_id: 'default-tenant',
+        label: 'Shot 3 - Finale (Rendering)',
+        prompt: 'Event horizon',
+        payload: { model_id: 'minimax-h3-pi-2step-dwd-int8.safetensors', steps: 2 }
+      });
+
+      // Request timeline in explicit custom order: [t2, t1, pending]
+      const tlRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 301,
+          method: 'tools/call',
+          params: {
+            name: 'rti_generate_timeline',
+            arguments: {
+              take_ids: [t2.id, t1.id, pending.take.id],
+              title: 'Black Hole Sequence',
+              transition: 'cut'
+            }
+          }
+        })
+      });
+      assert.equal(tlRes.status, 200);
+      const tlBody = (await tlRes.json()) as {
+        result: {
+          structuredContent: {
+            title: string;
+            shot_count: number;
+            completed_count: number;
+            total_duration_sec: number;
+            stitch_ready: boolean;
+            shots: Array<{ take_id: string; start_sec: number; end_sec: number; duration_sec: number | null; thumbnail_url: string | null }>;
+            stitch_args: { take_ids: string[]; label: string; transition: string };
+            html: string;
+          };
+        };
+      };
+      const tl = tlBody.result.structuredContent;
+      assert.equal(tl.title, 'Black Hole Sequence');
+      assert.equal(tl.shot_count, 3);
+      assert.equal(tl.completed_count, 2);
+      assert.equal(tl.stitch_ready, true);
+      // Preserves exact requested order
+      assert.deepEqual(
+        tl.shots.map((s) => s.take_id),
+        [t2.id, t1.id, pending.take.id]
+      );
+      assert.ok(tl.shots[0].duration_sec && tl.shots[0].duration_sec > 1.0);
+      assert.ok(tl.shots[1].duration_sec && tl.shots[1].duration_sec > 1.0);
+      assert.equal(tl.shots[2].duration_sec, null);
+      assert.equal(tl.shots[0].start_sec, 0);
+      assert.ok(tl.shots[1].start_sec >= tl.shots[0].end_sec - 0.01);
+      assert.ok(tl.total_duration_sec > 3.0);
+      assert.ok(tl.shots[0].thumbnail_url?.includes('/assets/thumb_'));
+      for (const s of tl.shots) {
+        if (s.thumbnail_url) {
+          const fname = decodeURIComponent(s.thumbnail_url.split('/assets/')[1] || '');
+          if (fname) cleanupPaths.push(path.join(outDir, fname));
+        }
+      }
+      assert.ok(tl.html.includes('Black Hole Sequence'));
+      assert.ok(tl.html.includes('/takes/stitch'));
+      assert.ok(!tl.html.includes('/widgets/'));
+
+      // Verify HTTP POST /takes/timeline works identically
+      const httpTlRes = await fetch(`${baseUrl}/takes/timeline`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ take_ids: [t1.id, t2.id], title: 'HTTP Timeline' })
+      });
+      assert.equal(httpTlRes.status, 200);
+
+      // Verify stitch_args from rti_generate_timeline feeds directly into existing rti_stitch_takes
+      const stitchRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 302,
+          method: 'tools/call',
+          params: {
+            name: 'rti_stitch_takes',
+            arguments: tl.stitch_args
+          }
+        })
+      });
+      assert.equal(stitchRes.status, 200);
+      const stitchBody = (await stitchRes.json()) as {
+        result: { structuredContent: { asset_id: string; local_path: string } };
+      };
+      assert.ok(stitchBody.result.structuredContent.asset_id.endsWith('.mp4'));
+      assert.ok(fs.existsSync(stitchBody.result.structuredContent.local_path));
+      cleanupPaths.push(stitchBody.result.structuredContent.local_path);
+    } finally {
+      for (const p of cleanupPaths) {
+        if (fs.existsSync(p)) fs.rmSync(p, { force: true });
+      }
+    }
+  });
+
+  it('enforces Continuity Profile forbidden terms and diegetic-only audio policy across MCP and HTTP', async () => {
+    const upsertRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 401,
+        method: 'tools/call',
+        params: {
+          name: 'rti_upsert_profile',
+          arguments: {
+            id: 'the-last-orbit-v2-test',
+            name: 'THE LAST ORBIT v2',
+            character_bible: 'Elias Vance in faded washed-orange 409-V prison jumpsuit and black steel collar.',
+            set_bible: 'Bare riveted steel execution coffin with zero controls.',
+            audio_policy: 'diegetic_only',
+            forbidden_terms: ['cockpit', 'pilot', 'console', 'flight suit'],
+            default_seed: 40900
+          }
+        }
+      })
+    });
+    assert.equal(upsertRes.status, 200);
+    const upsertBody = (await upsertRes.json()) as {
+      result: { structuredContent: { profile: { id: string; audio_policy: string; forbidden_terms: string[] } } };
+    };
+    assert.equal(upsertBody.result.structuredContent.profile.id, 'the-last-orbit-v2-test');
+    assert.equal(upsertBody.result.structuredContent.profile.audio_policy, 'diegetic_only');
+    assert.equal(upsertBody.result.structuredContent.profile.forbidden_terms.length, 4);
+
+    // Forbidden term must be rejected on POST /takes
+    const badTakeRes = await fetch(`${baseUrl}/takes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        label: 'Bad Pilot Shot',
+        prompt: 'Prisoner sits in the pilot seat looking at the cockpit console.',
+        profile_id: 'the-last-orbit-v2-test',
+        payload: { model_id: 'minimax-h3-pi-2step-dwd-int8.safetensors' }
+      })
+    });
+    assert.equal(badTakeRes.status, 400);
+    const badJson = (await badTakeRes.json()) as { error: string; violations?: string[] };
+    assert.ok(badJson.error.includes('forbidden term'));
+    assert.ok(badJson.violations?.includes('cockpit'));
+    assert.ok(badJson.violations?.includes('pilot'));
+
+    // Clean prompt succeeds, auto-appends diegetic-only instruction, and inherits default_seed
+    const goodTakeRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 402,
+        method: 'tools/call',
+        params: {
+          name: 'rti_generate_take',
+          arguments: {
+            label: 'Bare Cell Shot',
+            prompt: 'Elias in his faded orange 409-V prison jumpsuit stands inside the bare steel cell.',
+            profile_id: 'the-last-orbit-v2-test',
+            model_id: 'minimax-h3-pi-2step-dwd-int8.safetensors'
+          }
+        }
+      })
+    });
+    assert.equal(goodTakeRes.status, 200);
+    const goodBody = (await goodTakeRes.json()) as {
+      result: { structuredContent: { take: { prompt: string }; job: { payload: { seed: number; profile_id: string } } } };
+    };
+    assert.ok(goodBody.result.structuredContent.take.prompt.includes('non_diegetic_music: N/A'));
+    assert.equal(goodBody.result.structuredContent.job.payload.seed, 40900);
+    assert.equal(goodBody.result.structuredContent.job.payload.profile_id, 'the-last-orbit-v2-test');
+
+    // Existing non-N/A `non_diegetic_music:` line is rewritten cleanly to `non_diegetic_music: N/A`
+    const rewriteRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 403,
+        method: 'tools/call',
+        params: {
+          name: 'rti_generate_take',
+          arguments: {
+            label: 'Rewrite Music Line Shot',
+            prompt: 'Elias stares out the porthole.\nnon_diegetic_music: Dramatic swelling strings.',
+            profile_id: 'the-last-orbit-v2-test',
+            model_id: 'minimax-h3-pi-2step-dwd-int8.safetensors'
+          }
+        }
+      })
+    });
+    assert.equal(rewriteRes.status, 200);
+    const rewriteBody = (await rewriteRes.json()) as {
+      result: { structuredContent: { take: { prompt: string } } };
+    };
+    assert.ok(rewriteBody.result.structuredContent.take.prompt.includes('non_diegetic_music: N/A'));
+    assert.ok(!rewriteBody.result.structuredContent.take.prompt.includes('Dramatic swelling strings'));
+  });
+
+  it('exposes ACE-Step 1.5 in catalog and supports rti_generate_music (10-600s, .safetensors only)', async () => {
+    const catRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 410,
+        method: 'tools/call',
+        params: { name: 'rti_get_model_catalog', arguments: {} }
+      })
+    });
+    assert.equal(catRes.status, 200);
+    const catBody = (await catRes.json()) as {
+      result: { structuredContent: { models: Array<{ model_id: string; files: string[] }> } };
+    };
+    const ace = catBody.result.structuredContent.models.find((m) => m.model_id === 'ace-step-1.5-turbo.safetensors');
+    assert.ok(ace, 'ACE-Step 1.5 must appear in SAFETENSORS_MODEL_CATALOG');
+    assert.ok(ace.files.every((f) => f.endsWith('.safetensors')));
+
+    const musicRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 411,
+        method: 'tools/call',
+        params: {
+          name: 'rti_generate_music',
+          arguments: {
+            label: 'The Last Orbit - Cosmic Score',
+            prompt: 'Eerie cinematic deep-space orchestral thriller soundtrack with sub-bass drone and mournful solo cello.',
+            lyrics: '[Instrumental]',
+            duration_sec: 225,
+            bpm: 64,
+            keyscale: 'D minor',
+            timesignature: '4',
+            shift: 3.0,
+            seed: 40999
+          }
+        }
+      })
+    });
+    assert.equal(musicRes.status, 200);
+    const musicBody = (await musicRes.json()) as {
+      result: {
+        structuredContent: {
+          take: { label: string; action: string; prompt: string };
+          job: { payload: Record<string, unknown> };
+        };
+      };
+    };
+    const payload = musicBody.result.structuredContent.job.payload;
+    assert.equal(musicBody.result.structuredContent.take.action, 'Music');
+    assert.equal(payload.model_id, 'ace-step-1.5-turbo.safetensors');
+    assert.equal(payload.enable_video, false);
+    assert.equal(payload.duration_sec, 225);
+    assert.equal(payload.bpm, 64);
+    assert.equal(payload.keyscale, 'D minor');
+    assert.equal(payload.lyrics, '[Instrumental]');
+    assert.equal(payload.seed, 40999);
+    assert.ok(!musicBody.result.structuredContent.take.prompt.includes('non_diegetic_music'));
+  });
+
+  it('supports mixed per-cut transitions (cut + dedup + fadeblack + dissolve), loudnorm, and ducked score bed', async () => {
+    const outDir = getStitchedOutputDir();
+    const c1 = `v2_mix_1_${Date.now()}.mp4`;
+    const c2 = `v2_mix_2_${Date.now()}.mp4`;
+    const c3 = `v2_mix_3_${Date.now()}.mp4`;
+    const scoreName = `v2_score_${Date.now()}.wav`;
+    const p1 = path.join(outDir, c1);
+    const p2 = path.join(outDir, c2);
+    const p3 = path.join(outDir, c3);
+    const pScore = path.join(outDir, scoreName);
+    const cleanupPaths = [p1, p2, p3, pScore];
+
+    try {
+      execFileSync('ffmpeg', [
+        '-y',
+        '-f', 'lavfi', '-i', 'color=c=0x1e293b:s=320x240:r=24:d=2.0',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2.0:sample_rate=44100',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+        p1
+      ]);
+      execFileSync('ffmpeg', [
+        '-y',
+        '-f', 'lavfi', '-i', 'color=c=0x7c2d12:s=320x240:r=24:d=2.0',
+        '-f', 'lavfi', '-i', 'sine=frequency=660:duration=2.0:sample_rate=44100',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+        p2
+      ]);
+      execFileSync('ffmpeg', [
+        '-y',
+        '-f', 'lavfi', '-i', 'color=c=0x0f172a:s=320x240:r=24:d=2.0',
+        '-f', 'lavfi', '-i', 'sine=frequency=330:duration=2.0:sample_rate=44100',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+        p3
+      ]);
+      execFileSync('ffmpeg', [
+        '-y',
+        '-f', 'lavfi', '-i', 'sine=frequency=110:duration=6.0:sample_rate=44100',
+        '-ac', '2',
+        pScore
+      ]);
+
+      const t1 = db.createCompletedTake({ tenant_id: 'default-tenant', label: 'A', prompt: 'A', action: 'Generate', image: c1 });
+      const t2 = db.createCompletedTake({ tenant_id: 'default-tenant', label: 'B', prompt: 'B', action: 'Generate', image: c2 });
+      const t3 = db.createCompletedTake({ tenant_id: 'default-tenant', label: 'C', prompt: 'C', action: 'Generate', image: c3 });
+
+      const stitchRes = await fetch(`${baseUrl}/takes/stitch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: 'Mixed Per-Cut Master',
+          normalize_audio: true,
+          score_audio_asset_id: scoreName,
+          score_volume_db: -12,
+          ducking: true,
+          score_mute_ranges: [{ start_sec: 3.5, end_sec: 4.5 }],
+          clips: [
+            { take_id: t1.id },
+            { take_id: t2.id, transition: 'cut', dedup_first_frame: true, mute_audio: true },
+            { take_id: t3.id, transition: 'dissolve', transition_duration_sec: 0.5 }
+          ]
+        })
+      });
+      assert.equal(stitchRes.status, 201);
+      const stitchJson = (await stitchRes.json()) as { asset_id: string; local_path: string };
+      assert.ok(stitchJson.asset_id.endsWith('.mp4'));
+      assert.ok(fs.existsSync(stitchJson.local_path));
+      cleanupPaths.push(stitchJson.local_path);
+
+      // Expected duration ≈ 2.0 + (2.0 - 0.042) + 2.0 - 0.5 = 5.458s
+      const probeOut = execFileSync('ffprobe', [
+        '-v', 'error',
+        '-show_entries', 'format=duration:stream=codec_type',
+        '-of', 'json',
+        stitchJson.local_path
+      ]).toString('utf8');
+      const probed = JSON.parse(probeOut) as { format?: { duration?: string }; streams?: Array<{ codec_type?: string }> };
+      const dur = parseFloat(probed.format?.duration || '0');
+      assert.ok(dur > 5.0 && dur < 5.8, `Expected stitched duration ~5.46s, got ${dur}s`);
+      assert.ok(probed.streams?.some((s) => s.codec_type === 'video'));
+      assert.ok(probed.streams?.some((s) => s.codec_type === 'audio'));
+    } finally {
+      for (const p of cleanupPaths) {
+        if (fs.existsSync(p)) fs.rmSync(p, { force: true });
+      }
+    }
   });
 });

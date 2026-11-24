@@ -137,7 +137,9 @@ pub fn is_allowed_media_file(filename: &str) -> bool {
         // Image
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".tiff", ".tif", ".avif",
         // Audio
-        ".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a", ".wma", ".opus", ".mka"
+        ".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a", ".wma", ".opus", ".mka",
+        // Latent continuation checkpoints (strictly .safetensors-only per RTI policy)
+        ".safetensors",
     ];
     allowed_exts.iter().any(|ext| lower.ends_with(ext))
 }

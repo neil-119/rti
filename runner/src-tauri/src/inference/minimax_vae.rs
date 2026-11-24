@@ -33,7 +33,7 @@ pub const LATENTS_STD: [f32; 24] = [
     3.276226282119751, 3.1627357006073, 2.28168129920959475, 2.6127843856811525,
 ];
 
-fn linear_2d(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> CandleResult<Tensor> {
+pub(crate) fn linear_2d(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> CandleResult<Tensor> {
     let in_dims = x.dims();
     let last_dim = in_dims[in_dims.len() - 1];
     let prefix_len: usize = in_dims[..in_dims.len() - 1].iter().product();
@@ -48,7 +48,7 @@ fn linear_2d(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> CandleResult
     out_flat.reshape(out_shape)
 }
 
-fn rms_norm(x: &Tensor, weight: Option<&Tensor>, eps: f64) -> CandleResult<Tensor> {
+pub(crate) fn rms_norm(x: &Tensor, weight: Option<&Tensor>, eps: f64) -> CandleResult<Tensor> {
     let orig_dtype = x.dtype();
     let x_f32 = x.to_dtype(DType::F32)?;
     let var = x_f32.sqr()?.mean_keepdim(candle_core::D::Minus1)?;
@@ -61,7 +61,7 @@ fn rms_norm(x: &Tensor, weight: Option<&Tensor>, eps: f64) -> CandleResult<Tenso
     }
 }
 
-fn layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> CandleResult<Tensor> {
+pub(crate) fn layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> CandleResult<Tensor> {
     let orig_dtype = x.dtype();
     let x_f32 = x.to_dtype(DType::F32)?;
     let mean = x_f32.mean_keepdim(candle_core::D::Minus1)?;
@@ -72,7 +72,7 @@ fn layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> CandleRes
     normed.broadcast_mul(weight)?.broadcast_add(bias)
 }
 
-fn silu(x: &Tensor) -> CandleResult<Tensor> {
+pub(crate) fn silu(x: &Tensor) -> CandleResult<Tensor> {
     let orig_dtype = x.dtype();
     let x_f32 = x.to_dtype(DType::F32)?;
     let sig = candle_nn::ops::sigmoid(&x_f32)?;
@@ -154,7 +154,7 @@ pub struct MiniMaxH3VideoVAE {
 
 /// Loads and dequantizes an INT8 ConvRot linear weight matrix in FP32 before casting to `dtype`,
 /// matching `torch.ops.comfy_kitchen.dequantize_int8_convrot_weight_dtype`.
-fn load_linear_weight(
+pub(crate) fn load_linear_weight(
     sf: &SafeTensorsFile,
     name: &str,
     device: &Device,

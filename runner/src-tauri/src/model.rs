@@ -94,8 +94,10 @@ fn walk(value: &Value, depth: usize) -> Result<(), String> {
         Value::Object(map) => {
             for (key, child) in map {
                 let lower = key.to_ascii_lowercase();
-                let is_safe_id_ref =
-                    matches!(lower.as_str(), "asset_id" | "model_id") && child.is_string();
+                let is_safe_id_ref = matches!(
+                    lower.as_str(),
+                    "asset_id" | "model_id" | "latent_tail_asset_id"
+                ) && (child.is_string() || child.is_null());
                 if !is_safe_id_ref
                     && FORBIDDEN_KEYS
                         .iter()
@@ -154,10 +156,24 @@ mod tests {
                 "job_id": "j-1",
                 "take_id": "t-1",
                 "asset_id": "minimax_h3_1234.mp4",
+                "latent_tail_asset_id": "latent_tail_minimax_h3_1234.safetensors",
                 "model_id": "minimax-h3-fl2va-int8.safetensors",
                 "status": "completed"
             }),
         };
         assert!(validate_runner_message(&request).is_ok());
+
+        let request_null_tail = RunnerMessageRequest {
+            client_message_id: "done-j-2".into(),
+            kind: "job_complete".into(),
+            payload: serde_json::json!({
+                "job_id": "j-2",
+                "take_id": "t-2",
+                "asset_id": "minimax_h3_5678.mp4",
+                "latent_tail_asset_id": null,
+                "status": "completed"
+            }),
+        };
+        assert!(validate_runner_message(&request_null_tail).is_ok());
     }
 }

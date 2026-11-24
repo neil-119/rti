@@ -259,6 +259,7 @@ impl Wan2_1RealPipeline {
             duration_seconds: (actual_frames as f64) / 16.0,
             format: "mp4".to_string(),
             prompt: prompt.to_string(),
+            latent_tail_filename: None,
         })
     }
 }

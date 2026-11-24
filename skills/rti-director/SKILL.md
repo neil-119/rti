@@ -30,15 +30,18 @@ Use this skill whenever the user wants to generate anime/video/audio shots, insp
 | Tool Name | Purpose |
 | :--- | :--- |
 | `rti_list_runners` | List online local GPU runners, VRAM capabilities, and verified `.safetensors` model inventory. |
-| `rti_get_model_catalog` | Retrieve available `.safetensors` checkpoints (`minimax-h3-fl2va-int8.safetensors`, `sdxl-base-1.0.safetensors`). |
-| `rti_generate_take` | Queue a video/audio or keyframe take on the local GPU runner. Accepts `prompt`, `aspect_ratio`, `camera_movement`, `seed`, `reference_image_paths`, `reference_audio_path`, `reference_audio_tail_path`, `first_frame_path`, `duration_sec`, and optional `enable_scene_cuts`. Returns `take` and `job`. |
-| `rti_extract_continuation` | Extract exact final frame PNG (`frame_asset_id`) and trailing 0.25s audio WAV (`audio_tail_asset_id`) from a completed take for seamless shot-to-shot chaining. |
+| `rti_get_model_catalog` | Retrieve available `.safetensors` checkpoints (`minimax-h3-pi-4step-dwd-int8.safetensors`, `minimax-h3-pi-2step-dwd-int8.safetensors`, `minimax-h3-fl2va-int8.safetensors`, `ace-step-1.5-turbo.safetensors`, `ming-3.0-tts-0.5b.safetensors`). |
+| `rti_upsert_profile` | Create/update a Continuity Profile (character/set bible, `forbidden_terms`, `audio_policy: "diegetic_only"` enforcing `non_diegetic_music: N/A`, default seed). |
+| `rti_generate_take` | Queue a video/audio or keyframe take on a local GPU runner. Accepts `prompt`, `profile_id`, `aspect_ratio`, `camera_movement`, `seed`, `reference_image_paths`, `reference_audio_path`, `reference_audio_tail_path`, `first_frame_path`, `last_frame_path`, `duration_sec` (`5–15s` native, `16–60s` continuous MultiDiffusion on `pi-H3`), and MovieRoll × `pi-H3` long-horizon controls (`context_noise_sigma`, `latent_tail_path`, `latent_tail_frames`, `emit_latent_tail`, `sink_frame_path`, `mid_anchor_paths`, `hierakv_shallow_blocks`, `window_prompts`, `window_overlap_sec`). Returns `take` and `job`. |
+| `rti_generate_music` | **Default music engine.** Generate a 48 kHz stereo soundtrack, film score, or vocal song (`10s`–`600s`) using pure-Rust Candle **ACE-Step 1.5 Turbo** (`ace-step-1.5-turbo.safetensors`). Accepts `prompt`, `lyrics`, `duration_sec`, `bpm`, `keyscale`, `timesignature`, `vocal_language`, `shift`, `seed`, `reference_audio_path`. |
+| `rti_extract_continuation` | Extract exact final frame PNG (`frame_asset_id`), trailing 0.25s audio WAV (`audio_tail_asset_id`), and any emitted dual-head `.safetensors` latent tail (`latent_tail_asset_id`) from a completed take for seamless shot-to-shot chaining. |
 | `rti_get_job_status` | Poll live progress (`progress`, `stage`, `step`/`total_steps`, `chunk`/`total_chunks`, `eta_seconds`) and output `asset_url`. |
 | `rti_list_takes` | List generated and in-progress takes in the flat media library. |
 | `rti_get_asset` | Resolve the HTTP streaming URL (`/assets/:asset_id`) and local file path for any take or asset. |
-| `rti_stitch_takes` | Concatenate or crossfade an ordered list of `take_ids` or `clips` (`transition: "cut"` default for seamless chained takes) into a single master MP4 via FFmpeg. |
+| `rti_generate_timeline` | Build an ordered interactive timeline (probed durations, thumbnails, cumulative timecodes, stitch args, and timeline HTML widget). |
+| `rti_stitch_takes` | Stitch ordered `clips` with movie-like transitions (`cut` + `dedup_first_frame`, `dissolve`, `smoothleft`, `wipeleft`, etc.), EBU R128 loudness normalization, and sidechain-ducked ACE-Step 1.5 score mixing (`score_audio_asset_id`, `score_mute_ranges`). |
 | `rti_cancel_job` | Cancel a queued or running take/job. |
-| `rti_render_widget` | Render self-contained HTML5 Generative UI widgets (`take-config`, `take-player`, `sequence-stitcher`). |
+| `rti_render_widget` | Render self-contained HTML5 Generative UI widgets (`take-config`, `take-player`, `sequence-stitcher`, `timeline`). |
 
 ---
 
@@ -98,9 +101,11 @@ non_diegetic_music: ...
    - Use `<scenetrans>` at both ends when dialogue crosses a cut (`continues seamlessly across the cut`), and `<cutoff>` when truncated by the end of the video.
    - Place any visible on-screen text (signs, banners, labels) in double quotation marks `"..."` verbatim.
 4. **`overall_soundscape`**:
-   - Write 1–4 English sentences in one continuous paragraph summarizing ambient sound, physical action sounds, and non-verbal human sounds across the full video (e.g., electric sparks crackling, flames roaring, footsteps, stadium crowd ambience). Do **not** repeat dialogue here. Use `N/A` only when complete silence is requested.
-5. **`non_diegetic_music`**:
-   - Write 1–3 English sentences describing background score instrumentation, tempo, rhythm, and dynamics (avoid abstract mood words), or use `N/A` when there is no background music.
+   - Write 1–4 concise English sentences summarizing strictly **physical diegetic** ambient sound, action foley, and non-verbal human sounds (e.g., footsteps, metallic knock, lab ventilation). Do **not** repeat dialogue or mention music here.
+   - **Use `overall_soundscape: N/A`** whenever a shot should be completely silent (e.g., deep space exteriors, title cards, montage visuals meant to ride purely over an ACE-Step 1.5 soundtrack) so MiniMax-H3 generates zero stray hums or unwanted audio!
+5. **`non_diegetic_music` (ALWAYS `N/A` BY DEFAULT!)**:
+   - **DEFAULT RULE**: Always write literally **`non_diegetic_music: N/A`** on MiniMax-H3 video prompts! Never write prose sentences like `"None. Complete absence of background music or score..."` — those words leak musical concepts into H3's text encoder and trigger unwanted background music.
+   - Only describe music inside H3's `non_diegetic_music` field if the user explicitly asks for H3-generated music on a single standalone clip. For **all** trailers, short films, multi-take sequences, and any request needing music, disable H3 music via `non_diegetic_music: N/A` (and attach a Continuity Profile with `audio_policy: "diegetic_only"`) and generate the unified soundtrack with **ACE-Step 1.5** (`rti_generate_music`)!
 
 ### C. Full-Reference Mode (`Ref2VA` via `reference_image_paths` / `reference_audio_path`)
 When passing one or more reference images (`<Picture 1>..`) and/or a reference audio clip (`<Audio 1>`, <= 15s), follow the official [MiniMax-H3 Full-Reference Prompt Writing Guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md). The runner automatically selects the stock `minimax_h3_ref2va_pruned_int8_convrot.safetensors` checkpoint and encodes `<Picture i>: <vision>` and `<Audio 1>: ` directly into Qwen3-VL + DiT `PackedLayout` with zero prompt rewriting and zero manual audio/video post-processing:
@@ -115,15 +120,67 @@ Six required sections in exact order:
    - Visual (`<Subject N>`, `<Picture N>`): `fully_preserved`, `partially_preserved`, `attribute_transfer`, `weak_reference`
    - Audio (`<Audio N>`): `fully_copy`, `partially_copy`, `reference`, `weak_reference`
 4. **`detailed_description:`** — Establish style in 1–2 sentences before `[Shot 1]`, cite `<Subject N> (Sx)` / `<Picture N>` / `<Audio N>` naturally at first appearance and along dialogue/action events (`<d>[English] ...</d>`), with strictly increasing `[Shot 2] At MM:SS.mmm, ...` cut timestamps matching the `5.0s–15.0s` take duration.
-5. **`overall_soundscape:`** — Ambient and physical sound effects (and any sound-effect reference to `<Audio N>`).
-6. **`non_diegetic_music:`** — Instrumentation, tempo, and dynamics (or `N/A`).
+5. **`overall_soundscape:`** — Strictly physical diegetic ambient/foley sound effects (or `N/A` for silent shots).
+6. **`non_diegetic_music:`** — **`N/A`** by default (generate all music separately with ACE-Step 1.5 via `rti_generate_music`).
 
-### D. Duration Grid & Native Single-Pass Pipeline
+### D. Duration Grid, Cinema Editing Transitions & ACE-Step 1.5 Music Scoring
 1. **Configurable `5.0s–15.0s` Durations**: MiniMax H3 natively generates single-pass continuous multi-shot audio+video takes at `24 fps` aligned to its `17k + 5` frame grid (`124` frames = `5.17s`, `192` frames = `8.00s`, `243` frames = `10.13s`, `362` frames = `15.08s`) with synchronized `40 Hz` -> `32 kHz` stereo BigVGAN audio.
 2. **Multi-Take Chaining (`rti_extract_continuation` -> `rti_stitch_takes`)**:
-   - Only for longer sequences (> 15s), call **`rti_extract_continuation`** on Take `N` to obtain `frame_asset_id` and `audio_tail_asset_id`, then pass them to Take `N + 1` (`first_frame_path`, `reference_audio_tail_path`), and stitch takes with **`rti_stitch_takes`**.
-3. **Positive Visual Directives Only**:
-   - Phrase framing positively (e.g., `"medium close-up foreground focus on Subject 1, clean stadium background"` rather than negative constraints).
+   - For longer sequences (> 15s), call **`rti_extract_continuation`** on Take `N` to obtain `frame_asset_id` and `audio_tail_asset_id`, pass them to Take `N + 1` (`first_frame_path`, `reference_audio_tail_path`), and set `dedup_first_frame: true` on chained takes in `rti_stitch_takes` to eliminate 1-frame hold seams.
+3. **Movie-Like Transitions (Avoid Generic Fade-to-Black!)**:
+   - **Never** sprinkle generic `fadeblack` transitions between every scene — it looks choppy and amateurish.
+   - Default to **crisp theatrical hard cuts / match cuts / smash cuts** (`transition: "cut"`, `dedup_first_frame: true`, `audio_micro_fade_sec: 0.035`) across trailers and multi-shot sequences — letting the continuous ACE-Step 1.5 score carry emotional flow without visual muddiness.
+   - Use **dissolves** (`transition: "dissolve"`, `transition_duration_sec: 0.35–0.5`) sparingly and **never** across dark/space/dim shots (blending dark frames looks like a slow fade-to-black dip). Trim any black leader/tail frames from raw H3 takes via `trim_start` / `trim_end`, and anchor recurring interiors/exteriors on a single canonical vehicle/set reference (or cropped frames from an already-approved take) so ship/room aesthetics never drift across shots.
+4. **ACE-Step 1.5 Music Generation (`rti_generate_music` / `ace-step-1.5-turbo.safetensors`)**:
+   - Generate ONE coherent, full-length 48 kHz stereo soundtrack (`10s`–`600s`) using **`rti_generate_music`** (pure-Rust Candle ACE-Step 1.5 Turbo, strictly `.safetensors`-only).
+   - Write concrete musical captions specifying instrumentation, texture, dynamics, tempo/feel, and arc (e.g., `"Dark eerie cosmic sci-fi film score, deep cavernous sub-bass black-hole drone, haunting solo cello, sparse reverberant minor piano, slow tense orchestral swells, crystalline cosmic strings, atmospheric dark cinematic"`), along with `keyscale` (e.g. `"D minor"`), `bpm`, `timesignature`, and `lyrics: "[Instrumental]"` (or structured lyrics for vocal songs).
+   - Mix the generated WAV into the master video via `rti_stitch_takes`:
+     - `score_audio_asset_id`: the ACE-Step 1.5 take ID or WAV filename
+     - `normalize_audio: true` (matches diegetic clip levels via EBU R128 `loudnorm`)
+     - `score_volume_db`: `-8` to `-12` (so music sits richly behind dialogue and breathes in silent shots)
+     - `ducking: true` (automatic sidechain compression under speech/foley)
+     - `clips[i].mute_audio: true` on vacuum space exteriors, title cards, and non-dialogue visual beats (prevents 2-step distilled H3 ambient rumble or hallucinated whispers from competing with or ducking the ACE-Step 1.5 score!)
+     - `score_mute_ranges`: `[{ start_sec, end_sec }]` whenever a smash-cut requires instant dead silence!
+5. **Positive Visual Directives Only**:
+   - Phrase framing positively (e.g., `"medium close-up foreground focus on Subject 1, clean bare riveted steel cell walls"` rather than negative constraints) and attach a Continuity Profile (`rti_upsert_profile`) to guard against forbidden terms.
+
+### D2. Long-Horizon `pi-H3` Rolling Director & MovieRoll Streaming Prompt Contract
+When directing multi-shot chains or uninterrupted **16s–60s continuous single-takes** on `minimax-h3-pi-4step-dwd-int8.safetensors`, use RTI's 5 MovieRoll-inspired long-horizon primitives:
+1. **Zero-Roundtrip Dual-Head Latent Tail Chaining (`latent_tail_path`)**:
+   - Every `pi-H3` DWD take automatically emits a compact `.safetensors` dual-head checkpoint (`take.latent_tail_asset_id`) containing modulo-5-aligned clean denoised `video_tail` (up to 22 frames / 7 latents), `audio_tail` (1.0s), and Shot-0 `sink_frame`.
+   - Pass `latent_tail_path` (with `latent_tail_frames: 5` = 0.21s or `22` = 0.92s) alongside `first_frame_path` (for Qwen3-VL vision alignment) to eliminate H.264/Video-VAE generational decay and preserve live motion velocity across cuts. Trim the matching overlap (`5/24 = 0.208s` or `22/24 = 0.917s`) in `rti_stitch_takes`.
+2. **Context Noise Augmentation (`context_noise_sigma`)**:
+   - Set `context_noise_sigma: 0.02`–`0.05` on self-generated continuation clips (MovieRoll P5). The runner perturbs clean history latents deterministically while pinning AdaLN at `0.999`, preventing high-frequency overshoot, color shift, or washing out across deep chains.
+3. **Sink + Recent + HieraKV Mid-Anchor Gating (`sink_frame_path`, `mid_anchor_paths`, `hierakv_shallow_blocks`)**:
+   - Pass a matching-framing canonical anchor (`sink_frame_path`, either `.safetensors` or `.png`) to lock protagonist/set lighting and geometry across long chains and MultiDiffusion windows (e.g., passing the opening frame as `sink_frame_path` on an 18s+ MultiDiffusion take keeps lighting 100% locked across overlapping windows). Avoid passing a wide full-body character shot as `sink_frame_path` into a tight close-up of a different camera scale, as `FL2VA` cross-attention can ghost the full-body pose into the background. Optionally supply 1–3 event-middle frames via `mid_anchor_paths` with `hierakv_shallow_blocks: 6` so shallow DiT blocks (`0..6`) absorb broad lighting/context while deep blocks (`6..50`) attend strictly to `{Sink, Recent}`.
+4. **Continuous Overlapping MultiDiffusion (`duration_sec: 16..60`, `window_prompts`, `window_overlap_sec`)**:
+   - For uninterrupted single-take scenes > 15s (or multi-event continuous camera rollouts), pass `duration_sec` up to `60.0` and optional `window_prompts` (one prompt per phase). The runner blends modulo-5-aligned `10.13s` windows via raised-cosine velocity + DWD hidden-state averaging at every ODE step and decodes the entire take in a single seamless `SolH3DWDHead` + `BigVGAN` pass.
+5. **Streaming Camera & Cadence Contract (MovieRoll Sec. 3.7)**:
+   - On continuous multi-window rollouts, stick to one of two base camera behaviors per take:
+     - **Static**: `The camera remains static, keeping [main subject] centered.`
+     - **Tracking**: `The camera tracks [main subject], continuously keeping [main subject] centered.`
+   - Avoid un-continuable trajectory dead-ends (zoom, dolly, crane, 360 orbit) inside continuous multi-window rollouts; reserve those for standalone hard-cut shots.
+   - Use **continuable action cadence** (`steady`, `sustained`, `rhythmic`, `continuous`) rather than speed-spiking/terminating words (`frantically`, `explosively`, `concludes`), keep spoken dialogue to **14–19 clean words per 10s without `...` ellipsis gaps** for crisp lip sync, and summarize dense small background elements broadly to prevent temporal flicker.
+6. **Closed-Loop Visual-Feedback Inspection (MovieRoll Sec. 7.1)**:
+   - After every rendered take or continuous window, visually inspect the raw MP4 frames and spoken transcript directly before chaining the next segment—verifying gaze direction, spatial left/right orientation, lip-sync alignment, lighting, and face/set fidelity, and updating the next prompt to stay physically continuous with what actually rendered.
+
+### E. Ming 3.0 TTS Prompting, Speed, Prosody & Paralinguistic Controls (`ming-3.0-tts-0.5b.safetensors`)
+For standalone speech synthesis or zero-shot voice cloning (`enable_video: false`, `enable_speech: true`, `model_id: "ming-3.0-tts-0.5b.safetensors"`):
+
+1. **Voice Selection**:
+   - **Zero-Shot Voice Cloning**: Pass `reference_audio_path` (e.g., `"speaker_ref.wav"`) and optionally `reference_text` (exact transcript of the reference clip for higher-fidelity acoustic prompt-latent continuation).
+   - **Built-In IP Voices**: Omit `reference_audio_path` and set `voice_id` to `"US_Emma"`, `"US_James"`, `"UK_George"`, `"UK_Charlotte"`, or `"US_Stella"`.
+   - **Director Mode**: Omit `reference_audio_path` and `voice_id` and describe the desired speaker in `voice_description`.
+2. **Native Speed & Prosody Controls (Work With Zero-Shot Cloning)**:
+   - `speech_speed`: `"slow"` | `"medium"` | `"fast"` (maps natively to Ming 3.0's trained `"语速": "慢速" | "中速" | "快速"` caption without digital stretching).
+   - `speed`: Optional numeric tempo multiplier (`0.25`–`4.0`, e.g., `0.88`) for pitch-preserving fine timing adjustments on top of native cadence.
+   - `speech_pitch`: `"low"` | `"medium"` | `"high"` (`"基频"`).
+   - `speech_volume`: `"low"` | `"medium"` | `"high"` (`"音量"`).
+   - `emotion`: `"happy"`, `"sad"`, `"angry"`, `"surprised"`, `"fearful"`, `"disgusted"`, `"calm"`, `"neutral"`, or custom label (`"情感"`).
+   - `speech_style` (or `voice_description` when cloning): Delivery style cue folded into `"风格"` while preserving `"IP": null` for reference voice identity.
+3. **Inline Paralinguistic Tags & Word Emphasis**:
+   - Supported trained inline tags inside `speech_prompt`: `[Breathing]`, `[Laughter]`, `[Sigh]`, `[Cough]`, `[Uhm]`, `[Surprise-ah]`, `[Surprise-oh]`, `[Dissatisfaction-hnn]`, `[Confirmation-en]`, `[Question-ei]`, `[Question-ah]`, `[Question-en]`, `[Question-oh]`, `[Question-huh]` (lowercase aliases like `[breath]`, `[laugh]`, `[sigh]`, `[pause]` are auto-normalized).
+   - **Word emphasis**: Ming 3.0 does **not** have a trained `[emphasis]` tag (it is stripped), and **avoid ALL-CAPS words** (which split awkwardly in Qwen2.5 BPE and can slur consonants or add harsh onset static). Instead, use normal casing with punctuation/exclamation/pauses (e.g., `"Very great!"`) and place `[Breathing]` at natural clause/sentence boundaries rather than right before a hard consonant onset.
 
 ---
 
@@ -145,7 +202,7 @@ All configuration, extensions, variations, playback, and sequence stitching happ
    - Inline `<style>` CSS with `var(--card, ...)`, `var(--foreground, ...)`, `var(--border, ...)`, `var(--primary, ...)` (do not rely solely on external CDN scripts, and do not declare fallback overrides on `:root`).
    - Transparent root background: `body { background: transparent; }`.
    - Compact height strictly under 500px (no `h-screen`, `min-h-screen`, or `100vh`).
-   - Always stream arbitrary-size videos via **WebRTC DataChannel** (`ws://<host>:8081` signaling with STUN-only ICE `stun:stun.l.google.com:19302` and Range-request HTTP fallback `GET /assets/<id>`) plus direct download link (`GET /assets/<id>?download=1`). Never inline Base64 video data URIs.
+   - Always stream arbitrary-size videos via **WebRTC DataChannel** (`ws://<lan-ip>:8081` signaling with STUN-only ICE `stun:stun.l.google.com:19302` and Range-request HTTP fallback `GET /assets/<id>`) plus direct download link (`GET /assets/<id>?download=1`). Never inline Base64 video data URIs. Always use the host's LAN IP (e.g., `http://192.168.x.x:8081`, configured via `RTI_PUBLIC_BASE_URL`) rather than `127.0.0.1` / `localhost` so links work from phones and other LAN devices.
 
 ### B. ChatGPT Interactive Widgets & Claude HTML Artifacts
 - **Container**: Self-contained single-file HTML/CSS/JS bundle with `var(--token, fallback)` defaults so widgets render cleanly across standalone sandboxes.

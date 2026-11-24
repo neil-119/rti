@@ -25,6 +25,11 @@ impl SafeTensorsFile {
         })
     }
 
+    /// Returns true if a tensor with the given name exists in the file.
+    pub fn contains(&self, name: &str) -> bool {
+        self.tensors.tensor(name).is_ok()
+    }
+
     /// Returns the shape of a tensor in the file
     pub fn tensor_shape(&self, name: &str) -> CandleResult<Vec<usize>> {
         let view = self.tensors.tensor(name)

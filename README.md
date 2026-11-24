@@ -47,7 +47,7 @@ All models run locally on your runner using verified `.safetensors` weights:
 | `minimax-h3-fl2va-int8.safetensors` *(default)* | Synchronized 24 fps video + 32 kHz audio, first-frame continuation, reference image + reference voice lip-sync |
 | `minimax-h3-fastvideo-8step.safetensors` | Fast 8-step distilled video + audio prototyping |
 | `wan-2.1-t2v-14b-fp8.safetensors` | High-resolution cinema video and complex motion |
-| `ming-3.0-tts-0.5b.safetensors` | Zero-shot voice cloning and 44.1 kHz speech synthesis |
+| `ming-3.0-tts-0.5b.safetensors` | Zero-shot voice cloning, 44.1 kHz speech synthesis, native speed/pitch/volume/emotion/style prosody controls (`speech_speed`, `speed`, `speech_pitch`, `speech_volume`, `emotion`, `speech_style`), and inline paralinguistic tags (`[Breathing]`, `[Laughter]`, `[Sigh]`, etc.) |
 | `sdxl-base-1.0.safetensors` | Text-to-image and keyframe generation |
 
 ---

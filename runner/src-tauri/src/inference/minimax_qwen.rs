@@ -474,6 +474,29 @@ pub fn encode_minimax_qwen3vl_with_vision(
     device: &Device,
     dtype: DType,
 ) -> CandleResult<(Tensor, Vec<usize>)> {
+    encode_minimax_qwen3vl_with_vision_progress(
+        prompt,
+        images,
+        has_ref_audio,
+        safetensor_path,
+        tokenizer_path,
+        device,
+        dtype,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_minimax_qwen3vl_with_vision_progress(
+    prompt: &str,
+    images: &[(Vec<u8>, usize, usize)],
+    has_ref_audio: bool,
+    safetensor_path: &Path,
+    tokenizer_path: &Path,
+    device: &Device,
+    dtype: DType,
+    on_layer: Option<&dyn Fn(usize, usize)>,
+) -> CandleResult<(Tensor, Vec<usize>)> {
     let t0 = Instant::now();
     let tokenizer = load_minimax_tokenizer(tokenizer_path)?;
     let h_256 = build_hadamard_matrix(256, device, dtype)?;
@@ -713,6 +736,11 @@ pub fn encode_minimax_qwen3vl_with_vision(
             x = x_2d.unsqueeze(0)?;
         }
 
+        if (layer_idx + 1) % 5 == 0 || layer_idx == 49 {
+            if let Some(cb) = on_layer {
+                cb(layer_idx + 1, 50);
+            }
+        }
         if (layer_idx + 1) % 10 == 0 || layer_idx == 49 {
             println!(
                 "[RTI Pure Rust Qwen3-VL] Layer {}/50 completed ({:.2?})",

@@ -50,17 +50,78 @@ export function getStitchedOutputDir(): string {
   return dir;
 }
 
+export type ClipTransitionType =
+  | 'cut'
+  | 'dissolve'
+  | 'wipeleft'
+  | 'wiperight'
+  | 'smoothleft'
+  | 'smoothright'
+  | 'slideleft'
+  | 'slideright'
+  | 'circleopen'
+  | 'circleclose'
+  | 'fadeblack';
+
+export const VALID_CLIP_TRANSITIONS: readonly ClipTransitionType[] = [
+  'cut',
+  'dissolve',
+  'wipeleft',
+  'wiperight',
+  'smoothleft',
+  'smoothright',
+  'slideleft',
+  'slideright',
+  'circleopen',
+  'circleclose',
+  'fadeblack'
+];
+
+export function normalizeClipTransition(raw: unknown): ClipTransitionType | undefined {
+  if (typeof raw !== 'string') return undefined;
+  if (raw === 'crossfade') return 'dissolve';
+  if ((VALID_CLIP_TRANSITIONS as readonly string[]).includes(raw)) {
+    return raw as ClipTransitionType;
+  }
+  return undefined;
+}
+
+export interface ScoreMuteRange {
+  startSec: number;
+  endSec: number;
+}
+
 export interface ClipTrimOptions {
   file: string;
   trimStartSec?: number;
   trimEndSec?: number;
+  /** Transition INTO this clip from the preceding clip (ignored on clip 0). */
+  transition?: ClipTransitionType;
+  /** Overlap duration in seconds for non-cut transitions (e.g. 'dissolve', 'smoothleft', 'wipeleft'). */
+  transitionDurationSec?: number;
+  /** Trim 1 frame (1/24s ≈ 0.042s) from the start of chained I2VA takes to avoid a 1-frame hold. */
+  dedupFirstFrame?: boolean;
+  /** Replace this clip's diegetic audio with digital silence (ideal for vacuum space / title / non-dialogue visual shots scored by ACE-Step 1.5). */
+  muteAudio?: boolean;
 }
 
 export interface StitchRequest {
   inputFiles?: string[];
   clips?: ClipTrimOptions[];
-  transition?: 'cut' | 'crossfade';
+  transition?: ClipTransitionType | 'crossfade';
   crossfadeDurationSec?: number;
+  /** Apply EBU R128 loudness normalization per clip so room tone & speech sit consistently across takes. */
+  normalizeAudio?: boolean;
+  /** Micro de-click audio fade in seconds (default 0.035s) applied at hard-cut seams while preserving exact A/V sync. */
+  audioMicroFadeSec?: number;
+  /** Optional path to a continuous master score bed WAV/MP3 mixed beneath the stitched diegetic audio. */
+  scoreAudioFile?: string;
+  /** Relative gain in dB for the score bed (default -10 dB). */
+  scoreVolumeDb?: number;
+  /** Sidechain-duck the score bed under diegetic dialogue/SFX (default true when scoreAudioFile is provided). */
+  ducking?: boolean;
+  /** Optional timeline ranges `[startSec, endSec]` where the score bed drops to complete silence (e.g. smash cut). */
+  scoreMuteRanges?: ScoreMuteRange[];
   outputDir?: string;
 }
 
@@ -275,24 +336,70 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
   const assetId = `stitched_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.mp4`;
   const outputPath = path.join(outDir, assetId);
 
-  // Single clip with no trimming
-  if (clips.length === 1 && !clips[0].trimStartSec && !clips[0].trimEndSec) {
+  const hasScore = Boolean(req.scoreAudioFile && fs.existsSync(req.scoreAudioFile));
+  if (req.scoreAudioFile && !fs.existsSync(req.scoreAudioFile)) {
+    throw new Error(`Score audio file not found: ${req.scoreAudioFile}`);
+  }
+
+  // Single clip with no trimming, dedup, mute, normalization, or score bed
+  if (
+    clips.length === 1 &&
+    !clips[0].trimStartSec &&
+    !clips[0].trimEndSec &&
+    !clips[0].dedupFirstFrame &&
+    !clips[0].muteAudio &&
+    !req.normalizeAudio &&
+    !hasScore
+  ) {
     fs.copyFileSync(clips[0].file, outputPath);
     return { assetId, outputPath };
   }
 
-  const transition = req.transition || 'cut';
-  const crossfadeDur = Math.max(0.1, Math.min(2.0, req.crossfadeDurationSec ?? 0.25));
+  const defaultTransition: ClipTransitionType = normalizeClipTransition(req.transition) ?? 'cut';
+  const defaultTransDur = Math.max(0.1, Math.min(2.0, req.crossfadeDurationSec ?? 0.5));
+  const normalizeAudio = Boolean(req.normalizeAudio);
+  const microFadeSec =
+    typeof req.audioMicroFadeSec === 'number' && Number.isFinite(req.audioMicroFadeSec)
+      ? Math.max(0, Math.min(0.15, req.audioMicroFadeSec))
+      : 0.035;
+  const scoreVolumeDb =
+    typeof req.scoreVolumeDb === 'number' && Number.isFinite(req.scoreVolumeDb)
+      ? Math.max(-48, Math.min(12, req.scoreVolumeDb))
+      : -10;
+  const useDucking = req.ducking !== false;
 
   const clipInfos: ClipMediaInfo[] = [];
+  const clipStarts: number[] = [];
+  const clipEnds: Array<number | undefined> = [];
   const clipDurations: number[] = [];
-  for (const c of clips) {
+  const clipTransitions: ClipTransitionType[] = [];
+  const clipTransDurs: number[] = [];
+
+  for (let i = 0; i < clips.length; i++) {
+    const c = clips[i];
     const info = await probeClipInfo(c.file);
     clipInfos.push(info);
-    const start = Math.max(0, c.trimStartSec ?? 0);
-    const end = c.trimEndSec && c.trimEndSec > start ? c.trimEndSec : info.duration;
-    const effectiveLen = Math.max(0.25, end - start);
+    const dedupOffset = c.dedupFirstFrame ? 1 / 24 : 0;
+    const start = Math.max(0, (c.trimStartSec ?? 0) + dedupOffset);
+    const end = c.trimEndSec !== undefined && c.trimEndSec > start ? c.trimEndSec : undefined;
+    const effectiveEnd = end !== undefined ? Math.min(end, info.duration) : info.duration;
+    const effectiveLen = Math.max(0.25, effectiveEnd - start);
+    clipStarts.push(start);
+    clipEnds.push(end);
     clipDurations.push(effectiveLen);
+
+    if (i === 0) {
+      clipTransitions.push('cut');
+      clipTransDurs.push(0);
+    } else {
+      const tr: ClipTransitionType = normalizeClipTransition(c.transition) ?? defaultTransition;
+      clipTransitions.push(tr);
+      const rawDur =
+        typeof c.transitionDurationSec === 'number' && Number.isFinite(c.transitionDurationSec)
+          ? c.transitionDurationSec
+          : defaultTransDur;
+      clipTransDurs.push(tr === 'cut' ? 0 : Math.max(0.1, Math.min(2.0, rawDur)));
+    }
   }
 
   const targetW = clipInfos[0]?.width || 960;
@@ -304,21 +411,52 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
     inputsArgs.push('-i', c.file);
   }
   let nextVirtualIdx = clips.length;
+  let scoreInputIdx: number | null = null;
+  if (hasScore && req.scoreAudioFile) {
+    scoreInputIdx = nextVirtualIdx++;
+    inputsArgs.push('-i', req.scoreAudioFile);
+  }
 
   for (let i = 0; i < clips.length; i++) {
-    const start = Math.max(0, clips[i].trimStartSec ?? 0);
-    const trimEnd = clips[i].trimEndSec;
-    const end = trimEnd !== undefined && trimEnd > start ? trimEnd : undefined;
-    const vtrim = end !== undefined ? `trim=start=${start}:end=${end},` : start > 0 ? `trim=start=${start},` : '';
-    const atrim = end !== undefined ? `atrim=start=${start}:end=${end},` : start > 0 ? `atrim=start=${start},` : '';
+    const start = clipStarts[i];
+    const end = clipEnds[i];
+    const dur = clipDurations[i];
+    const vtrim =
+      end !== undefined
+        ? `trim=start=${start.toFixed(4)}:end=${end.toFixed(4)},`
+        : start > 0
+          ? `trim=start=${start.toFixed(4)},`
+          : '';
+    const atrim =
+      end !== undefined
+        ? `atrim=start=${start.toFixed(4)}:end=${end.toFixed(4)},`
+        : start > 0
+          ? `atrim=start=${start.toFixed(4)},`
+          : '';
 
     baseFilterParts.push(
-      `[${i}:v]${vtrim}setpts=PTS-STARTPTS,scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p[v${i}]`
+      `[${i}:v]${vtrim}setpts=PTS-STARTPTS,scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,settb=1/24,format=yuv420p[v${i}]`
     );
 
-    if (clipInfos[i].hasAudio) {
+    const hasCutIn = i > 0 && clipTransitions[i] === 'cut' && microFadeSec > 0 && dur > microFadeSec * 3;
+    const hasCutOut =
+      i < clips.length - 1 && clipTransitions[i + 1] === 'cut' && microFadeSec > 0 && dur > microFadeSec * 3;
+    const microFadeFilters: string[] = [];
+    if (hasCutIn) {
+      microFadeFilters.push(`afade=t=in:st=0:d=${microFadeSec.toFixed(3)}`);
+    }
+    if (hasCutOut) {
+      const fadeOutStart = Math.max(0, dur - microFadeSec);
+      microFadeFilters.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${microFadeSec.toFixed(3)}`);
+    }
+    const loudnormChain = normalizeAudio
+      ? `,loudnorm=I=-18:TP=-1.5:LRA=11,aresample=44100:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:${dur.toFixed(4)},asetpts=PTS-STARTPTS`
+      : '';
+    const microFadeChain = microFadeFilters.length > 0 ? `,${microFadeFilters.join(',')}` : '';
+
+    if (clipInfos[i].hasAudio && !clips[i].muteAudio) {
       baseFilterParts.push(
-        `[${i}:a]${atrim}asetpts=PTS-STARTPTS,aresample=44100:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`
+        `[${i}:a]${atrim}asetpts=PTS-STARTPTS,aresample=44100:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo${loudnormChain}${microFadeChain}[a${i}]`
       );
     } else {
       const silIdx = nextVirtualIdx++;
@@ -326,7 +464,7 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
         '-f',
         'lavfi',
         '-t',
-        clipDurations[i].toFixed(3),
+        dur.toFixed(3),
         '-i',
         'anullsrc=channel_layout=stereo:sample_rate=44100'
       );
@@ -336,16 +474,16 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
     }
   }
 
-  const runNormalizedFilter = async (extraFilters: string[]) => {
+  const runNormalizedFilter = async (extraFilters: string[], vLabel = '[vout]', aLabel = '[aout]') => {
     await execFileAsync('ffmpeg', [
       '-y',
       ...inputsArgs,
       '-filter_complex',
       [...baseFilterParts, ...extraFilters].join(';'),
       '-map',
-      '[vout]',
+      vLabel,
       '-map',
-      '[aout]',
+      aLabel,
       '-c:v',
       'libx264',
       '-pix_fmt',
@@ -364,45 +502,227 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
     ]);
   };
 
-  if (transition === 'crossfade' && clips.length >= 2) {
-    const xfadeFilters: string[] = [];
-    let currentV = '[v0]';
-    let currentA = '[a0]';
-    let runningOffset = 0;
+  // Partition clips into contiguous hard-cut groups, then join groups via xfade + acrossfade
+  // so arbitrary mixed sequences (cut + fadeblack + dissolve) stay in exact 0.000s A/V sync.
+  interface CutGroup {
+    indices: number[];
+    duration: number;
+    transitionIn: ClipTransitionType;
+    transitionDur: number;
+  }
 
-    for (let i = 1; i < clips.length; i++) {
-      runningOffset += clipDurations[i - 1] - crossfadeDur;
-      const safeOffset = Math.max(0.1, runningOffset).toFixed(3);
-      const outV = i === clips.length - 1 ? '[vout]' : `[vfade${i}]`;
-      const outA = i === clips.length - 1 ? '[aout]' : `[afade${i}]`;
-      xfadeFilters.push(
-        `${currentV}[v${i}]xfade=transition=fade:duration=${crossfadeDur}:offset=${safeOffset}${outV}`
-      );
-      xfadeFilters.push(`${currentA}[a${i}]acrossfade=d=${crossfadeDur}${outA}`);
-      currentV = outV;
-      currentA = outA;
-    }
-
-    try {
-      await runNormalizedFilter(xfadeFilters);
-      return { assetId, outputPath };
-    } catch (err) {
-      console.warn('Crossfade filtergraph failed, falling back to normalized clean concat:', err);
+  const groups: CutGroup[] = [];
+  for (let i = 0; i < clips.length; i++) {
+    if (i === 0 || clipTransitions[i] !== 'cut') {
+      groups.push({
+        indices: [i],
+        duration: clipDurations[i],
+        transitionIn: i === 0 ? 'cut' : clipTransitions[i],
+        transitionDur: i === 0 ? 0 : clipTransDurs[i]
+      });
+    } else {
+      const last = groups[groups.length - 1];
+      last.indices.push(i);
+      last.duration += clipDurations[i];
     }
   }
 
-  // Normalized clean cut (frame-accurate trim/PTS/audio alignment; avoids `-c copy` keyframe freezes)
-  const concatInputs = clips.map((_, i) => `[v${i}][a${i}]`).join('');
+  const scoreMuteRanges: ScoreMuteRange[] = Array.isArray(req.scoreMuteRanges)
+    ? req.scoreMuteRanges.filter(
+        (r) =>
+          typeof r?.startSec === 'number' &&
+          typeof r?.endSec === 'number' &&
+          Number.isFinite(r.startSec) &&
+          Number.isFinite(r.endSec) &&
+          r.endSec > r.startSec
+      )
+    : [];
+
+  const appendScoreMix = (
+    filters: string[],
+    diegeticAudioLabel: string,
+    totalDurationSec: number
+  ): string => {
+    if (scoreInputIdx === null) {
+      return diegeticAudioLabel;
+    }
+    const muteFilterChain =
+      scoreMuteRanges.length > 0
+        ? `,${scoreMuteRanges
+            .map(
+              (r) =>
+                `volume=0:enable='between(t,${Math.max(0, r.startSec).toFixed(3)},${Math.max(0, r.endSec).toFixed(3)})'`
+            )
+            .join(',')}`
+        : '';
+    filters.push(
+      `[${scoreInputIdx}:a]aresample=44100:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=0:${totalDurationSec.toFixed(3)},asetpts=PTS-STARTPTS,volume=${scoreVolumeDb}dB${muteFilterChain}[score_lvl]`
+    );
+    if (useDucking) {
+      filters.push(`${diegeticAudioLabel}asplit=2[adry][asc]`);
+      filters.push(
+        `[score_lvl][asc]sidechaincompress=threshold=0.035:ratio=4:attack=25:release=450:makeup=1[score_duck]`
+      );
+      filters.push(
+        `[adry][score_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout_mixed]`
+      );
+    } else {
+      filters.push(
+        `${diegeticAudioLabel}[score_lvl]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout_mixed]`
+      );
+    }
+    return '[aout_mixed]';
+  };
+
+  const pipelineFilters: string[] = [];
+  const groupVLabels: string[] = [];
+  const groupALabels: string[] = [];
+
+  for (let g = 0; g < groups.length; g++) {
+    const grp = groups[g];
+    if (grp.indices.length === 1) {
+      groupVLabels.push(`[v${grp.indices[0]}]`);
+      groupALabels.push(`[a${grp.indices[0]}]`);
+    } else {
+      const concatIn = grp.indices.map((idx) => `[v${idx}][a${idx}]`).join('');
+      const vGrpRaw = `[vg_raw${g}]`;
+      const vGrp = `[vg${g}]`;
+      const aGrp = `[ag${g}]`;
+      pipelineFilters.push(`${concatIn}concat=n=${grp.indices.length}:v=1:a=1${vGrpRaw}${aGrp}`);
+      pipelineFilters.push(`${vGrpRaw}fps=24,settb=1/24${vGrp}`);
+      groupVLabels.push(vGrp);
+      groupALabels.push(aGrp);
+    }
+  }
+
+  let currentV = groupVLabels[0];
+  let currentA = groupALabels[0];
+  let combinedDur = groups[0].duration;
+
+  if (groups.length >= 2) {
+    for (let g = 1; g < groups.length; g++) {
+      const grp = groups[g];
+      const safeDur = Math.max(
+        0.1,
+        Math.min(2.0, grp.transitionDur, combinedDur * 0.45, grp.duration * 0.45)
+      );
+      const safeOffset = Math.max(0.05, combinedDur - safeDur);
+      const xfadeKind = grp.transitionIn === 'dissolve' ? 'fade' : grp.transitionIn;
+      const outV = `[vxf${g}]`;
+      const outA = `[axf${g}]`;
+      pipelineFilters.push(
+        `${currentV}${groupVLabels[g]}xfade=transition=${xfadeKind}:duration=${safeDur.toFixed(3)}:offset=${safeOffset.toFixed(3)}${outV}`
+      );
+      pipelineFilters.push(
+        `${currentA}${groupALabels[g]}acrossfade=d=${safeDur.toFixed(3)}:c1=tri:c2=tri${outA}`
+      );
+      currentV = outV;
+      currentA = outA;
+      combinedDur = combinedDur + grp.duration - safeDur;
+    }
+  }
+
+  const finalA = appendScoreMix(pipelineFilters, currentA, combinedDur);
+
   try {
-    await runNormalizedFilter([`${concatInputs}concat=n=${clips.length}:v=1:a=1[vout][aout]`]);
-  } catch (concatErr) {
+    await runNormalizedFilter(pipelineFilters, currentV, finalA);
+    return { assetId, outputPath };
+  } catch (err) {
+    if (groups.length >= 2) {
+      console.warn('Per-cut transition filtergraph failed, falling back to normalized clean concat:', err);
+      const fallbackFilters: string[] = [];
+      const concatInputs = clips.map((_, i) => `[v${i}][a${i}]`).join('');
+      fallbackFilters.push(`${concatInputs}concat=n=${clips.length}:v=1:a=1[vfb][afb]`);
+      const totalFallbackDur = clipDurations.reduce((acc, d) => acc + d, 0);
+      const fbAudio = appendScoreMix(fallbackFilters, '[afb]', totalFallbackDur);
+      try {
+        await runNormalizedFilter(fallbackFilters, '[vfb]', fbAudio);
+        return { assetId, outputPath };
+      } catch (concatErr) {
+        if (process.env.NODE_ENV === 'test' || !fs.existsSync(outputPath)) {
+          const combined = Buffer.concat(clips.map((c) => fs.readFileSync(c.file)));
+          fs.writeFileSync(outputPath, combined);
+          return { assetId, outputPath };
+        }
+        throw concatErr;
+      }
+    }
     if (process.env.NODE_ENV === 'test' || !fs.existsSync(outputPath)) {
       const combined = Buffer.concat(clips.map((c) => fs.readFileSync(c.file)));
       fs.writeFileSync(outputPath, combined);
-    } else {
-      throw concatErr;
+      return { assetId, outputPath };
     }
+    throw err;
+  }
+}
+
+/**
+ * Extracts and caches a compact 320px-wide JPEG thumbnail for timeline filmstrip cards.
+ * Returns the cached asset filename (e.g. `thumb_<key>.jpg`) or null for audio-only/unreadable files.
+ */
+export async function extractThumbnailFrame(
+  mediaPath: string,
+  cacheKey: string,
+  outputDir?: string
+): Promise<string | null> {
+  const ext = path.extname(mediaPath).toLowerCase();
+  if (['.wav', '.mp3', '.ogg', '.flac'].includes(ext)) {
+    return null;
+  }
+  const safeKey = cacheKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || crypto.randomUUID().slice(0, 8);
+  const outDir = outputDir || getStitchedOutputDir();
+  fs.mkdirSync(outDir, { recursive: true });
+  const thumbAssetId = `thumb_${safeKey}.jpg`;
+  const thumbPath = path.join(outDir, thumbAssetId);
+
+  if (fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 0) {
+    return thumbAssetId;
   }
 
-  return { assetId, outputPath };
+  try {
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-v',
+      'error',
+      '-ss',
+      '0.5',
+      '-i',
+      mediaPath,
+      '-vframes',
+      '1',
+      '-vf',
+      'scale=320:-2',
+      '-q:v',
+      '5',
+      thumbPath
+    ]);
+    if (fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 0) {
+      return thumbAssetId;
+    }
+  } catch {
+    // Fall through to frame 0 fallback for short clips or still images
+  }
+
+  try {
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-v',
+      'error',
+      '-i',
+      mediaPath,
+      '-vframes',
+      '1',
+      '-vf',
+      'scale=320:-2',
+      '-q:v',
+      '5',
+      thumbPath
+    ]);
+    if (fs.existsSync(thumbPath) && fs.statSync(thumbPath).size > 0) {
+      return thumbAssetId;
+    }
+  } catch {
+    // Non-fatal: timeline card simply renders without a thumbnail image
+  }
+  return null;
 }

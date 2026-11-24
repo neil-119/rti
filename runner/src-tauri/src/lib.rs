@@ -749,6 +749,9 @@ async fn get_auto_unload_models(state: tauri::State<'_, AppState>) -> Result<boo
 #[tauri::command]
 async fn set_auto_unload_models(state: tauri::State<'_, AppState>, enabled: bool) -> Result<(), String> {
     state.auto_unload_models.store(enabled, std::sync::atomic::Ordering::SeqCst);
+    if enabled {
+        crate::inference::minimax_pipeline::clear_resident_minimax_cache();
+    }
     println!("[Model Lifecycle] Auto-unload models set to: {}", enabled);
 
     let tenant_id = state.tenant_id.lock().await.clone();
@@ -1481,17 +1484,35 @@ async fn get_model_catalog() -> Result<hardware::ModelCatalogResponse, String> {
 async fn get_auto_recommendations(strategy: String) -> Result<hardware::AutoRecommendation, String> {
     let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
     let specs = hardware::detect_hardware(&enclave_dir);
-    Ok(hardware::get_auto_mode_recommendation(&specs, &strategy))
+    Ok(hardware::get_auto_mode_recommendation(&specs, &strategy, &enclave_dir))
+}
+
+fn effective_storage_model_id<'a>(model_id: &'a str, filename: Option<&str>) -> &'a str {
+    let canonical = hardware::canonical_storage_model_id(model_id);
+    if canonical == "minimax-h3-fastvideo" {
+        if let Some(fname) = filename {
+            if matches!(
+                fname,
+                "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+                    | "minimax_h3_video_vae_int8_convrot.safetensors"
+                    | "minimax_h3_audio_vae_fp32.safetensors"
+            ) {
+                return "minimax-h3";
+            }
+        }
+    }
+    canonical
 }
 
 fn resolve_model_download_dir(model_id: &str, enclave_dir: &std::path::Path) -> std::path::PathBuf {
+    let storage_id = hardware::canonical_storage_model_id(model_id);
     if std::env::var("RTI_MODELS_DIR").ok().map(|s| !s.trim().is_empty()).unwrap_or(false) {
         let base = model_store::ModelStore::default_dir();
-        let dir = base.join(model_id);
+        let dir = base.join(storage_id);
         let _ = std::fs::create_dir_all(&dir);
         return dir;
     }
-    let dir = hardware::get_models_directory(enclave_dir).join(model_id);
+    let dir = hardware::get_models_directory(enclave_dir).join(storage_id);
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -1591,11 +1612,11 @@ async fn ensure_model_tokenizer_assets(model_id: &str, target_dir: &std::path::P
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {}", e))?;
 
-    if model_id == "minimax-h3" || model_id == "minimax-h3-fastvideo" {
+    if matches!(model_id, "minimax-h3" | "minimax-h3-pi-2step-dwd" | "minimax-h3-fastvideo") {
         let tok_dir = target_dir.join("tokenizer");
         for fname in ["tokenizer.json", "tokenizer_config.json"] {
             let url = format!("https://huggingface.co/Qwen/Qwen3-VL-32B-Instruct/resolve/main/{}", fname);
-            let rel = format!("{}/tokenizer/{}", model_id, fname);
+            let rel = format!("minimax-h3/tokenizer/{}", fname);
             download_json_config_if_missing(&client, &url, &rel, &tok_dir.join(fname)).await?;
         }
     } else if model_id == "ming-3.0-tts-0.5b" {
@@ -1603,6 +1624,32 @@ async fn ensure_model_tokenizer_assets(model_id: &str, target_dir: &std::path::P
             let url = format!("https://huggingface.co/spaces/neilrao42/rti-models/resolve/main/ming-3.0-tts-0.5b/{}", fname);
             let rel = format!("ming-3.0-tts-0.5b/{}", fname);
             download_json_config_if_missing(&client, &url, &rel, &target_dir.join(fname)).await?;
+        }
+    } else if model_id == "ace-step-1.5" {
+        let json_assets = [
+            (
+                "https://huggingface.co/ACE-Step/Ace-Step1.5/resolve/main/Qwen3-Embedding-0.6B/tokenizer.json",
+                "ace-step-1.5/tokenizer.json",
+                "tokenizer.json",
+            ),
+            (
+                "https://huggingface.co/ACE-Step/Ace-Step1.5/resolve/main/Qwen3-Embedding-0.6B/config.json",
+                "ace-step-1.5/qwen_config.json",
+                "qwen_config.json",
+            ),
+            (
+                "https://huggingface.co/ACE-Step/Ace-Step1.5/resolve/main/acestep-v15-turbo/config.json",
+                "ace-step-1.5/dit_config.json",
+                "dit_config.json",
+            ),
+            (
+                "https://huggingface.co/ACE-Step/Ace-Step1.5/resolve/main/vae/config.json",
+                "ace-step-1.5/vae_config.json",
+                "vae_config.json",
+            ),
+        ];
+        for (url, rel, dest_name) in json_assets {
+            download_json_config_if_missing(&client, url, rel, &target_dir.join(dest_name)).await?;
         }
     }
     Ok(())
@@ -1623,7 +1670,8 @@ pub async fn download_model_core(model_id: String, quant_id: String) -> Result<S
         return Err("Security Violation: ONLY .safetensors file format is permitted across RTI.".to_string());
     }
 
-    let models_dir = resolve_model_download_dir(&model_id, &enclave_dir);
+    let storage_id = effective_storage_model_id(&model_id, Some(&quant.filename));
+    let models_dir = resolve_model_download_dir(storage_id, &enclave_dir);
     ensure_model_tokenizer_assets(&model_id, &models_dir).await?;
 
     let target = models_dir.join(&quant.filename);
@@ -1640,7 +1688,7 @@ pub async fn download_model_core(model_id: String, quant_id: String) -> Result<S
         return Ok(format!("Safetensors model weight {} is already cached at {}", quant.filename, flat_legacy.display()));
     }
 
-    let repo_models_dir = std::path::PathBuf::from(r"c:\repos\rti\models").join(&model_id);
+    let repo_models_dir = std::path::PathBuf::from(r"c:\repos\rti\models").join(storage_id);
     let repo_target = repo_models_dir.join(&quant.filename);
     if repo_target.exists() {
         model_store::ModelStore::validate_safetensors_binary_header(&repo_target).map_err(|e| e.to_string())?;
@@ -1659,7 +1707,7 @@ pub async fn download_model_core(model_id: String, quant_id: String) -> Result<S
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {}", e))?;
 
-    let mirror_rel = format!("{}/{}", model_id, quant.filename);
+    let mirror_rel = format!("{}/{}", storage_id, quant.filename);
     let mut mirror_resp_opt = None;
     if let Some((mirror_url, bearer)) = resolve_model_mirror_url(&mirror_rel) {
         let mut req = client.get(&mirror_url);

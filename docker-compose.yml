@@ -18,6 +18,7 @@ services:
       RTI_ENCLAVE_DIR: "/data/enclave"
       RTI_STITCHED_DIR: "/data/stitched"
       RTI_LOCAL_MODELS_DIR: "/app/models"
+      RTI_PUBLIC_BASE_URL: "http://192.168.90.107:8081"
       RTI_ALLOW_TEST_AUTH: "true"
     volumes:
       - rti-sqlite-data:/data

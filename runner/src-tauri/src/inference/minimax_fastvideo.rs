@@ -463,6 +463,7 @@ impl MiniMaxFastVideoPipeline {
                 continuation: req.continuation,
                 enable_scene_cuts: req.enable_scene_cuts.unwrap_or(false),
                 camera_movement: req.camera_movement.as_deref(),
+                ..Default::default()
             },
         )
         .map_err(InferenceError::Candle)?;
@@ -487,6 +488,7 @@ impl MiniMaxFastVideoPipeline {
             duration_seconds: measured_duration,
             format: "video/mp4".to_string(),
             prompt: req.prompt.clone(),
+            latent_tail_filename: None,
         })
     }
 }

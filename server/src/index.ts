@@ -5,7 +5,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { Request, Response } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
-import { RtiDatabase, validateSafetensorsPolicy } from './db.js';
+import {
+  applyProfileAudioPolicy,
+  RtiDatabase,
+  validatePromptAgainstProfile,
+  validateSafetensorsPolicy
+} from './db.js';
 import { executeMcpTool, handleMcpJsonRpc, MCP_RESOURCES, MCP_TOOLS, SAFETENSORS_MODEL_CATALOG } from './mcp.js';
 import {
   extractContinuationState,
@@ -40,6 +45,10 @@ function resolveAuthContext(req: Request, db: RtiDatabase): AuthContext {
 }
 
 function getBaseUrl(req: Request): string {
+  const publicBase = (process.env.RTI_PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (publicBase) {
+    return publicBase;
+  }
   const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
   const defaultHost = `${process.env.HOST && process.env.HOST !== '0.0.0.0' ? process.env.HOST : '192.168.90.108'}:${process.env.PORT || 8081}`;
   const host = req.headers['x-forwarded-host'] || req.headers.host || defaultHost;
@@ -348,6 +357,45 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
   });
 
   // ---------------------------------------------------------------------------
+  // 3.5 Continuity Profiles (Character/Set Bible & Guardrails)
+  // ---------------------------------------------------------------------------
+  app.get('/profiles', (req, res) => {
+    const { tenantId } = resolveAuthContext(req, db);
+    const profiles = db.listProfiles(tenantId);
+    res.json({ profiles, count: profiles.length });
+  });
+
+  app.post('/profiles', async (req, res) => {
+    try {
+      const { tenantId } = resolveAuthContext(req, db);
+      const result = await executeMcpTool(
+        db,
+        getBaseUrl(req),
+        'rti_upsert_profile',
+        req.body || {},
+        tenantId
+      );
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/profiles/:id', (req, res) => {
+    const profile = db.getProfile(req.params.id);
+    if (!profile) {
+      res.status(404).json({ error: `Continuity Profile '${req.params.id}' not found` });
+      return;
+    }
+    res.json({ profile });
+  });
+
+  app.delete('/profiles/:id', (req, res) => {
+    db.deleteProfile(req.params.id);
+    res.status(204).end();
+  });
+
+  // ---------------------------------------------------------------------------
   // 4. Flat Takes CRUD & Multi-Take Sequence Stitcher
   // ---------------------------------------------------------------------------
   app.get('/takes', (req, res) => {
@@ -359,7 +407,7 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
     try {
       const { tenantId } = resolveAuthContext(req, db);
       const label = String(req.body?.label || 'Take').trim();
-      const prompt = String(req.body?.prompt || '').trim();
+      let prompt = String(req.body?.prompt || '').trim();
       if (!prompt) {
         res.status(400).json({ error: 'prompt is required' });
         return;
@@ -367,7 +415,38 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
       const action = typeof req.body?.action === 'string' ? req.body.action : 'Generate';
       const runnerId = typeof req.body?.runner_id === 'string' ? req.body.runner_id : null;
       const payload =
-        req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {};
+        req.body?.payload && typeof req.body.payload === 'object' ? { ...req.body.payload } : {};
+
+      const profileId =
+        typeof req.body?.profile_id === 'string' && req.body.profile_id.trim()
+          ? req.body.profile_id.trim()
+          : typeof payload.profile_id === 'string' && payload.profile_id.trim()
+            ? payload.profile_id.trim()
+            : null;
+      if (profileId) {
+        const profile = db.getProfile(profileId);
+        if (!profile) {
+          res.status(404).json({ error: `Continuity Profile '${profileId}' not found` });
+          return;
+        }
+        const promptCheck = validatePromptAgainstProfile(prompt, profile);
+        if (!promptCheck.valid) {
+          res.status(400).json({ error: promptCheck.reason, violations: promptCheck.violations });
+          return;
+        }
+        const targetModelLower = String(payload.model_id || '').toLowerCase();
+        const isAudioOnlyMusicOrTts =
+          targetModelLower.includes('ace-step') ||
+          targetModelLower.includes('acestep') ||
+          targetModelLower.includes('ming');
+        if (!isAudioOnlyMusicOrTts) {
+          prompt = applyProfileAudioPolicy(prompt, profile);
+        }
+        payload.profile_id = profile.id;
+        if (payload.seed === undefined && profile.default_seed != null) {
+          payload.seed = profile.default_seed;
+        }
+      }
 
       const check = validateSafetensorsPolicy(payload);
       if (!check.valid) {
@@ -400,6 +479,22 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
         tenantId
       );
       res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/takes/timeline', async (req, res) => {
+    try {
+      const { tenantId } = resolveAuthContext(req, db);
+      const result = await executeMcpTool(
+        db,
+        getBaseUrl(req),
+        'rti_generate_timeline',
+        req.body || {},
+        tenantId
+      );
+      res.status(200).json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -445,7 +540,17 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
   // ---------------------------------------------------------------------------
   // 5. Enclave & Media Asset Streaming (Range Request Support)
   // ---------------------------------------------------------------------------
-  const ALLOWED_UPLOAD_EXTS = new Set(['.mp4', '.webm', '.wav', '.mp3', '.png', '.jpg', '.jpeg', '.webp']);
+  const ALLOWED_UPLOAD_EXTS = new Set([
+    '.mp4',
+    '.webm',
+    '.wav',
+    '.mp3',
+    '.png',
+    '.jpg',
+    '.jpeg',
+    '.webp',
+    '.safetensors'
+  ]);
   const handleAssetUpload = (req: Request, res: Response) => {
     const safeName = path.basename(req.params.asset_id || '').trim();
     const ext = path.extname(safeName).toLowerCase();
@@ -455,7 +560,11 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
     }
     const outDir = getStitchedOutputDir();
     const targetPath = path.join(outDir, safeName);
-    const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+    const bodyBuf = Buffer.isBuffer(req.body)
+      ? req.body
+      : typeof req.body === 'string'
+        ? Buffer.from(req.body)
+        : Buffer.alloc(0);
     fs.writeFileSync(targetPath, bodyBuf);
     res.status(201).json({
       asset_id: safeName,

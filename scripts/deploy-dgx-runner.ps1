@@ -36,14 +36,17 @@ param(
     [ValidateSet('Build', 'PushImage', 'DownloadModels', 'SyncModels', 'Deploy', 'All', 'Status', 'Logs', 'Stop')]
     [string]$Action,
 
+    [ValidateSet('head', 'worker')]
+    [string]$Node = 'head',
+
     [string]$ImageName = 'rti-runner:arm64',
     [string]$ContainerName = 'rti-runner',
-    [string]$RunnerName = 'spark-head',
+    [string]$RunnerName = '',
     [string]$BackendUrl = '',
     [string]$RefreshToken = 'refresh-token:local-user',
     [string]$RunnerUid = 'local-user',
-    [string]$BootstrapModels = 'ming-3.0-tts-0.5b,minimax-h3:fl2va_pruned_int8_convrot',
-    [string[]]$Models = @('ming-3.0-tts-0.5b', 'minimax-h3'),
+    [string]$BootstrapModels = 'ming-3.0-tts-0.5b,minimax-h3-pi-2step-dwd,minimax-h3-pi-4step-dwd,ace-step-1.5',
+    [string[]]$Models = @('ming-3.0-tts-0.5b', 'minimax-h3', 'ace-step-1.5'),
     [string]$RemoteModelsDir = '/home/spark-01/models/rti',
     [string]$RemoteStateDir = '/home/spark-01/rti-state',
     [string]$RemoteEnclaveDir = '/home/spark-01/rti-enclave',
@@ -59,6 +62,10 @@ Set-StrictMode -Version Latest
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $repoRoot = Split-Path $scriptDir -Parent
 Set-Location $repoRoot
+
+if ([string]::IsNullOrWhiteSpace($RunnerName)) {
+    $RunnerName = "spark-$Node"
+}
 
 $DgxHeadIp = '192.168.90.174'
 $AllowedConfigExts = @('.json', '.model')
@@ -79,9 +86,9 @@ function Assert-Prerequisites {
 function Invoke-DgxHeadSsh {
     param([Parameter(Mandatory = $true)][string]$Command)
 
-    $output = & pwsh -NoProfile -NonInteractive -File $SshHelperPath -Node head -Command $Command
+    $output = & pwsh -NoProfile -NonInteractive -File $SshHelperPath -Node $Node -Command $Command
     if ($LASTEXITCODE -ne 0) {
-        throw "DGX Spark SSH command failed (exit $LASTEXITCODE): $Command"
+        throw "DGX Spark ($Node) SSH command failed (exit $LASTEXITCODE): $Command"
     }
     return $output
 }
@@ -101,7 +108,7 @@ function Start-DgxSshStdinProcess {
     [void]$psi.ArgumentList.Add('-File')
     [void]$psi.ArgumentList.Add($SshHelperPath)
     [void]$psi.ArgumentList.Add('-Node')
-    [void]$psi.ArgumentList.Add('head')
+    [void]$psi.ArgumentList.Add($Node)
     [void]$psi.ArgumentList.Add('-Command')
     [void]$psi.ArgumentList.Add($RemoteCommand)
 

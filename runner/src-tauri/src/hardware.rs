@@ -39,6 +39,8 @@ pub struct ModelDescriptor {
     pub modality: String,
     pub author: String,
     pub description: String,
+    #[serde(default)]
+    pub is_preferred: bool,
     pub quants: Vec<ModelQuant>,
 }
 
@@ -80,6 +82,8 @@ pub struct SelectedModelPlan {
     pub precision: String,
     pub size_gb: f64,
     pub download_url: String,
+    #[serde(default)]
+    pub is_downloaded: bool,
 }
 
 // Cached hardware specs to avoid repeating PowerShell/WMI calls
@@ -382,18 +386,28 @@ pub fn get_models_directory(enclave_dir: &Path) -> PathBuf {
     dir
 }
 
+/// Canonical storage subdirectory for model families that share base/companion weights on disk.
+pub fn canonical_storage_model_id(model_id: &str) -> &str {
+    match model_id {
+        "minimax-h3-pi-2step-dwd" | "minimax-h3-pi-4step-dwd" => "minimax-h3",
+        "ace-step-1.5-turbo" | "ace-step-1.5-turbo.safetensors" | "acestep-v15-turbo" => "ace-step-1.5",
+        other => other,
+    }
+}
+
 fn check_model_downloaded(model_id: &str, filename: &str, models_dir: &Path) -> bool {
-    if crate::model_store::ModelStore::sanitize_model_id(model_id).is_err() {
+    let storage_id = canonical_storage_model_id(model_id);
+    if crate::model_store::ModelStore::sanitize_model_id(storage_id).is_err() {
         return false;
     }
-    if models_dir.join(filename).exists() {
+    if models_dir.join(filename).exists() || models_dir.join(storage_id).join(filename).exists() {
         return true;
     }
     let default_dir = crate::model_store::ModelStore::default_dir();
-    if default_dir.join(filename).exists() || default_dir.join(model_id).join(filename).exists() {
+    if default_dir.join(filename).exists() || default_dir.join(storage_id).join(filename).exists() {
         return true;
     }
-    if std::path::PathBuf::from(r"c:\repos\rti\models").join(model_id).join(filename).exists() {
+    if std::path::PathBuf::from(r"c:\repos\rti\models").join(storage_id).join(filename).exists() {
         return true;
     }
     if std::path::PathBuf::from(r"c:\repos\rti\models\minimax-h3").join(filename).exists() {
@@ -405,7 +419,7 @@ fn check_model_downloaded(model_id: &str, filename: &str, models_dir: &Path) -> 
     if std::path::PathBuf::from(r"c:\repos\rti\models\ltx-video").join(filename).exists() {
         return true;
     }
-    if std::path::PathBuf::from(r"c:\repos\rti\test_models").join(model_id).join(filename).exists() {
+    if std::path::PathBuf::from(r"c:\repos\rti\test_models").join(storage_id).join(filename).exists() {
         return true;
     }
     false
@@ -413,6 +427,122 @@ fn check_model_downloaded(model_id: &str, filename: &str, models_dir: &Path) -> 
 
 pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalogResponse {
     let _models_dir = get_models_directory(enclave_dir);
+
+    // Lakonik pi-H3 2-Step DWD (Default / Preferred Video+Audio Engine)
+    // Shares base FL2VA DiT, Qwen3-VL text encoder, and Audio/Video VAE files under models/minimax-h3/.
+    let pi_h3_quants = vec![
+        ModelQuant {
+            quant_id: "pi_h3_2step_dwd_int8_convrot".to_string(),
+            filename: "pi_h3_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Lakonik/pi-H3".to_string(),
+            huggingface_path: "pi_h3_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot 2-Step DWD Adapter + 8-Layer Pixel Head".to_string(),
+            size_gb: 2.09,
+            min_vram_gb: 24.0,
+            is_compatible: specs.gpu_vram_gb >= 24.0,
+            is_downloaded: check_model_downloaded("minimax-h3", "pi_h3_2step_dwd_adapter_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "pi_h3_2step_dwd_adapter_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("preferred".to_string()),
+        },
+        ModelQuant {
+            quant_id: "fl2va_pruned_int8_convrot".to_string(),
+            filename: "minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot Base DiT (Shared with MiniMax-H3)".to_string(),
+            size_gb: 19.53,
+            min_vram_gb: 24.0,
+            is_compatible: specs.gpu_vram_gb >= 24.0,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("required_base".to_string()),
+        },
+        ModelQuant {
+            quant_id: "qwen3vl_32b_minimax_h3_int8_convrot".to_string(),
+            filename: "qwen3vl_32b_minimax_h3_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot Text/Vision Encoder (Qwen3-VL 32B)".to_string(),
+            size_gb: 25.28,
+            min_vram_gb: 16.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("minimax-h3", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+        ModelQuant {
+            quant_id: "minimax_h3_audio_vae_fp32".to_string(),
+            filename: "minimax_h3_audio_vae_fp32.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "vae/minimax_h3_audio_vae_fp32.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors".to_string(),
+            precision: "FP32 Stereo Audio VAE (32 kHz)".to_string(),
+            size_gb: 0.56,
+            min_vram_gb: 2.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_audio_vae_fp32.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_audio_vae_fp32.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+        ModelQuant {
+            quant_id: "minimax_h3_video_vae_int8_convrot".to_string(),
+            filename: "minimax_h3_video_vae_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "vae/minimax_h3_video_vae_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot Video VAE (Optional — FL2VA Image Conditioning Only)".to_string(),
+            size_gb: 2.62,
+            min_vram_gb: 4.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_video_vae_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_video_vae_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("optional_companion".to_string()),
+        },
+    ];
+
+    let pi_h3_4step_quants = vec![
+        ModelQuant {
+            quant_id: "pi_h3_4step_dwd_int8_convrot".to_string(),
+            filename: "pi_h3_4step_dwd_adapter_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Lakonik/pi-H3".to_string(),
+            huggingface_path: "pi_h3_4step_dwd_adapter_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_4step_dwd_adapter_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot 4-Step DWD Adapter + 8-Layer Pixel Head".to_string(),
+            size_gb: 2.09,
+            min_vram_gb: 24.0,
+            is_compatible: specs.gpu_vram_gb >= 24.0,
+            is_downloaded: check_model_downloaded("minimax-h3", "pi_h3_4step_dwd_adapter_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "pi_h3_4step_dwd_adapter_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("quality".to_string()),
+        },
+        pi_h3_quants[1].clone(),
+        pi_h3_quants[2].clone(),
+        pi_h3_quants[3].clone(),
+        pi_h3_quants[4].clone(),
+    ];
+
+    let pi_h3_4step_model = ModelDescriptor {
+        id: "minimax-h3-pi-4step-dwd".to_string(),
+        name: "Lakonik pi-H3 4-Step DWD (High Fidelity)".to_string(),
+        modality: "Video".to_string(),
+        author: "Lakonik / MiniMax".to_string(),
+        description: "Highest-fidelity few-step video+audio engine. 4-step pi-Flow v2 + DWD adapter with an 8-layer windowed-transformer pixel head — sharper textures, stronger prompt/motion coherence, and cleaner audio than 2-step while skipping the 36-layer Video VAE. Shares base and companion weights with MiniMax-H3 on disk.".to_string(),
+        is_preferred: true,
+        quants: pi_h3_4step_quants,
+    };
+
+    let pi_h3_model = ModelDescriptor {
+        id: "minimax-h3-pi-2step-dwd".to_string(),
+        name: "Lakonik pi-H3 2-Step DWD".to_string(),
+        modality: "Video".to_string(),
+        author: "Lakonik / MiniMax".to_string(),
+        description: "Fast draft/previs video+audio engine. 2-step pi-Flow v2 + DWD adapter with an 8-layer pixel decoder head — 10x faster than vanilla 20-step MiniMax-H3 and skips Video VAE decoding on T2VA. Shares base and companion weights with vanilla MiniMax-H3 on disk.".to_string(),
+        is_preferred: true,
+        quants: pi_h3_quants,
+    };
 
     // MiniMax-H3 Quants (Comfy-Org/MiniMax-H3)
     let minimax_quants = vec![
@@ -560,10 +690,11 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
 
     let minimax_model = ModelDescriptor {
         id: "minimax-h3".to_string(),
-        name: "MiniMax-H3 Video Diffusion".to_string(),
+        name: "MiniMax-H3 Video Diffusion (Vanilla 20-Step)".to_string(),
         modality: "Video".to_string(),
         author: "Comfy-Org / MiniMax".to_string(),
-        description: "State-of-the-art cinematic video generation model. Supports first-frame to video and reference generation.".to_string(),
+        description: "Full vanilla 20-step MiniMax-H3 FL2VA & Ref2VA video+audio diffusion model. Shares companion weights with Lakonik pi-H3 on disk.".to_string(),
+        is_preferred: false,
         quants: minimax_quants,
     };
 
@@ -580,9 +711,9 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             min_vram_gb: 20.0,
             is_compatible: specs.gpu_vram_gb >= 20.0,
             is_downloaded: check_model_downloaded("minimax-h3-fastvideo", "fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors", &_models_dir)
-                || check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &_models_dir),
+                || check_model_downloaded("minimax-h3", "fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors", &_models_dir),
             download_progress: if check_model_downloaded("minimax-h3-fastvideo", "fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors", &_models_dir)
-                || check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+                || check_model_downloaded("minimax-h3", "fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
             recommended_for: Some("fast_draft".to_string()),
         },
         ModelQuant {
@@ -613,14 +744,63 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             download_progress: if check_model_downloaded("minimax-h3-fastvideo", "minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
             recommended_for: Some("prototyping".to_string()),
         },
+        ModelQuant {
+            quant_id: "qwen3vl_32b_minimax_h3_int8_convrot".to_string(),
+            filename: "qwen3vl_32b_minimax_h3_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot Text Encoder (Shared Qwen3-VL 32B)".to_string(),
+            size_gb: 25.28,
+            min_vram_gb: 16.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("minimax-h3", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", &_models_dir)
+                || check_model_downloaded("minimax-h3-fastvideo", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", &_models_dir)
+                || check_model_downloaded("minimax-h3-fastvideo", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+        ModelQuant {
+            quant_id: "minimax_h3_video_vae_int8_convrot".to_string(),
+            filename: "minimax_h3_video_vae_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "vae/minimax_h3_video_vae_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot Video VAE (Shared)".to_string(),
+            size_gb: 2.62,
+            min_vram_gb: 4.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_video_vae_int8_convrot.safetensors", &_models_dir)
+                || check_model_downloaded("minimax-h3-fastvideo", "minimax_h3_video_vae_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_video_vae_int8_convrot.safetensors", &_models_dir)
+                || check_model_downloaded("minimax-h3-fastvideo", "minimax_h3_video_vae_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+        ModelQuant {
+            quant_id: "minimax_h3_audio_vae_fp32".to_string(),
+            filename: "minimax_h3_audio_vae_fp32.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/MiniMax-H3".to_string(),
+            huggingface_path: "vae/minimax_h3_audio_vae_fp32.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors".to_string(),
+            precision: "FP32 Audio VAE (Shared)".to_string(),
+            size_gb: 0.56,
+            min_vram_gb: 2.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_audio_vae_fp32.safetensors", &_models_dir)
+                || check_model_downloaded("minimax-h3-fastvideo", "minimax_h3_audio_vae_fp32.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("minimax-h3", "minimax_h3_audio_vae_fp32.safetensors", &_models_dir)
+                || check_model_downloaded("minimax-h3-fastvideo", "minimax_h3_audio_vae_fp32.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
     ];
 
     let fastvideo_model = ModelDescriptor {
         id: "minimax-h3-fastvideo".to_string(),
-        name: "MiniMax-H3 FastVideo (8-Step Distilled)".to_string(),
+        name: "MiniMax-H3 FastVideo (FastH3 8-Step)".to_string(),
         modality: "Video".to_string(),
         author: "FastVideo / Comfy-Org".to_string(),
-        description: "DMD2-distilled 8-step Video Sparse Attention (VSA) model with native synchronized stereo audio.".to_string(),
+        description: "DMD2-distilled 8-step Video Sparse Attention (VSA) FastH3 model with native synchronized stereo audio. Shares Qwen3-VL and VAE companions with MiniMax-H3.".to_string(),
+        is_preferred: false,
         quants: fastvideo_quants,
     };
 
@@ -704,6 +884,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         modality: "Video".to_string(),
         author: "Alibaba Wan-AI / Comfy-Org".to_string(),
         description: "Bilingual open-weight video diffusion model with 3D causal VAE and flow matching.".to_string(),
+        is_preferred: false,
         quants: wan_quants,
     };
 
@@ -745,6 +926,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         modality: "Video".to_string(),
         author: "Lightricks".to_string(),
         description: "Real-time capable 2B spatio-temporal video model with STG-A guidance.".to_string(),
+        is_preferred: false,
         quants: ltx_quants,
     };
 
@@ -786,6 +968,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         modality: "Image".to_string(),
         author: "Black Forest Labs".to_string(),
         description: "Ultra-fast 4-step distilled image diffusion model for instant storyboard generation.".to_string(),
+        is_preferred: false,
         quants: flux_quants,
     };
 
@@ -813,6 +996,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         modality: "Audio".to_string(),
         author: "OpenAI".to_string(),
         description: "High accuracy audio transcription, sound effect labeling, and subtitle synchronization.".to_string(),
+        is_preferred: false,
         quants: whisper_quants,
     };
 
@@ -854,7 +1038,64 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         modality: "Audio".to_string(),
         author: "inclusionAI / HuggingFace".to_string(),
         description: "Zero-shot multilingual TTS with paralinguistic tag control ([laughter], [sigh], [breath]), reference voice cloning (campplus.safetensors + AudioVAE), and natural-language voice design.".to_string(),
+        is_preferred: false,
         quants: ming_quants,
+    };
+
+    // ACE-Step 1.5 Turbo (ACE-Step/Ace-Step1.5) - Pure-Rust Candle 48 kHz Stereo Music Generator
+    let acestep_quants = vec![
+        ModelQuant {
+            quant_id: "acestep_v15_turbo_bf16".to_string(),
+            filename: "acestep_v15_turbo.safetensors".to_string(),
+            huggingface_repo: "ACE-Step/Ace-Step1.5".to_string(),
+            huggingface_path: "acestep-v15-turbo/model.safetensors".to_string(),
+            download_url: "https://huggingface.co/ACE-Step/Ace-Step1.5/resolve/main/acestep-v15-turbo/model.safetensors".to_string(),
+            precision: "BF16 8-Step Turbo DiT (48 kHz Stereo Music)".to_string(),
+            size_gb: 4.79,
+            min_vram_gb: 8.0,
+            is_compatible: specs.gpu_vram_gb >= 8.0 || specs.ram_total_gb >= 16.0,
+            is_downloaded: check_model_downloaded("ace-step-1.5", "acestep_v15_turbo.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("ace-step-1.5", "acestep_v15_turbo.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("music".to_string()),
+        },
+        ModelQuant {
+            quant_id: "acestep_qwen3_embedding_0_6b".to_string(),
+            filename: "acestep_qwen3_embedding_0.6b.safetensors".to_string(),
+            huggingface_repo: "ACE-Step/Ace-Step1.5".to_string(),
+            huggingface_path: "Qwen3-Embedding-0.6B/model.safetensors".to_string(),
+            download_url: "https://huggingface.co/ACE-Step/Ace-Step1.5/resolve/main/Qwen3-Embedding-0.6B/model.safetensors".to_string(),
+            precision: "BF16 Qwen3-Embedding-0.6B Text & Lyric Encoder".to_string(),
+            size_gb: 1.19,
+            min_vram_gb: 2.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("ace-step-1.5", "acestep_qwen3_embedding_0.6b.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("ace-step-1.5", "acestep_qwen3_embedding_0.6b.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+        ModelQuant {
+            quant_id: "acestep_oobleck_vae".to_string(),
+            filename: "acestep_oobleck_vae.safetensors".to_string(),
+            huggingface_repo: "ACE-Step/Ace-Step1.5".to_string(),
+            huggingface_path: "vae/diffusion_pytorch_model.safetensors".to_string(),
+            download_url: "https://huggingface.co/ACE-Step/Ace-Step1.5/resolve/main/vae/diffusion_pytorch_model.safetensors".to_string(),
+            precision: "FP32/BF16 AutoencoderOobleck 48 kHz Stereo Audio VAE".to_string(),
+            size_gb: 0.34,
+            min_vram_gb: 2.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("ace-step-1.5", "acestep_oobleck_vae.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("ace-step-1.5", "acestep_oobleck_vae.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+    ];
+
+    let acestep_model = ModelDescriptor {
+        id: "ace-step-1.5".to_string(),
+        name: "ACE-Step 1.5 Turbo Music (Audio)".to_string(),
+        modality: "Audio".to_string(),
+        author: "ACE-Step".to_string(),
+        description: "Pure-Rust Candle 8-step turbo music & cinematic soundtrack generator (10s-600s, 48 kHz stereo) with caption, BPM, key/scale, time signature, instrumental/vocal lyrics, and reference timbre conditioning. Strictly .safetensors-only.".to_string(),
+        is_preferred: true,
+        quants: acestep_quants,
     };
 
     // Llama 3.1 Text Companion (Text)
@@ -881,6 +1122,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         modality: "Text".to_string(),
         author: "Meta AI".to_string(),
         description: "Scene dialogue expansion, script structuring, and cinematic prompt conditioning.".to_string(),
+        is_preferred: false,
         quants: llama_quants,
     };
 
@@ -902,68 +1144,103 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
 
     ModelCatalogResponse {
         specs: specs.clone(),
-        models: vec![minimax_model, fastvideo_model, wan_model, ltx_model, flux_model, whisper_model, ming_tts_model, llama_model],
+        models: vec![pi_h3_model, pi_h3_4step_model, minimax_model, fastvideo_model, wan_model, ltx_model, flux_model, acestep_model, ming_tts_model, whisper_model, llama_model],
         peer_runners,
         pool_summary,
     }
 }
 
-pub fn get_auto_mode_recommendation(specs: &SystemSpecs, strategy: &str) -> AutoRecommendation {
+pub fn get_auto_mode_recommendation(specs: &SystemSpecs, strategy: &str, enclave_dir: &Path) -> AutoRecommendation {
+    let models_dir = get_models_directory(enclave_dir);
     if strategy == "quality" {
-        // Prioritize Quality: Highest precision quant that fits inside the runner's VRAM
+        // Prioritize Quality: Preferred Lakonik pi-H3 2-Step DWD pair + optional highest-precision vanilla H3
         let (selected_quant, size) = if specs.gpu_vram_gb >= 64.0 {
             ("fl2va_bf16", 61.73)
         } else if specs.gpu_vram_gb >= 40.0 {
             ("fl2va_pruned_bf16", 37.46)
         } else if specs.gpu_vram_gb >= 32.0 {
             ("fl2va_int8_convrot", 31.70)
-        } else if specs.gpu_vram_gb >= 24.0 {
-            ("fl2va_pruned_fp8_scaled", 19.52)
         } else {
-            ("fl2va_pruned_w6a8", 14.88)
+            ("fl2va_pruned_int8_convrot", 19.53)
         };
 
-        let selected = vec![
+        let mut selected = vec![
             SelectedModelPlan {
+                model_id: "minimax-h3-pi-2step-dwd".to_string(),
+                model_name: "Lakonik pi-H3 2-Step DWD (Preferred)".to_string(),
+                modality: "Video".to_string(),
+                quant_id: "pi_h3_2step_dwd_int8_convrot".to_string(),
+                filename: "pi_h3_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
+                precision: "INT8 ConvRot 2-Step DWD Adapter".to_string(),
+                size_gb: 2.09,
+                download_url: "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
+                is_downloaded: check_model_downloaded("minimax-h3", "pi_h3_2step_dwd_adapter_int8_convrot.safetensors", &models_dir),
+            },
+            SelectedModelPlan {
+                model_id: "minimax-h3-pi-2step-dwd".to_string(),
+                model_name: "MiniMax-H3 FL2VA Base DiT (Shared)".to_string(),
+                modality: "Video".to_string(),
+                quant_id: "fl2va_pruned_int8_convrot".to_string(),
+                filename: "minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
+                precision: "INT8 ConvRot Base".to_string(),
+                size_gb: 19.53,
+                download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
+                is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &models_dir),
+            },
+        ];
+
+        let total_vram = if selected_quant != "fl2va_pruned_int8_convrot" {
+            let fname = format!("minimax_h3_{}.safetensors", selected_quant);
+            selected.push(SelectedModelPlan {
                 model_id: "minimax-h3".to_string(),
-                model_name: "MiniMax-H3 Video Diffusion".to_string(),
+                model_name: "MiniMax-H3 Vanilla Studio".to_string(),
                 modality: "Video".to_string(),
                 quant_id: selected_quant.to_string(),
-                filename: format!("minimax_h3_{}.safetensors", selected_quant),
-                precision: if size > 30.0 { "Studio Quality INT8/BF16".to_string() } else { "FP8/W6A8".to_string() },
+                filename: fname.clone(),
+                precision: "Studio Quality INT8/BF16".to_string(),
                 size_gb: size,
-                download_url: format!("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_{}.safetensors", selected_quant),
-            }
-        ];
+                download_url: format!("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/{}", fname),
+                is_downloaded: check_model_downloaded("minimax-h3", &fname, &models_dir),
+            });
+            size
+        } else {
+            21.6
+        };
 
         AutoRecommendation {
             strategy: "quality".to_string(),
-            title: "Prioritize Quality Mode".to_string(),
-            description: "Loads the highest precision model weights your GPU can hold. Delivers maximum visual parameter fidelity. When switching to other tasks, models will be unloaded and reloaded from disk.".to_string(),
+            title: "Prioritize Quality Mode (pi-H3 Preferred + Studio Base)".to_string(),
+            description: "Installs preferred Lakonik pi-H3 2-Step DWD for fast 2-step cinema renders alongside the highest precision vanilla MiniMax-H3 weights your GPU can hold.".to_string(),
             selected_models: selected,
-            total_vram_required_gb: size,
-            fits_in_vram: specs.gpu_vram_gb >= size,
+            total_vram_required_gb: total_vram,
+            fits_in_vram: specs.gpu_vram_gb >= total_vram,
         }
     } else {
-        // Prioritize Parallelism: Compact weights allowing Video + Audio + Text to coexist simultaneously
-        let video_quant = if specs.gpu_vram_gb >= 24.0 {
-            ("fl2va_pruned_fp8_scaled", 19.52)
-        } else {
-            ("fl2va_pruned_w6a8", 14.88)
-        };
-
-        let total_size = video_quant.1 + 1.62 + 4.92; // MiniMax + Whisper + Llama 3.1 = ~26GB on 32GB RTX 5090
+        // Prioritize Parallelism (Default): Lakonik pi-H3 2-Step DWD + Whisper + Llama 3.1
+        let total_size: f64 = 2.09 + 19.53 + 1.62 + 4.92;
 
         let selected = vec![
             SelectedModelPlan {
-                model_id: "minimax-h3".to_string(),
-                model_name: "MiniMax-H3 Video".to_string(),
+                model_id: "minimax-h3-pi-2step-dwd".to_string(),
+                model_name: "Lakonik pi-H3 2-Step DWD (Preferred)".to_string(),
                 modality: "Video".to_string(),
-                quant_id: video_quant.0.to_string(),
-                filename: format!("minimax_h3_{}.safetensors", video_quant.0),
-                precision: "FP8 / W6A8 Compact".to_string(),
-                size_gb: video_quant.1,
-                download_url: format!("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_{}.safetensors", video_quant.0),
+                quant_id: "pi_h3_2step_dwd_int8_convrot".to_string(),
+                filename: "pi_h3_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
+                precision: "INT8 ConvRot 2-Step DWD".to_string(),
+                size_gb: 2.09,
+                download_url: "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
+                is_downloaded: check_model_downloaded("minimax-h3", "pi_h3_2step_dwd_adapter_int8_convrot.safetensors", &models_dir),
+            },
+            SelectedModelPlan {
+                model_id: "minimax-h3-pi-2step-dwd".to_string(),
+                model_name: "MiniMax-H3 FL2VA Base DiT (Shared)".to_string(),
+                modality: "Video".to_string(),
+                quant_id: "fl2va_pruned_int8_convrot".to_string(),
+                filename: "minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
+                precision: "INT8 ConvRot Base".to_string(),
+                size_gb: 19.53,
+                download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
+                is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &models_dir),
             },
             SelectedModelPlan {
                 model_id: "whisper-large-v3".to_string(),
@@ -974,6 +1251,7 @@ pub fn get_auto_mode_recommendation(specs: &SystemSpecs, strategy: &str) -> Auto
                 precision: "FP16 Turbo".to_string(),
                 size_gb: 1.62,
                 download_url: "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/main/model.safetensors".to_string(),
+                is_downloaded: check_model_downloaded("whisper-large-v3", "whisper-large-v3-turbo.safetensors", &models_dir),
             },
             SelectedModelPlan {
                 model_id: "llama-3-1-8b".to_string(),
@@ -984,13 +1262,14 @@ pub fn get_auto_mode_recommendation(specs: &SystemSpecs, strategy: &str) -> Auto
                 precision: "Q4_K_M".to_string(),
                 size_gb: 4.92,
                 download_url: "https://huggingface.co/meta-llama/Meta-Llama-3.1-8B-Instruct/resolve/main/model.safetensors".to_string(),
+                is_downloaded: check_model_downloaded("llama-3-1-8b", "llama-3.1-8b-instruct-model.safetensors", &models_dir),
             },
         ];
 
         AutoRecommendation {
             strategy: "parallelism".to_string(),
-            title: "Prioritize Parallelism Mode".to_string(),
-            description: "Fits multiple models (Video + Audio + Text) concurrently in VRAM. Eliminates model unload/reload delays for fast multimodal pipelines.".to_string(),
+            title: "Prioritize Parallelism Mode (pi-H3 Default)".to_string(),
+            description: "Defaults to Lakonik pi-H3 2-Step DWD (10x faster 2-step video+audio without Video VAE decode) alongside Audio + Text companions for rapid multimodal pipelines.".to_string(),
             selected_models: selected,
             total_vram_required_gb: (total_size * 10.0).round() / 10.0,
             fits_in_vram: specs.gpu_vram_gb >= total_size,
@@ -1047,6 +1326,87 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
             companion_files: companions,
             explanation,
         })
+    } else if lower_family.contains("pi-4step-dwd") || lower_family.contains("4step-dwd") || lower_family.contains("4step_dwd") {
+        let pih3_4 = catalog.models.iter().find(|m| m.id == "minimax-h3-pi-4step-dwd")
+            .ok_or_else(|| "Lakonik pi-H3 4-Step DWD model definition not found".to_string())?;
+
+        let adapter = pih3_4.quants.iter().find(|q| q.quant_id == "pi_h3_4step_dwd_int8_convrot")
+            .cloned().ok_or_else(|| "pi-H3 4-step DWD adapter quant not found".to_string())?;
+
+        let companions: Vec<ModelQuant> = pih3_4.quants.iter()
+            .filter(|q| q.quant_id != adapter.quant_id)
+            .cloned()
+            .collect();
+
+        let explanation = format!(
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected High-Fidelity Lakonik pi-H3 4-Step DWD adapter ({:.2} GB) + shared MiniMax-H3 FL2VA INT8 base & Qwen3-VL/VAE companions for sharper textures and stronger motion coherence without Video VAE decoding.",
+            specs.gpu_name, specs.gpu_vram_gb, adapter.size_gb
+        );
+
+        Ok(AutoDownloadPlan {
+            family: "minimax-h3-pi-4step-dwd".to_string(),
+            fast_prototyping_quant: adapter.clone(),
+            studio_quality_quant: adapter,
+            companion_files: companions,
+            explanation,
+        })
+    } else if lower_family.contains("pi-h3") || lower_family.contains("pi_h3") || lower_family.contains("dwd") {
+        let pih3 = catalog.models.iter().find(|m| m.id == "minimax-h3-pi-2step-dwd")
+            .ok_or_else(|| "Lakonik pi-H3 2-Step DWD model definition not found".to_string())?;
+
+        let adapter = pih3.quants.iter().find(|q| q.quant_id == "pi_h3_2step_dwd_int8_convrot")
+            .cloned().ok_or_else(|| "pi-H3 2-step DWD adapter quant not found".to_string())?;
+
+        // Include required base DiT + Qwen3-VL + Audio VAE + optional Video VAE as companions so
+        // both UI 1-Click Install and headless bootstrap install the complete pi-H3 stack.
+        let companions: Vec<ModelQuant> = pih3.quants.iter()
+            .filter(|q| q.quant_id != adapter.quant_id)
+            .cloned()
+            .collect();
+
+        let explanation = format!(
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected Preferred Lakonik pi-H3 2-Step DWD adapter ({:.2} GB) + shared MiniMax-H3 FL2VA INT8 base & Qwen3-VL/VAE companions for 10x faster 2-step video+audio generation.",
+            specs.gpu_name, specs.gpu_vram_gb, adapter.size_gb
+        );
+
+        Ok(AutoDownloadPlan {
+            family: "minimax-h3-pi-2step-dwd".to_string(),
+            fast_prototyping_quant: adapter.clone(),
+            studio_quality_quant: adapter,
+            companion_files: companions,
+            explanation,
+        })
+    } else if lower_family.contains("fastvideo") || lower_family.contains("fasth3") {
+        let fv = catalog.models.iter().find(|m| m.id == "minimax-h3-fastvideo")
+            .ok_or_else(|| "FastVideo FastH3 model definition not found".to_string())?;
+
+        let proto = fv.quants.iter().find(|q| q.quant_id == "fasth3_8step_pruned_int8_convrot")
+            .or_else(|| fv.quants.iter().find(|q| q.quant_id.contains("int8")))
+            .cloned().ok_or_else(|| "FastVideo quant not found".to_string())?;
+
+        let quality = if specs.gpu_vram_gb >= 40.0 {
+            fv.quants.iter().find(|q| q.quant_id.contains("bf16"))
+                .cloned().unwrap_or_else(|| proto.clone())
+        } else {
+            proto.clone()
+        };
+
+        let companions: Vec<ModelQuant> = fv.quants.iter()
+            .filter(|q| q.recommended_for.as_deref() == Some("companion"))
+            .cloned().collect();
+
+        let explanation = format!(
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Paired FastVideo FastH3 8-Step Distilled ({:.1} GB) with Video Sparse Attention and shared Qwen3-VL/VAE companions for 5x faster generation and synchronized audio.",
+            specs.gpu_name, specs.gpu_vram_gb, proto.size_gb
+        );
+
+        Ok(AutoDownloadPlan {
+            family: "minimax-h3-fastvideo".to_string(),
+            fast_prototyping_quant: proto,
+            studio_quality_quant: quality,
+            companion_files: companions,
+            explanation,
+        })
     } else if lower_family.contains("minimax") {
         let mm = catalog.models.iter().find(|m| m.id == "minimax-h3")
             .ok_or_else(|| "MiniMax H3 model definition not found".to_string())?;
@@ -1067,7 +1427,7 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
             .cloned().collect();
 
         let explanation = format!(
-            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Paired MiniMax H3 Pruned INT8 ({:.1} GB) for fast scene blocking and Unpruned INT8 ConvRot ({:.1} GB) for studio cinema takes (+ VAE & Qwen3-VL companions).",
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Paired Vanilla MiniMax-H3 Pruned INT8 ({:.1} GB) for fast scene blocking and Unpruned INT8 ConvRot ({:.1} GB) for studio cinema takes (+ VAE & Qwen3-VL companions).",
             specs.gpu_name, specs.gpu_vram_gb, proto.size_gb, quality.size_gb
         );
 
@@ -1078,30 +1438,27 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
             companion_files: companions,
             explanation,
         })
-    } else if lower_family.contains("fastvideo") {
-        let fv = catalog.models.iter().find(|m| m.id == "minimax-h3-fastvideo")
-            .ok_or_else(|| "FastVideo FastH3 model definition not found".to_string())?;
+    } else if lower_family.contains("ace-step") || lower_family.contains("acestep") || lower_family == "music" {
+        let ace = catalog.models.iter().find(|m| m.id == "ace-step-1.5")
+            .ok_or_else(|| "ACE-Step 1.5 model definition not found".to_string())?;
 
-        let proto = fv.quants.iter().find(|q| q.quant_id.contains("4step") || q.quant_id.contains("int8"))
-            .cloned().ok_or_else(|| "FastVideo quant not found".to_string())?;
-
-        let quality = if specs.gpu_vram_gb >= 40.0 {
-            fv.quants.iter().find(|q| q.quant_id.contains("bf16"))
-                .cloned().unwrap_or_else(|| proto.clone())
-        } else {
-            proto.clone()
-        };
-
+        let quant = ace.quants[0].clone();
+        let companions: Vec<ModelQuant> = ace
+            .quants
+            .iter()
+            .filter(|q| q.recommended_for.as_deref() == Some("companion"))
+            .cloned()
+            .collect();
         let explanation = format!(
-            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Paired FastVideo FastH3 8-Step Distilled ({:.1} GB) with Video Sparse Attention for 5x faster generation and synchronized audio.",
-            specs.gpu_name, specs.gpu_vram_gb, proto.size_gb
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected ACE-Step 1.5 Turbo DiT ({:.2} GB) + Qwen3-Embedding-0.6B (1.19 GB) + AutoencoderOobleck 48 kHz Stereo VAE (0.34 GB) — 100% pure-Rust .safetensors music synthesis.",
+            specs.gpu_name, specs.gpu_vram_gb, quant.size_gb
         );
 
         Ok(AutoDownloadPlan {
-            family: "minimax-h3-fastvideo".to_string(),
-            fast_prototyping_quant: proto,
-            studio_quality_quant: quality,
-            companion_files: vec![],
+            family: "ace-step-1.5".to_string(),
+            fast_prototyping_quant: quant.clone(),
+            studio_quality_quant: quant,
+            companion_files: companions,
             explanation,
         })
     } else if lower_family.contains("ming") || lower_family.contains("tts") {
@@ -1150,13 +1507,28 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
             explanation,
         })
     } else {
-        Err(format!("Unknown model family: {}. Supported: wan-2.1, minimax-h3, ltx-video", family))
+        Err(format!("Unknown model family: {}. Supported: minimax-h3-pi-2step-dwd (pi-h3), minimax-h3, minimax-h3-fastvideo, ace-step-1.5, wan-2.1, ming-3.0-tts-0.5b, ltx-video", family))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mock_specs(vram_gb: f64) -> SystemSpecs {
+        SystemSpecs {
+            gpu_name: "Test GPU".to_string(),
+            gpu_vram_gb: vram_gb,
+            gpu_vram_formatted: format!("{:.0} GB", vram_gb),
+            cpu_name: "Test CPU".to_string(),
+            cpu_cores: 16,
+            ram_total_gb: 64.0,
+            ram_formatted: "64 GB".to_string(),
+            disk_total_gb: 1000.0,
+            disk_free_gb: 500.0,
+            disk_formatted: "500 GB free".to_string(),
+        }
+    }
 
     #[test]
     fn test_native_hardware_detection() {
@@ -1174,6 +1546,89 @@ mod tests {
             assert!(specs.ram_total_gb > 0.0);
             assert!(specs.disk_total_gb > 0.0);
             assert!(!specs.gpu_name.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_catalog_lists_pi_h3_first_and_preferred_alongside_vanilla_and_fasth3() {
+        let temp_dir = std::env::temp_dir().join("rti_test_catalog_pi_h3");
+        let specs = mock_specs(32.0);
+        let catalog = get_model_catalog(&specs, &temp_dir);
+
+        assert!(!catalog.models.is_empty());
+        // pi-H3 2-Step DWD must be first and marked preferred
+        let first = &catalog.models[0];
+        assert_eq!(first.id, "minimax-h3-pi-2step-dwd");
+        assert!(first.is_preferred);
+        assert!(first.quants.iter().any(|q| q.filename == "pi_h3_2step_dwd_adapter_int8_convrot.safetensors"));
+        assert!(first.quants.iter().any(|q| q.filename == "minimax_h3_fl2va_pruned_int8_convrot.safetensors"));
+
+        // Vanilla MiniMax-H3 and FastVideo FastH3 must both remain downloadable
+        let vanilla = catalog.models.iter().find(|m| m.id == "minimax-h3").expect("vanilla minimax-h3 present");
+        assert!(!vanilla.is_preferred);
+        let fasth3 = catalog.models.iter().find(|m| m.id == "minimax-h3-fastvideo").expect("fastvideo fasth3 present");
+        assert!(!fasth3.is_preferred);
+
+        // Enforce strict .safetensors-only policy across the entire catalog
+        for m in &catalog.models {
+            for q in &m.quants {
+                assert!(q.filename.ends_with(".safetensors"), "Non-safetensors weight found: {}", q.filename);
+                assert!(q.download_url.ends_with(".safetensors"), "Non-safetensors URL found: {}", q.download_url);
+            }
+        }
+    }
+
+    #[test]
+    fn test_auto_download_plans_distinguish_pi_h3_vanilla_and_fasth3() {
+        let temp_dir = std::env::temp_dir().join("rti_test_plans_pi_h3");
+        let specs = mock_specs(32.0);
+
+        let pi_plan = get_auto_download_plan("minimax-h3-pi-2step-dwd", &specs, &temp_dir).unwrap();
+        assert_eq!(pi_plan.family, "minimax-h3-pi-2step-dwd");
+        assert_eq!(pi_plan.fast_prototyping_quant.quant_id, "pi_h3_2step_dwd_int8_convrot");
+        assert!(pi_plan.companion_files.iter().any(|q| q.quant_id == "fl2va_pruned_int8_convrot"));
+        assert!(pi_plan.companion_files.iter().any(|q| q.quant_id == "qwen3vl_32b_minimax_h3_int8_convrot"));
+        assert!(pi_plan.companion_files.iter().any(|q| q.quant_id == "minimax_h3_audio_vae_fp32"));
+
+        let pi_alias_plan = get_auto_download_plan("pi-h3", &specs, &temp_dir).unwrap();
+        assert_eq!(pi_alias_plan.family, "minimax-h3-pi-2step-dwd");
+
+        // Regression check: minimax-h3-fastvideo must resolve to fastvideo, NOT vanilla minimax-h3!
+        let fast_plan = get_auto_download_plan("minimax-h3-fastvideo", &specs, &temp_dir).unwrap();
+        assert_eq!(fast_plan.family, "minimax-h3-fastvideo");
+        assert_eq!(fast_plan.fast_prototyping_quant.quant_id, "fasth3_8step_pruned_int8_convrot");
+        assert!(fast_plan.companion_files.iter().any(|q| q.quant_id == "qwen3vl_32b_minimax_h3_int8_convrot"));
+
+        let vanilla_plan = get_auto_download_plan("minimax-h3", &specs, &temp_dir).unwrap();
+        assert_eq!(vanilla_plan.family, "minimax-h3");
+        assert_eq!(vanilla_plan.fast_prototyping_quant.quant_id, "fl2va_pruned_int8_convrot");
+    }
+
+    #[test]
+    fn test_auto_mode_recommendation_prefers_pi_h3() {
+        let temp_dir = std::env::temp_dir().join("rti_test_automode_pi_h3");
+        let specs = mock_specs(32.0);
+        let par = get_auto_mode_recommendation(&specs, "parallelism", &temp_dir);
+        assert_eq!(par.selected_models[0].model_id, "minimax-h3-pi-2step-dwd");
+        assert_eq!(par.selected_models[0].quant_id, "pi_h3_2step_dwd_int8_convrot");
+
+        let qual = get_auto_mode_recommendation(&specs, "quality", &temp_dir);
+        assert_eq!(qual.selected_models[0].model_id, "minimax-h3-pi-2step-dwd");
+    }
+
+    #[test]
+    fn test_acestep_1_5_catalog_and_download_plan_strictly_safetensors() {
+        let temp_dir = std::env::temp_dir().join("rti_test_acestep_catalog");
+        let specs = mock_specs(24.0);
+        let plan = get_auto_download_plan("ace-step-1.5", &specs, &temp_dir).unwrap();
+        assert_eq!(plan.family, "ace-step-1.5");
+        assert_eq!(plan.fast_prototyping_quant.filename, "acestep_v15_turbo.safetensors");
+        assert_eq!(plan.companion_files.len(), 2);
+        assert!(plan.companion_files.iter().any(|q| q.filename == "acestep_qwen3_embedding_0.6b.safetensors"));
+        assert!(plan.companion_files.iter().any(|q| q.filename == "acestep_oobleck_vae.safetensors"));
+        for q in std::iter::once(&plan.fast_prototyping_quant).chain(plan.companion_files.iter()) {
+            assert!(q.filename.ends_with(".safetensors"));
+            assert!(q.download_url.ends_with(".safetensors"));
         }
     }
 }

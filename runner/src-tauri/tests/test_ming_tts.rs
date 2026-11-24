@@ -84,6 +84,7 @@ fn test_ming_tts_speech_synthesis_44khz() {
         pitch: Some(1.0),
         emotion: Some("friendly".into()),
         progress_callback: None,
+        ..Default::default()
     };
 
     let err_locked = pipe_locked.generate_to_file(&req, &out_dir).unwrap_err();
@@ -166,6 +167,7 @@ fn test_ming_tts_speech_synthesis_44khz() {
         pitch: Some(1.0),
         emotion: Some("cheerful".into()),
         progress_callback: None,
+        ..Default::default()
     };
     let res_user = active_pipe.generate_to_file(&req_user, &out_dir).expect("User weather prompt TTS generation");
     let user_generated_file = out_dir.join(&res_user.asset_filename);
@@ -187,6 +189,7 @@ fn test_ming_tts_speech_synthesis_44khz() {
         pitch: Some(1.0),
         emotion: None,
         progress_callback: None,
+        ..Default::default()
     };
     let res_cloned = active_pipe
         .generate_to_file(&req_cloned, &out_dir)

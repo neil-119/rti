@@ -644,6 +644,7 @@ impl LtxVideoPipeline {
                 duration_seconds: duration,
                 format: "video/mp4".to_string(),
                 prompt: req.prompt.clone(),
+                latent_tail_filename: None,
             }),
             Ok(res) => Err(InferenceError::Config(format!(
                 "FFmpeg failed with exit code: {:?}, stderr: {}",

@@ -2730,39 +2730,7 @@ impl Ming3TtsPipeline {
         };
 
         // Determine assistant instruction caption (`tts_tasks.py`)
-        let built_in_ips = ["US_Emma", "US_James", "UK_George", "UK_Charlotte", "US_Stella"];
-        let default_instruction = if has_reference_audio {
-            "{\"audio_sequence\": [{\"序号\": 1, \"说话人\": \"speaker_1\", \"方言\": null, \"风格\": null, \"语速\": null, \"基频\": null, \"音量\": null, \"情感\": null, \"BGM\": {\"Genre\": null, \"Mood\": null, \"Instrument\": null, \"Theme\": null, \"ENV\": null, \"SNR\": null}, \"IP\": null}]}".to_string()
-        } else {
-            "{\"audio_sequence\": [{\"序号\": 1, \"说话人\": \"speaker_1\", \"方言\": null, \"风格\": null, \"语速\": null, \"基频\": null, \"音量\": null, \"情感\": null, \"BGM\": {\"Genre\": null, \"Mood\": null, \"Instrument\": null, \"Theme\": null, \"ENV\": null, \"SNR\": null}, \"IP\": \"US_James\"}]}".to_string()
-        };
-
-        let instruction: String = if has_reference_audio {
-            default_instruction
-        } else if let Some(ref vid) = req.voice_id {
-            if built_in_ips.iter().any(|&ip| ip.eq_ignore_ascii_case(vid.trim())) {
-                format!(
-                    "{{\"audio_sequence\": [{{\"序号\": 1, \"说话人\": \"speaker_1\", \"方言\": null, \"风格\": null, \"语速\": null, \"基频\": null, \"音量\": null, \"情感\": null, \"BGM\": {{\"Genre\": null, \"Mood\": null, \"Instrument\": null, \"Theme\": null, \"ENV\": null, \"SNR\": null}}, \"IP\": \"{}\"}}]}}",
-                    vid.trim()
-                )
-            } else if let Some(ref desc) = req.voice_description {
-                if !desc.trim().is_empty() {
-                    desc.trim().to_string()
-                } else {
-                    default_instruction
-                }
-            } else {
-                default_instruction
-            }
-        } else if let Some(ref desc) = req.voice_description {
-            if !desc.trim().is_empty() {
-                desc.trim().to_string()
-            } else {
-                default_instruction
-            }
-        } else {
-            default_instruction
-        };
+        let instruction = build_ming_instruction_caption(req, has_reference_audio);
 
         let mut input_ids = Vec::with_capacity(256);
         // DENSE_SYSTEM_PREFIX: "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
@@ -2828,25 +2796,192 @@ pub struct SpokenUtterance {
     pub is_paragraph_end: bool,
 }
 
+/// Extracts normalized lowercase alphanumeric word tokens from text, skipping inline `[Tag]` tokens.
+fn normalized_content_words(text: &str) -> Vec<String> {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for ch in text.chars() {
+        if ch == '[' {
+            in_tag = true;
+            cleaned.push(' ');
+        } else if ch == ']' {
+            in_tag = false;
+            cleaned.push(' ');
+        } else if !in_tag {
+            if ch.is_alphanumeric() || ch == '\'' {
+                for lc in ch.to_lowercase() {
+                    cleaned.push(lc);
+                }
+            } else {
+                cleaned.push(' ');
+            }
+        }
+    }
+    cleaned
+        .split_whitespace()
+        .map(|w| w.trim_matches('\'').to_string())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Detects adjacent repeated phrases across a sentence boundary (e.g. `"very great."` followed by
+/// `"[Breathing] VERY great."`). Separating such rhetorical repetitions into consecutive utterances
+/// prevents Qwen2.5 autoregressive attention from collapsing and skipping the repeated phrase.
+fn sentences_share_boundary_repeat(prev: &str, next: &str) -> bool {
+    let prev_words = normalized_content_words(prev);
+    let next_words = normalized_content_words(next);
+    if prev_words.len() < 2 || next_words.len() < 2 {
+        return false;
+    }
+    // Check 2-word exact boundary echo (e.g. `... very great` | `[Breathing] very great ...`)
+    if prev_words[prev_words.len() - 2..] == next_words[..2] {
+        return true;
+    }
+    // Check if the next sentence starts with a 2-word bigram that appeared in the last 4 words of prev
+    let tail_start = prev_words.len().saturating_sub(4);
+    let prev_tail = &prev_words[tail_start..];
+    prev_tail.windows(2).any(|w| w == &next_words[..2])
+}
+
+/// Extracts a quiet natural room-tone snippet (`~40ms`) from synthesized audio chunks so multi-chunk
+/// pauses maintain continuous ambient room tone instead of dropping to dead digital zero (`0.0`).
+fn extract_room_tone_snippet(chunks: &[(Vec<f32>, bool)], sample_rate: u32) -> Vec<f32> {
+    let win_len = ((sample_rate as usize * 40) / 1000).max(256);
+    let step = (win_len / 2).max(128);
+    let mut best_rms = f32::INFINITY;
+    let mut best_slice: Option<&[f32]> = None;
+
+    for (samples, _) in chunks {
+        if samples.len() < win_len {
+            continue;
+        }
+        // Skip the very first/last 60ms where Hann boundary fades taper to 0.0
+        let margin = ((sample_rate as usize * 60) / 1000).min(samples.len() / 4);
+        let search_end = samples.len().saturating_sub(margin + win_len);
+        let mut pos = margin;
+        while pos <= search_end {
+            let slice = &samples[pos..pos + win_len];
+            let rms = (slice.iter().map(|v| v * v).sum::<f32>() / win_len as f32).sqrt();
+            // Quiet room tone window: above near-zero digital silence, below active speech (-42 dBFS)
+            if rms > 1.5e-4 && rms < 0.008 && rms < best_rms {
+                best_rms = rms;
+                best_slice = Some(slice);
+            }
+            pos += step;
+        }
+    }
+
+    if let Some(slice) = best_slice {
+        slice.to_vec()
+    } else {
+        // Ultra-quiet natural floor fallback (-68 dBFS deterministic white micro-dither) so
+        // there is never a harsh digital zero gate drop even on completely sterile studio voices.
+        let mut out = Vec::with_capacity(win_len);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..win_len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let u = ((state >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+            out.push(u * 0.0004);
+        }
+        out
+    }
+}
+
+/// Stitches multi-utterance chunks with a seamless ping-pong room-tone bed crossfaded under each
+/// chunk's boundary ramps, eliminating audible dead-zero noise-gate dropouts between sentences.
+pub fn stitch_utterance_chunks(chunks: &[(Vec<f32>, bool)], sample_rate: u32) -> Vec<f32> {
+    if chunks.is_empty() {
+        return Vec::new();
+    }
+    if chunks.len() == 1 {
+        return chunks[0].0.clone();
+    }
+
+    let room_tone = extract_room_tone_snippet(chunks, sample_rate);
+    let rt_len = room_tone.len().max(1);
+    let fade_out_len = (sample_rate as usize * 50) / 1000;
+    let fade_in_len = (sample_rate as usize * 25) / 1000;
+
+    // Helper: ping-pong index into `room_tone` for click-free arbitrary-length ambient bed
+    let rt_sample = |idx: usize| -> f32 {
+        if rt_len <= 1 {
+            return room_tone.first().copied().unwrap_or(0.0);
+        }
+        let period = (rt_len - 1) * 2;
+        let p = idx % period;
+        if p < rt_len {
+            room_tone[p]
+        } else {
+            room_tone[period - p]
+        }
+    };
+
+    let mut out = Vec::new();
+    let mut rt_cursor = 0usize;
+
+    for (idx, (samples, is_para_end)) in chunks.iter().enumerate() {
+        let chunk_start = out.len();
+        out.extend_from_slice(samples);
+
+        // Blend room-tone underneath the incoming 25ms Hann fade-in of chunks after the first
+        if idx > 0 {
+            let blend_in = fade_in_len.min(samples.len() / 4);
+            for i in 0..blend_in {
+                let ramp = 0.5 * (1.0 - (std::f32::consts::PI * (i as f32) / (blend_in as f32)).cos());
+                out[chunk_start + i] += rt_sample(rt_cursor) * (1.0 - ramp);
+                rt_cursor += 1;
+            }
+        }
+
+        if idx + 1 < chunks.len() {
+            // Blend room-tone underneath the outgoing 50ms Hann fade-out of the current chunk
+            let blend_out = fade_out_len.min(samples.len() / 4);
+            let out_len = out.len();
+            for i in 0..blend_out {
+                let ramp = 0.5 * (1.0 - (std::f32::consts::PI * (i as f32) / (blend_out as f32)).cos());
+                let pos = out_len - blend_out + i;
+                out[pos] += rt_sample(rt_cursor) * ramp;
+                rt_cursor += 1;
+            }
+
+            // Fill brief natural pause with continuous room tone (75ms sentence / 360ms paragraph)
+            let pause_duration = if *is_para_end { 0.36 } else { 0.075 };
+            let pause_samples = (sample_rate as f32 * pause_duration) as usize;
+            out.reserve(pause_samples);
+            for _ in 0..pause_samples {
+                out.push(rt_sample(rt_cursor));
+                rt_cursor += 1;
+            }
+        }
+    }
+
+    out
+}
+
 /// Intelligently partitions a long text or script into spoken utterances for continuous long-form synthesis.
-/// Preserves paralinguistic tags (e.g. `[laugh]`), dialogue quotes, sentence boundaries, and natural breathing pauses.
-/// Marks whether each utterance ends a paragraph for natural cadenced pacing.
+/// Keeps consecutive sentences within the same paragraph together up to `MAX_UTTERANCE_WORDS` (30 words)
+/// so short and medium clips generate in a single continuous pass with unbroken room tone and natural
+/// sentence pacing, splitting only at paragraph breaks or sentence/clause boundaries when longer.
 pub fn split_into_utterances(text: &str) -> Vec<SpokenUtterance> {
+    const MAX_UTTERANCE_WORDS: usize = 30;
     let text = text.trim();
     if text.is_empty() {
         return Vec::new();
     }
 
-    let mut raw_utterances: Vec<(String, bool)> = Vec::new();
+    // Step 1: Extract paragraphs (separated by blank lines) and split each paragraph into sentences
+    let mut sentences: Vec<(String, bool)> = Vec::new();
     let mut current = String::new();
 
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
             if !current.trim().is_empty() {
-                raw_utterances.push((current.trim().to_string(), true));
+                sentences.push((current.trim().to_string(), true));
                 current.clear();
-            } else if let Some(last) = raw_utterances.last_mut() {
+            } else if let Some(last) = sentences.last_mut() {
                 last.1 = true;
             }
             continue;
@@ -2866,7 +3001,7 @@ pub fn split_into_utterances(text: &str) -> Vec<SpokenUtterance> {
 
             current.push(ch);
 
-            // Check if boundary: punctuation followed by space/quote/end-of-line
+            // Check if sentence boundary: terminal punctuation followed by space/quote/end-of-line
             if !in_tag && (ch == '.' || ch == '!' || ch == '?' || ch == ';') {
                 let next_is_boundary = idx + 1 >= chars.len()
                     || chars[idx + 1].is_whitespace()
@@ -2875,7 +3010,6 @@ pub fn split_into_utterances(text: &str) -> Vec<SpokenUtterance> {
                     || chars[idx + 1] == ')'
                     || chars[idx + 1] == '”';
                 if next_is_boundary {
-                    // Consume closing quotes or brackets immediately after the terminal punctuation
                     let mut lookahead = idx + 1;
                     while lookahead < chars.len()
                         && (chars[lookahead] == '"'
@@ -2888,9 +3022,8 @@ pub fn split_into_utterances(text: &str) -> Vec<SpokenUtterance> {
                         lookahead += 1;
                     }
 
-                    let word_count = current.split_whitespace().count();
-                    if word_count >= 3 {
-                        raw_utterances.push((current.trim().to_string(), false));
+                    if !current.trim().is_empty() {
+                        sentences.push((current.trim().to_string(), false));
                         current.clear();
                     }
                 }
@@ -2899,24 +3032,50 @@ pub fn split_into_utterances(text: &str) -> Vec<SpokenUtterance> {
         }
 
         if !current.trim().is_empty() {
-            let word_count = current.split_whitespace().count();
-            if word_count >= 15 {
-                raw_utterances.push((current.trim().to_string(), false));
-                current.clear();
-            } else {
-                current.push(' ');
-            }
+            current.push(' ');
         }
     }
 
     if !current.trim().is_empty() {
-        raw_utterances.push((current.trim().to_string(), true));
-    } else if let Some(last) = raw_utterances.last_mut() {
+        sentences.push((current.trim().to_string(), true));
+    } else if let Some(last) = sentences.last_mut() {
         last.1 = true;
     }
 
-    // Secondary pass: if any utterance is excessively long (> 35 words), split on commas, em-dashes, or semicolons
-    // to strictly prevent decoding steps exceeding model limits (180 steps = 14.4s).
+    // Step 2: Pack consecutive sentences within the same paragraph up to MAX_UTTERANCE_WORDS
+    // so short/medium clips synthesize in one continuous pass without artificial splice gaps.
+    let mut raw_utterances: Vec<(String, bool)> = Vec::new();
+    let mut buf = String::new();
+    let mut buf_words = 0usize;
+
+    for (sent, is_para_end) in sentences {
+        let sent_words = sent.split_whitespace().count();
+        if buf_words > 0
+            && (buf_words + sent_words > MAX_UTTERANCE_WORDS
+                || sentences_share_boundary_repeat(&buf, &sent))
+        {
+            raw_utterances.push((buf.trim().to_string(), false));
+            buf.clear();
+            buf_words = 0;
+        }
+        if !buf.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(&sent);
+        buf_words += sent_words;
+
+        if is_para_end {
+            raw_utterances.push((buf.trim().to_string(), true));
+            buf.clear();
+            buf_words = 0;
+        }
+    }
+    if !buf.trim().is_empty() {
+        raw_utterances.push((buf.trim().to_string(), true));
+    }
+
+    // Step 3: If any single sentence is excessively long (> 35 words), split on clause boundaries
+    // to strictly prevent decoding steps exceeding model limits.
     let mut final_utterances = Vec::with_capacity(raw_utterances.len());
     for (u, is_para_end) in raw_utterances {
         let words: Vec<&str> = u.split_whitespace().collect();
@@ -2994,13 +3153,7 @@ impl Ming3TtsPipeline {
         // Validate and resolve reference audio if provided (strictly prevent directory traversal / out-of-enclave access)
         let mut resolved_ref_audio: Option<std::path::PathBuf> = None;
         if let Some(ref ref_path_str) = req.reference_audio {
-            let cleaned = ref_path_str
-                .trim()
-                .strip_prefix("/assets/")
-                .unwrap_or(ref_path_str.trim());
-            let enclave_root = crate::enclave::get_enclave_dir().unwrap_or_else(|_| output_dir.to_path_buf());
-            let safe_ref = crate::enclave::resolve_safe_path(output_dir, cleaned)
-                .or_else(|_| crate::enclave::resolve_safe_path(&enclave_root, cleaned))
+            let safe_ref = crate::inference::resolve_authorized_media_path(ref_path_str, output_dir)
                 .map_err(|_| {
                     InferenceError::Config("Disallowed or outside-enclave reference_audio path".into())
                 })?;
@@ -3048,7 +3201,7 @@ impl Ming3TtsPipeline {
         let utterances = split_into_utterances(&req.prompt);
         let total_chunks = utterances.len().max(1);
         let mut rng = DeterministicRng::new(req.seed.unwrap_or(1895));
-        let mut all_pcm_samples: Vec<f32> = Vec::new();
+        let mut rendered_chunks: Vec<(Vec<f32>, bool)> = Vec::with_capacity(total_chunks);
 
         for (idx, utterance) in utterances.iter().enumerate() {
             let chunk_num = (idx + 1) as u32;
@@ -3081,14 +3234,10 @@ impl Ming3TtsPipeline {
                 flow_steps,
             )?;
 
-            all_pcm_samples.extend_from_slice(&utterance_samples);
-            if idx + 1 < total_chunks {
-                // Cadenced pause: 650ms at paragraph boundary, 200ms between sentences
-                let pause_duration = if utterance.is_paragraph_end { 0.65 } else { 0.20 };
-                let pause_samples = (self.config.sample_rate as f32 * pause_duration) as usize;
-                all_pcm_samples.extend(std::iter::repeat(0.0f32).take(pause_samples));
-            }
+            rendered_chunks.push((utterance_samples, utterance.is_paragraph_end));
         }
+
+        let all_pcm_samples = stitch_utterance_chunks(&rendered_chunks, self.config.sample_rate);
 
         let filename = format!("ming_tts_{}.wav", uuid::Uuid::new_v4());
         let output_path = output_dir.join(&filename);
@@ -3252,7 +3401,7 @@ impl Ming3TtsPipeline {
         let is_real_model = self.tokenizer.is_some() && self.config.num_hidden_layers >= 24;
         let max_decode_steps = if is_real_model {
             let word_count = model_text.split_whitespace().count().max(4);
-            (word_count * 8 + 30).clamp(35, 180)
+            (word_count * 8 + 40).clamp(35, 240)
         } else {
             6
         };
@@ -3361,6 +3510,166 @@ impl ModelEngine for Ming3TtsPipeline {
 /// Builds an FFmpeg atempo filter string for Method 1 pitch-preserving time stretching.
 /// Each atempo filter in FFmpeg strictly accepts factors in [0.5, 2.0].
 /// Speeds in [0.25, 0.5) are split into two stages: `atempo=0.5,atempo={speed/0.5}`.
+/// Normalizes a speech speed control (`speech_speed` string or `BASIC_ATTRIBUTE_VALUES`)
+/// to the exact `Ming-3.0-tts-0.5B` `"语速"` token (`"慢速"`, `"中速"`, `"快速"`).
+pub fn normalize_ming_speed(raw: Option<&str>) -> Option<&'static str> {
+    let val = raw?.trim().to_ascii_lowercase();
+    if val.is_empty() {
+        return None;
+    }
+    match val.as_str() {
+        "slow" | "very_slow" | "slower" | "慢" | "慢速" | "较慢" => Some("慢速"),
+        "medium" | "normal" | "default" | "中" | "中速" => Some("中速"),
+        "fast" | "very_fast" | "faster" | "快" | "快速" | "较快" => Some("快速"),
+        _ => None,
+    }
+}
+
+/// Normalizes a pitch control (`speech_pitch` string or numeric `pitch`)
+/// to the exact `Ming-3.0-tts-0.5B` `"基频"` token (`"低"`, `"中"`, `"高"`).
+pub fn normalize_ming_pitch(raw: Option<&str>, numeric: Option<f32>) -> Option<&'static str> {
+    if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        return match s.to_ascii_lowercase().as_str() {
+            "low" | "deep" | "低" => Some("低"),
+            "medium" | "normal" | "mid" | "中" => Some("中"),
+            "high" | "高" => Some("高"),
+            _ => None,
+        };
+    }
+    let p = numeric?;
+    if !p.is_finite() {
+        return None;
+    }
+    if p < 0.92 {
+        Some("低")
+    } else if p > 1.08 {
+        Some("高")
+    } else {
+        Some("中")
+    }
+}
+
+/// Normalizes a volume control to the exact `Ming-3.0-tts-0.5B` `"音量"` token (`"低"`, `"中"`, `"高"`).
+pub fn normalize_ming_volume(raw: Option<&str>) -> Option<&'static str> {
+    let val = raw?.trim().to_ascii_lowercase();
+    if val.is_empty() {
+        return None;
+    }
+    match val.as_str() {
+        "low" | "quiet" | "soft" | "低" => Some("低"),
+        "medium" | "normal" | "mid" | "中" => Some("中"),
+        "high" | "loud" | "高" => Some("高"),
+        _ => None,
+    }
+}
+
+/// Normalizes common English emotion names to `Ming-3.0-tts-0.5B` labels while preserving custom strings.
+pub fn normalize_ming_emotion(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mapped = match trimmed.to_ascii_lowercase().as_str() {
+        "happy" | "joy" | "joyful" | "cheerful" | "excited" => "开心",
+        "sad" | "sorrow" | "melancholy" => "悲伤",
+        "angry" | "anger" | "furious" => "生气",
+        "surprised" | "surprise" | "shocked" => "惊讶",
+        "fear" | "fearful" | "scared" | "afraid" => "害怕",
+        "disgust" | "disgusted" => "厌恶",
+        "neutral" | "calm" | "flat" => "平静",
+        _ => trimmed,
+    };
+    Some(mapped.to_string())
+}
+
+fn json_opt_str(val: Option<&str>) -> String {
+    match val {
+        Some(s) if !s.trim().is_empty() => {
+            serde_json::to_string(s.trim()).unwrap_or_else(|_| "null".to_string())
+        }
+        _ => "null".to_string(),
+    }
+}
+
+/// Builds the exact `Ming-3.0-tts-0.5B` assistant instruction caption (`prompt_contract.py` / `tts_tasks.py`)
+/// with pinned key ordering and JSON-safe escaping. Supports structured prosody controls (`"语速"`,
+/// `"基频"`, `"音量"`, `"情感"`, `"风格"`) both with zero-shot reference audio (`"IP": null`) and with
+/// built-in IP voices (`US_Emma`, `US_James`, `UK_George`, `UK_Charlotte`, `US_Stella`).
+pub fn build_ming_instruction_caption(
+    req: &AudioGenerationRequest,
+    has_reference_audio: bool,
+) -> String {
+    let built_in_ips = ["US_Emma", "US_James", "UK_George", "UK_Charlotte", "US_Stella"];
+
+    let speed_tag = normalize_ming_speed(req.speech_speed.as_deref());
+    let pitch_tag = normalize_ming_pitch(req.speech_pitch.as_deref(), req.pitch);
+    let volume_tag = normalize_ming_volume(req.volume.as_deref());
+    let emotion_tag = normalize_ming_emotion(req.emotion.as_deref());
+    let explicit_style = req
+        .style
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let desc_trimmed = req
+        .voice_description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Raw pre-formatted Ming JSON override if caller explicitly supplies a valid `{"audio_sequence": ...}` JSON string
+    if let Some(desc) = desc_trimmed {
+        if desc.starts_with('{') && desc.contains("\"audio_sequence\"") {
+            if serde_json::from_str::<serde_json::Value>(desc).is_ok() {
+                return desc.to_string();
+            }
+        }
+    }
+
+    let has_structured_prosody = speed_tag.is_some()
+        || pitch_tag.is_some()
+        || volume_tag.is_some()
+        || emotion_tag.is_some()
+        || explicit_style.is_some();
+
+    let matched_ip: Option<&str> = if has_reference_audio {
+        None
+    } else if let Some(ref vid) = req.voice_id {
+        built_in_ips
+            .iter()
+            .copied()
+            .find(|&ip| ip.eq_ignore_ascii_case(vid.trim()))
+    } else {
+        None
+    };
+
+    // Director Mode (free-form natural-language voice design) when no reference audio,
+    // no built-in IP voice, and no structured prosody fields are requested.
+    if !has_reference_audio && matched_ip.is_none() && !has_structured_prosody {
+        if let Some(desc) = desc_trimmed {
+            return desc.to_string();
+        }
+    }
+
+    // When reference audio or structured prosody is active, fold any free-form `voice_description`
+    // into `"风格"` if no explicit `style` was provided, while keeping `"IP": null` for cloning.
+    let style_val = explicit_style.or(desc_trimmed);
+    let ip_val = if has_reference_audio {
+        None
+    } else {
+        Some(matched_ip.unwrap_or("US_James"))
+    };
+
+    format!(
+        "{{\"audio_sequence\": [{{\"序号\": 1, \"说话人\": \"speaker_1\", \"方言\": null, \"风格\": {}, \"语速\": {}, \"基频\": {}, \"音量\": {}, \"情感\": {}, \"BGM\": {{\"Genre\": null, \"Mood\": null, \"Instrument\": null, \"Theme\": null, \"ENV\": null, \"SNR\": null}}, \"IP\": {}}}]}}",
+        json_opt_str(style_val),
+        json_opt_str(speed_tag),
+        json_opt_str(pitch_tag),
+        json_opt_str(volume_tag),
+        json_opt_str(emotion_tag.as_deref()),
+        json_opt_str(ip_val),
+    )
+}
+
 /// Speeds in (2.0, 4.0] are split into two stages: `atempo=2.0,atempo={speed/2.0}`.
 /// Speeds outside [0.25, 4.0] or non-finite values return None.
 pub fn build_atempo_filter_string(speed: f32) -> Option<String> {
@@ -3542,34 +3851,69 @@ mod tests {
 
     #[test]
     fn test_ming_tts_split_into_utterances() {
-        let single = "Hello world! This is a simple sentence.";
+        // Short multi-sentence single paragraph packs into 1 continuous utterance (no artificial splice gaps)
+        let single = "Hello world! This is a simple sentence. Another short sentence.";
         let res_single = split_into_utterances(single);
         assert_eq!(res_single.len(), 1);
         assert_eq!(res_single[0].text, single);
         assert!(res_single[0].is_paragraph_end);
 
-        let multi = "First sentence here. Second sentence follows! And third sentence? Absolutely. \"Here is a quote.\" And after.";
-        let res_multi = split_into_utterances(multi);
-        assert!(res_multi.len() >= 4, "Should split into multiple sentences");
+        // Long single paragraph (> 30 words) splits cleanly at sentence boundaries
+        let long_para = "First sentence has several words in it here. Second sentence follows right behind with more words. Third sentence continues the monologue cleanly with extra phrasing. Fourth sentence pushes past the thirty word continuous packing budget easily.";
+        let res_multi = split_into_utterances(long_para);
+        assert!(res_multi.len() >= 2, "Long monologue should split cleanly at sentence boundaries");
         assert!(res_multi.last().unwrap().is_paragraph_end);
 
+        // Explicit blank-line paragraphs always split and preserve paragraph-end metadata
         let paragraphs = "Paragraph one starts here. It has two sentences.\n\nParagraph two follows here. It also concludes.";
         let res_paras = split_into_utterances(paragraphs);
-        assert_eq!(res_paras.len(), 4);
-        assert!(!res_paras[0].is_paragraph_end);
-        assert!(res_paras[1].is_paragraph_end, "Sentence ending paragraph 1 must be marked is_paragraph_end");
-        assert!(!res_paras[2].is_paragraph_end);
-        assert!(res_paras[3].is_paragraph_end, "Sentence ending paragraph 2 must be marked is_paragraph_end");
+        assert_eq!(res_paras.len(), 2);
+        assert!(res_paras[0].is_paragraph_end, "Paragraph 1 must be marked is_paragraph_end");
+        assert!(res_paras[1].is_paragraph_end, "Paragraph 2 must be marked is_paragraph_end");
 
+        // Inline paralinguistic tags stay intact inside continuous utterances
         let with_tags = "Hello there! [laugh] The weather is cloudy today! [sigh] But hey, at least there's no rain.";
         let res_tags = split_into_utterances(with_tags);
-        assert!(res_tags.len() >= 2);
+        assert_eq!(res_tags.len(), 1);
         assert!(res_tags[0].text.contains("[laugh]"));
-        assert!(res_tags.iter().any(|u| u.text.contains("[sigh]")));
+        assert!(res_tags[0].text.contains("[sigh]"));
+
+        // Rhetorical back-to-back repetition across sentence boundary splits cleanly so Qwen attention never skips it
+        let repeat_clip = "Hello Ankit, I think you're going to be very great. [Breathing] VERY great. The likes of which anyone has ever seen. You and Neil will make a wonderful company.";
+        let res_repeat = split_into_utterances(repeat_clip);
+        assert_eq!(res_repeat.len(), 2);
+        assert_eq!(res_repeat[0].text, "Hello Ankit, I think you're going to be very great.");
+        assert!(res_repeat[1].text.starts_with("[Breathing] VERY great."));
 
         let empty = "   \n\t  ";
         let res_empty = split_into_utterances(empty);
         assert!(res_empty.is_empty());
+    }
+
+    #[test]
+    fn test_stitch_utterance_chunks_preserves_room_tone() {
+        let sr = 44100u32;
+        let len = (sr as usize) / 2; // 0.5s
+        // Build two synthetic chunks with gentle 0.002 room-tone noise floor + boundary fades
+        let make_chunk = || {
+            let mut v = vec![0.0f32; len];
+            for (i, s) in v.iter_mut().enumerate() {
+                *s = 0.002 * ((i as f32 * 0.17).sin());
+            }
+            // Add active tone in the middle so room-tone extractor picks the quiet margins
+            for i in (len / 4)..(3 * len / 4) {
+                v[i] += 0.25 * ((i as f32 * 0.05).sin());
+            }
+            v
+        };
+        let c1 = make_chunk();
+        let c2 = make_chunk();
+        let stitched = stitch_utterance_chunks(&[(c1, false), (c2, true)], sr);
+        assert!(stitched.len() > len * 2);
+        // Verify the inter-chunk gap has continuous non-zero room tone (no dead 0.0 silence run)
+        let gap_slice = &stitched[len..len + ((sr as usize * 75) / 1000)];
+        let gap_rms = (gap_slice.iter().map(|x| x * x).sum::<f32>() / gap_slice.len() as f32).sqrt();
+        assert!(gap_rms > 1e-4 && gap_rms < 0.01, "Expected subtle natural room tone, got rms={}", gap_rms);
     }
 
     #[test]
@@ -3616,5 +3960,56 @@ mod tests {
         assert_eq!(build_atempo_filter_string(-1.0), None);
         assert_eq!(build_atempo_filter_string(f32::NAN), None);
         assert_eq!(build_atempo_filter_string(f32::INFINITY), None);
+    }
+
+    #[test]
+    fn test_build_ming_instruction_caption_prosody_and_cloning() {
+        // 1. Zero-shot reference audio with slow speed, low pitch, emotion, and style keeps IP=null
+        let req = AudioGenerationRequest {
+            prompt: "Hello".into(),
+            speech_speed: Some("slow".into()),
+            speech_pitch: Some("low".into()),
+            volume: Some("high".into()),
+            emotion: Some("happy".into()),
+            style: Some("deliberate \"campaign\" cadence".into()),
+            ..Default::default()
+        };
+        let caption = build_ming_instruction_caption(&req, true);
+        let parsed: serde_json::Value = serde_json::from_str(&caption).expect("valid JSON");
+        let seq = &parsed["audio_sequence"][0];
+        assert_eq!(seq["语速"], "慢速");
+        assert_eq!(seq["基频"], "低");
+        assert_eq!(seq["音量"], "高");
+        assert_eq!(seq["情感"], "开心");
+        assert_eq!(seq["风格"], "deliberate \"campaign\" cadence");
+        assert!(seq["IP"].is_null());
+
+        // 2. Default cloning without prosody preserves exact default null fields
+        let default_req = AudioGenerationRequest::default();
+        let default_cap = build_ming_instruction_caption(&default_req, true);
+        let parsed_def: serde_json::Value = serde_json::from_str(&default_cap).unwrap();
+        assert!(parsed_def["audio_sequence"][0]["语速"].is_null());
+        assert!(parsed_def["audio_sequence"][0]["IP"].is_null());
+
+        // 3. Built-in IP voice + fast speed
+        let ip_req = AudioGenerationRequest {
+            voice_id: Some("UK_George".into()),
+            speech_speed: Some("fast".into()),
+            ..Default::default()
+        };
+        let ip_cap = build_ming_instruction_caption(&ip_req, false);
+        let parsed_ip: serde_json::Value = serde_json::from_str(&ip_cap).unwrap();
+        assert_eq!(parsed_ip["audio_sequence"][0]["IP"], "UK_George");
+        assert_eq!(parsed_ip["audio_sequence"][0]["语速"], "快速");
+
+        // 4. Free-form Director Mode when no reference audio and no structured prosody
+        let dir_req = AudioGenerationRequest {
+            voice_description: Some("Warm deep radio host".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_ming_instruction_caption(&dir_req, false),
+            "Warm deep radio host"
+        );
     }
 }

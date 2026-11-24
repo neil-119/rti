@@ -149,26 +149,43 @@ pub async fn process_job(
             .get("height")
             .and_then(|v| v.as_u64())
             .unwrap_or(default_h) as usize;
-        let steps = job
-            .payload
-            .get("steps")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(20) as usize;
-        let guidance_scale = job
-            .payload
-            .get("guidance_scale")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(7.5);
-        let num_frames = job
-            .payload
-            .get("num_frames")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(24) as usize;
         let model_id = job
             .payload
             .get("model_id")
             .and_then(|v| v.as_str())
             .unwrap_or("minimax-h3");
+        let (is_pi_dwd, is_pi_4step_dwd) = {
+            let lower = model_id.to_ascii_lowercase();
+            let is_4 = lower.contains("pi-4step-dwd")
+                || lower.contains("4step_dwd")
+                || lower.contains("4step-dwd");
+            let is_dwd = is_4
+                || lower.contains("pi-2step-dwd")
+                || lower.contains("pi_h3")
+                || lower.contains("pi-h3");
+            (is_dwd, is_4)
+        };
+        let steps = job
+            .payload
+            .get("steps")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(if is_pi_4step_dwd {
+                4
+            } else if is_pi_dwd {
+                2
+            } else {
+                20
+            }) as usize;
+        let guidance_scale = job
+            .payload
+            .get("guidance_scale")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(if is_pi_dwd { 1.0 } else { 7.5 });
+        let num_frames = job
+            .payload
+            .get("num_frames")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(24) as usize;
 
         let quant_id = job
             .payload
@@ -191,12 +208,17 @@ pub async fn process_job(
             m if m == "minimax-h3"
                 || m.starts_with("minimax-h3-fl2va")
                 || m.starts_with("minimax-h3-ref2va")
+                || m.starts_with("minimax-h3-pi")
+                || m.starts_with("pi-h3")
                 || m == "minimax-h3-fl2va-int8.safetensors"
-                || m == "minimax-h3-ref2va-int8.safetensors" =>
+                || m == "minimax-h3-ref2va-int8.safetensors"
+                || m == "minimax-h3-pi-2step-dwd-int8.safetensors"
+                || m == "minimax-h3-pi-4step-dwd-int8.safetensors" =>
             {
                 "minimax-h3"
             }
             m if m.starts_with("minimax-h3-fastvideo") || m.contains("fastvideo") => "minimax-h3-fastvideo",
+            m if m.starts_with("ace-step") || m.contains("acestep") => "ace-step-1.5",
             m if m.starts_with("ming-3.0-tts") || m == "ming-tts" => "ming-3.0-tts-0.5b",
             m if m.starts_with("wan-2.1") => "wan-2.1",
             m if m.starts_with("ltx-video") => "ltx-video",
@@ -211,7 +233,9 @@ pub async fn process_job(
             }
             discovered
         } else {
-            let filename = if store_model_id.contains("ming") || store_model_id.contains("tts") {
+            let filename = if store_model_id == "ace-step-1.5" {
+                "acestep_v15_turbo.safetensors"
+            } else if store_model_id.contains("ming") || store_model_id.contains("tts") {
                 "model.safetensors"
             } else if safe_model_id.contains("ref2va") {
                 "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
@@ -358,6 +382,15 @@ pub async fn process_job(
             Some(s) => resolve_enclave_asset(plane, &enclave_dir, s).await,
             None => None,
         };
+        let last_frame = match job
+            .payload
+            .get("last_frame")
+            .or_else(|| job.payload.get("last_frame_path"))
+            .and_then(|v| v.as_str())
+        {
+            Some(s) => resolve_enclave_asset(plane, &enclave_dir, s).await,
+            None => None,
+        };
 
         let mut reference_frames: Vec<String> = Vec::new();
         if let Some(arr) = job
@@ -431,8 +464,70 @@ pub async fn process_job(
         let voice_id = job.payload.get("voice_id").and_then(|v| v.as_str()).map(|s| s.to_string());
         let voice_description = job.payload.get("voice_description").and_then(|v| v.as_str()).map(|s| s.to_string());
         let speed = job.payload.get("speed").and_then(|v| v.as_f64()).map(|f| f as f32);
+        let speech_speed = job
+            .payload
+            .get("speech_speed")
+            .or_else(|| job.payload.get("speed").filter(|v| v.is_string()))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         let pitch = job.payload.get("pitch").and_then(|v| v.as_f64()).map(|f| f as f32);
-        let emotion = job.payload.get("emotion").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let speech_pitch = job
+            .payload
+            .get("speech_pitch")
+            .or_else(|| job.payload.get("pitch").filter(|v| v.is_string()))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let volume = job
+            .payload
+            .get("speech_volume")
+            .or_else(|| job.payload.get("volume"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let style = job
+            .payload
+            .get("speech_style")
+            .or_else(|| job.payload.get("style"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let emotion = job
+            .payload
+            .get("speech_emotion")
+            .or_else(|| job.payload.get("emotion"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let music_lyrics = job
+            .payload
+            .get("lyrics")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let music_bpm = job
+            .payload
+            .get("bpm")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32);
+        let music_keyscale = job
+            .payload
+            .get("keyscale")
+            .or_else(|| job.payload.get("key_scale"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let music_timesignature = job
+            .payload
+            .get("timesignature")
+            .or_else(|| job.payload.get("time_signature"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let music_vocal_language = job
+            .payload
+            .get("vocal_language")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let music_shift = job.payload.get("shift").and_then(|v| v.as_f64());
+        let music_infer_method = job
+            .payload
+            .get("infer_method")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         let tts_seed = job.payload.get("seed").and_then(|v| v.as_u64());
         let camera_movement = job
             .payload
@@ -464,15 +559,85 @@ pub async fn process_job(
         let reference_text = job.payload.get("reference_text").and_then(|v| v.as_str()).map(|s| s.to_string());
         let lip_sync = job.payload.get("lip_sync").and_then(|v| v.as_bool()).unwrap_or(true);
 
-        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<crate::inference::ProgressUpdate>(32);
+        // MovieRoll x pi-H3 long-horizon parameters (Features #1-#4)
+        let context_noise_sigma = job
+            .payload
+            .get("context_noise_sigma")
+            .and_then(|v| v.as_f64());
+        let latent_tail_path = match job
+            .payload
+            .get("latent_tail_path")
+            .or_else(|| job.payload.get("latent_tail_asset_id"))
+            .and_then(|v| v.as_str())
+        {
+            Some(s) => resolve_enclave_asset(plane, &enclave_dir, s).await,
+            None => None,
+        };
+        let latent_tail_frames = job
+            .payload
+            .get("latent_tail_frames")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let emit_latent_tail = job
+            .payload
+            .get("emit_latent_tail")
+            .and_then(|v| v.as_bool());
+        let sink_frame_path = match job
+            .payload
+            .get("sink_frame_path")
+            .or_else(|| job.payload.get("sink_frame"))
+            .and_then(|v| v.as_str())
+        {
+            Some(s) => resolve_enclave_asset(plane, &enclave_dir, s).await,
+            None => None,
+        };
+        let mut mid_anchor_paths: Vec<String> = Vec::new();
+        if let Some(arr) = job.payload.get("mid_anchor_paths").and_then(|v| v.as_array()) {
+            for item in arr.iter().take(4) {
+                if let Some(s) = item.as_str() {
+                    if let Some(resolved) = resolve_enclave_asset(plane, &enclave_dir, s).await {
+                        mid_anchor_paths.push(resolved);
+                    }
+                }
+            }
+        }
+        let hierakv_shallow_blocks = job
+            .payload
+            .get("hierakv_shallow_blocks")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let window_prompts: Vec<String> = job
+            .payload
+            .get("window_prompts")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let window_overlap_sec = job
+            .payload
+            .get("window_overlap_sec")
+            .and_then(|v| v.as_f64());
+
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<crate::inference::ProgressUpdate>(64);
         let last_reported_pct = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let job_started = std::time::Instant::now();
+        let mut prog_seq: u32 = 0;
 
         let progress_callback = crate::inference::ProgressCallback(std::sync::Arc::new({
             let last_pct = last_reported_pct.clone();
             move |update: crate::inference::ProgressUpdate| {
                 let prev = last_pct.load(std::sync::atomic::Ordering::Relaxed);
-                if update.progress > prev || (update.progress == 100 && prev != 100) || update.step.is_some() {
-                    last_pct.store(update.progress, std::sync::atomic::Ordering::Relaxed);
+                if update.progress > prev
+                    || (update.progress == 100 && prev != 100)
+                    || update.step.is_some()
+                    || update.stage.is_some()
+                {
+                    if update.progress > prev {
+                        last_pct.store(update.progress, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let _ = progress_tx.try_send(update);
                 }
             }
@@ -488,6 +653,7 @@ pub async fn process_job(
             steps: Some(steps),
             guidance_scale: Some(guidance_scale),
             first_frame,
+            last_frame,
             reference_frames,
             continuation,
             model_id: Some(model_id.to_string()),
@@ -500,6 +666,15 @@ pub async fn process_job(
             camera_movement,
             reference_audio_tail,
             enable_scene_cuts,
+            context_noise_sigma,
+            latent_tail_path,
+            latent_tail_frames,
+            emit_latent_tail,
+            sink_frame_path,
+            mid_anchor_paths,
+            hierakv_shallow_blocks,
+            window_prompts,
+            window_overlap_sec,
             progress_callback: Some(progress_callback),
         };
 
@@ -546,8 +721,9 @@ pub async fn process_job(
                 }
             };
 
-            // Case 1: Pure Speech Take (Audio Only)
-            if !enable_video && enable_speech {
+            // Case 1: Pure Speech Take (Audio Only, Ming TTS — skip if explicitly targeting ACE-Step music)
+            let is_acestep = model_id_owned.starts_with("ace-step") || model_id_owned.contains("acestep");
+            if !enable_video && enable_speech && !is_acestep {
                 let speech_text = speech_prompt
                     .as_deref()
                     .unwrap_or(req_clone.prompt.as_str())
@@ -562,8 +738,19 @@ pub async fn process_job(
                     reference_audio: reference_audio.or_else(|| req_clone.first_frame.clone()),
                     reference_text: reference_text.clone(),
                     speed,
+                    speech_speed,
                     pitch,
+                    speech_pitch,
+                    volume,
+                    style,
                     emotion,
+                    lyrics: None,
+                    bpm: None,
+                    keyscale: None,
+                    timesignature: None,
+                    vocal_language: None,
+                    shift: None,
+                    infer_method: None,
                     progress_callback: req_clone.progress_callback.clone(),
                 };
                 let pipeline = crate::inference::ming_tts::Ming3TtsPipeline::new_with_lock(
@@ -581,6 +768,7 @@ pub async fn process_job(
                     duration_seconds: res.duration_seconds,
                     format: res.format,
                     prompt: speech_text,
+                    latent_tail_filename: None,
                 });
             }
 
@@ -604,8 +792,19 @@ pub async fn process_job(
                     reference_audio: reference_audio.clone().or_else(|| req_clone.first_frame.clone()),
                     reference_text: reference_text.clone(),
                     speed,
+                    speech_speed: speech_speed.clone(),
                     pitch,
+                    speech_pitch: speech_pitch.clone(),
+                    volume: volume.clone(),
+                    style: style.clone(),
                     emotion: emotion.clone(),
+                    lyrics: None,
+                    bpm: None,
+                    keyscale: None,
+                    timesignature: None,
+                    vocal_language: None,
+                    shift: None,
+                    infer_method: None,
                     progress_callback: req_clone.progress_callback.clone(),
                 };
 
@@ -636,8 +835,59 @@ pub async fn process_job(
                 None
             };
 
-            // Case 2: Video Take (or Video + Speech Overlay)
+            // Case 2: Music / Speech / Video Take
             let video_res = match model_id_owned.as_str() {
+                m if m.starts_with("ace-step") || m.contains("acestep") => {
+                    let audio_req = crate::inference::AudioGenerationRequest {
+                        prompt: req_clone.prompt.clone(),
+                        duration_seconds: req_clone.duration,
+                        sample_rate: Some(48_000),
+                        seed: tts_seed.or(req_clone.seed),
+                        voice_id: None,
+                        voice_description: None,
+                        reference_audio: reference_audio.clone(),
+                        reference_text: None,
+                        speed: None,
+                        speech_speed: None,
+                        pitch: None,
+                        speech_pitch: None,
+                        volume: None,
+                        style: style.clone(),
+                        emotion: emotion.clone(),
+                        lyrics: music_lyrics.clone(),
+                        bpm: music_bpm,
+                        keyscale: music_keyscale.clone(),
+                        timesignature: music_timesignature.clone(),
+                        vocal_language: music_vocal_language.clone(),
+                        shift: music_shift,
+                        infer_method: music_infer_method.clone(),
+                        progress_callback: req_clone.progress_callback.clone(),
+                    };
+                    match crate::inference::acestep_pipeline::AceStepPipeline::new_with_lock(
+                        crate::inference::acestep_pipeline::AceStepPipelineConfig::default(),
+                        manifest,
+                        dev.clone(),
+                        false,
+                    ) {
+                        Ok(pipeline) => match pipeline.generate_to_file(&audio_req, &enclave_clone) {
+                            Ok(res) => Ok(crate::inference::GenerationResult {
+                                model_id: res.model_id,
+                                asset_filename: res.asset_filename,
+                                width: 0,
+                                height: 0,
+                                duration_seconds: res.duration_seconds,
+                                format: res.format,
+                                prompt: req_clone.prompt.clone(),
+                                latent_tail_filename: None,
+                            }),
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(crate::inference::InferenceError::Config(format!(
+                            "Failed to initialize ACE-Step 1.5 pipeline: {}",
+                            e
+                        ))),
+                    }
+                }
                 m if m == "ming-3.0-tts-0.5b" || m.starts_with("ming-3.0-tts") || m == "ming-tts" => {
                     let audio_req = crate::inference::AudioGenerationRequest {
                         prompt: req_clone.prompt.clone(),
@@ -649,8 +899,19 @@ pub async fn process_job(
                         reference_audio: reference_audio.clone().or_else(|| req_clone.first_frame.clone()),
                         reference_text: reference_text.clone(),
                         speed,
+                        speech_speed: speech_speed.clone(),
                         pitch,
+                        speech_pitch: speech_pitch.clone(),
+                        volume: volume.clone(),
+                        style: style.clone(),
                         emotion: emotion.clone(),
+                        lyrics: None,
+                        bpm: None,
+                        keyscale: None,
+                        timesignature: None,
+                        vocal_language: None,
+                        shift: None,
+                        infer_method: None,
                         progress_callback: req_clone.progress_callback.clone(),
                     };
                     match crate::inference::ming_tts::Ming3TtsPipeline::new_with_lock(
@@ -669,6 +930,7 @@ pub async fn process_job(
                                     duration_seconds: res.duration_seconds,
                                     format: res.format,
                                     prompt: req_clone.prompt.clone(),
+                                    latent_tail_filename: None,
                                 }),
                                 Err(e) => Err(e),
                             }
@@ -742,7 +1004,9 @@ pub async fn process_job(
             // Skip redundant FFmpeg TTS `amix` when MiniMax H3 natively synchronized vocal + ambient SFX in Stage 3B.
             let is_minimax_engine = !model_id_owned.starts_with("wan-2.1")
                 && !model_id_owned.starts_with("ltx-video")
-                && !model_id_owned.contains("ming");
+                && !model_id_owned.contains("ming")
+                && !model_id_owned.contains("ace-step")
+                && !model_id_owned.contains("acestep");
             let minimax_native_conditioned = is_minimax_engine
                 && req_clone.reference_audio.is_some()
                 && req_clone.audio.unwrap_or(true);
@@ -842,9 +1106,18 @@ pub async fn process_job(
                     };
                 }
                 Some(update) = progress_rx.recv() => {
-                    let step_key = update.step.unwrap_or(0);
+                    prog_seq = prog_seq.saturating_add(1);
+                    let elapsed_seconds = job_started.elapsed().as_secs();
+                    let eta_seconds: Option<u64> = if update.progress >= 100 {
+                        Some(0)
+                    } else if update.progress >= 3 && elapsed_seconds > 0 {
+                        let rem = ((elapsed_seconds as f64) * ((100 - update.progress) as f64) / (update.progress as f64)).round() as u64;
+                        Some(rem.max(1))
+                    } else {
+                        None
+                    };
                     let msg = RunnerMessageRequest {
-                        client_message_id: format!("prog-{}-{}-{}", job.id, update.progress, step_key),
+                        client_message_id: format!("prog-{}-{}", job.id, prog_seq),
                         kind: "job_progress".to_string(),
                         payload: serde_json::json!({
                             "job_id": job.id,
@@ -855,6 +1128,8 @@ pub async fn process_job(
                             "chunk": update.chunk,
                             "total_chunks": update.total_chunks,
                             "stage": update.stage,
+                            "elapsed_seconds": elapsed_seconds,
+                            "eta_seconds": eta_seconds,
                         }),
                     };
                     let _ = post_metadata(plane, msg).await;
@@ -874,6 +1149,25 @@ pub async fn process_job(
                         }
                     }
                 }
+                let mut uploaded_tail: Option<String> = None;
+                if let Some(ref tail_name) = gen_res.latent_tail_filename {
+                    if let Ok(local_tail) = crate::enclave::resolve_safe_path(&enclave_dir, tail_name) {
+                        if local_tail.is_file() {
+                            match plane.upload_asset(&local_tail, tail_name).await {
+                                Ok(_) => {
+                                    println!("[Runner Enclave] Uploaded dual-head latent tail {}", tail_name);
+                                    uploaded_tail = Some(tail_name.clone());
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[Runner Warning] Failed to upload latent tail {} to control plane: {:?}",
+                                        tail_name, err
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 let msg = RunnerMessageRequest {
                     client_message_id: format!("done-{}", job.id),
                     kind: "job_complete".to_string(),
@@ -881,6 +1175,7 @@ pub async fn process_job(
                         "job_id": job.id,
                         "take_id": take_id,
                         "asset_id": gen_res.asset_filename,
+                        "latent_tail_asset_id": uploaded_tail,
                         "duration_seconds": gen_res.duration_seconds,
                         "status": "completed",
                     }),
@@ -907,6 +1202,8 @@ pub async fn process_job(
         }
 
         if plane.auto_unload_models() {
+            crate::inference::minimax_pipeline::clear_resident_minimax_cache();
+            crate::inference::acestep_pipeline::clear_resident_acestep_cache();
             println!(
                 "[Model Lifecycle] Auto-unload models enabled: Evicted model '{}' and freed VRAM/RAM allocations.",
                 model_id

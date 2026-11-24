@@ -1,5 +1,31 @@
 import { TakeRecord } from './db.js';
 
+export interface TimelineShotItem {
+  index: number;
+  take_id: string;
+  label: string;
+  prompt: string;
+  status: string;
+  image: string | null;
+  asset_url: string | null;
+  thumbnail_url: string | null;
+  duration_sec: number | null;
+  start_sec: number;
+  end_sec: number;
+  width: number | null;
+  height: number | null;
+  has_audio: boolean;
+  progress: number;
+  step: number | null;
+  total_steps: number | null;
+  stage: string | null;
+  elapsed_seconds: number;
+  eta_seconds: number | null;
+  created_at: number;
+  trim_start?: number;
+  trim_end?: number;
+}
+
 export interface WidgetOptions {
   baseUrl?: string;
   takes?: TakeRecord[];
@@ -15,6 +41,10 @@ export interface WidgetOptions {
   durationSec?: number;
   take?: TakeRecord | null;
   runnerId?: string;
+  timelineTitle?: string;
+  timelineTransition?: 'cut' | 'crossfade';
+  timelineCrossfadeSec?: number;
+  timelineShots?: TimelineShotItem[];
 }
 
 function escapeHtml(str: string): string {
@@ -293,6 +323,12 @@ export function renderTakeConfigWidget(opts: WidgetOptions = {}): string {
             <option value="minimax-h3-fl2va-int8.safetensors" ${
               defaultModelId.includes('fl2va') || defaultModelId === 'minimax-h3' ? 'selected' : ''
             }>MiniMax H3 Video+Audio (T2VA / FL2VA INT8 ConvRot .safetensors)</option>
+            <option value="minimax-h3-pi-4step-dwd-int8.safetensors" ${
+              defaultModelId.includes('pi-4step-dwd') ? 'selected' : ''
+            }>Lakonik pi-H3 4-Step DWD (High Fidelity, No Video VAE .safetensors)</option>
+            <option value="minimax-h3-pi-2step-dwd-int8.safetensors" ${
+              defaultModelId.includes('pi-2step-dwd') || (defaultModelId.includes('pi-h3') && !defaultModelId.includes('4step')) ? 'selected' : ''
+            }>Lakonik pi-H3 2-Step DWD (10× Faster Draft, No Video VAE .safetensors)</option>
             <option value="minimax-h3-ref2va-int8.safetensors" ${
               defaultModelId.includes('ref2va') ? 'selected' : ''
             }>MiniMax H3 Ref2VA Multi-Reference (.safetensors)</option>
@@ -505,6 +541,39 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
   const assetUrl = assetId ? `${baseUrl}/assets/${encodeURIComponent(assetId)}` : '';
   const downloadUrl = assetUrl ? `${assetUrl}?download=1` : '';
   const isGenerating = take ? take.status === 'generating' || take.status === 'pending' : false;
+  const isTerminalError = take ? take.status === 'failed' || take.status === 'cancelled' : false;
+  const formatDurationLabel = (seconds: number): string => {
+    const total = Math.max(0, Math.round(seconds));
+    if (total < 60) return `${total}s`;
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    if (mins < 60) return `${mins}m ${secs < 10 ? '0' : ''}${secs}s`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `${hrs}h ${remMins < 10 ? '0' : ''}${remMins}m`;
+  };
+  const initialElapsedSec = take ? Math.max(0, take.elapsed_seconds ?? 0) : 0;
+  const initialElapsedLabel = `Elapsed ${formatDurationLabel(initialElapsedSec)}`;
+  const initialStepLabel =
+    take && take.total_steps && take.total_steps > 0
+      ? `Step ${take.step ?? 0}/${take.total_steps}`
+      : '';
+  const initialChunkLabel =
+    take && take.total_chunks && take.total_chunks > 0
+      ? `Chunk ${take.chunk ?? 0}/${take.total_chunks}`
+      : '';
+  const initialEtaLabel =
+    take && typeof take.eta_seconds === 'number' && Number.isFinite(take.eta_seconds) && take.eta_seconds > 0
+      ? `Est. ~${formatDurationLabel(take.eta_seconds)} left`
+      : isGenerating
+        ? 'Estimating time left...'
+        : '';
+  const initialDetailParts = [initialStepLabel, initialChunkLabel].filter(Boolean);
+  const initialDetailText = isTerminalError
+    ? take?.stage || `Generation ${take?.status}`
+    : initialDetailParts.length > 0
+      ? initialDetailParts.join(' · ')
+      : 'Running GPU inference pipeline...';
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -565,6 +634,8 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
     .status-completed { background: rgba(16, 185, 129, 0.15); color: var(--emerald); border: 1px solid rgba(16, 185, 129, 0.35); }
     .status-generating { background: rgba(56, 189, 248, 0.15); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.35); }
     .status-pending { background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
+    .status-failed { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.35); }
+    .status-cancelled { background: rgba(148, 163, 184, 0.15); color: var(--muted); border: 1px solid rgba(148, 163, 184, 0.35); }
 
     /* Progress bar */
     .progress-wrap {
@@ -589,13 +660,19 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
       transition: width 0.3s ease;
     }
 
-    video {
+    video, #playerImage {
       width: 100%;
       max-height: 480px;
       background: #000;
       border-radius: 12px;
       margin: 14px 0 8px 0;
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+      object-fit: contain;
+    }
+    #playerAudio {
+      width: 100%;
+      margin: 14px 0 8px 0;
+      border-radius: 8px;
     }
     
     /* Audio visualizer canvas */
@@ -670,27 +747,38 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
     </div>
 
     <!-- Active Generation Progress Banner -->
-    <div id="progressContainer" class="progress-wrap" style="display:${isGenerating ? 'block' : 'none'};">
-      <div style="font-size:14px;font-weight:600;color:var(--cyan);" id="progressStage">
-        ⚡ GPU Pipeline Active: ${escapeHtml(take?.stage || 'Synthesizing')} (${take ? take.progress : 0}%)
+    <div id="progressContainer" class="progress-wrap" style="display:${isGenerating || (isTerminalError && !assetId) ? 'block' : 'none'};">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <div style="font-size:14px;font-weight:600;color:${isTerminalError ? '#f87171' : 'var(--cyan)'};" id="progressStage">
+          ${isTerminalError ? '✕' : '⚡'} GPU Pipeline: ${escapeHtml(take?.stage || (take?.status ?? 'Pending'))}
+        </div>
+        <div id="progressPercent" style="font-size:15px;font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;">
+          ${take ? take.progress : 0}%
+        </div>
       </div>
       <div class="progress-bar-bg">
         <div id="progressBar" class="progress-bar-fill" style="width:${take ? take.progress : 0}%;"></div>
       </div>
-      <div style="font-size:12px;color:var(--muted);" id="progressDetail">
-        Executing CUDA DiT flow-matching and neural video/audio decoding...
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;">
+        <span id="progressDetail">${escapeHtml(initialDetailText)}</span>
+        <span style="display:flex;gap:12px;flex-wrap:wrap;">
+          <span id="progressElapsed">⏱ ${escapeHtml(initialElapsedLabel)}</span>
+          <span id="progressEta">${initialEtaLabel ? '⏳ ' + escapeHtml(initialEtaLabel) : ''}</span>
+        </span>
       </div>
     </div>
 
-    <!-- Video Element -->
+    <!-- Universal Media Container (Video / Audio / Image) -->
     <div id="videoContainer" style="display:${assetId ? 'block' : 'none'};">
       <div id="streamBanner" style="display:${assetId ? 'flex' : 'none'};align-items:center;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:8px;gap:8px;">
         <span id="streamStatus">Initializing WebRTC stream...</span>
         <span id="streamBytes" style="font-variant-numeric:tabular-nums;"></span>
       </div>
-      <video id="playerVideo" controls playsinline autoplay muted loop preload="auto"></video>
+      <video id="playerVideo" controls playsinline autoplay muted loop preload="auto" style="display:none;"></video>
+      <audio id="playerAudio" controls preload="auto" style="display:none;"></audio>
+      <img id="playerImage" alt="Generated keyframe" style="display:none;" />
       <!-- Synchronized Audio Waveform Canvas -->
-      <canvas id="visualizerCanvas"></canvas>
+      <canvas id="visualizerCanvas" style="display:none;"></canvas>
     </div>
 
     <div class="prompt-box">
@@ -700,7 +788,7 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
 
     <div id="downloadToolbar" class="toolbar" style="display:${assetId ? 'flex' : 'none'};align-items:center;">
       <span id="transportTag" style="font-size:12px;color:var(--muted);">Transport: WebRTC STUN P2P</span>
-      <a id="downloadBtn" class="btn btn-primary" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(assetId || 'take.mp4')}" style="margin-left:auto;">⬇ Download MP4</a>
+      <a id="downloadBtn" class="btn btn-primary" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(assetId || 'take.mp4')}" target="_blank" rel="noopener" style="margin-left:auto;">⬇ Download Asset</a>
     </div>
   </div>
 
@@ -710,6 +798,10 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
     const RUNNER_ID = ${JSON.stringify(runnerId)};
     let currentStatus = ${JSON.stringify(take ? take.status : 'pending')};
     let currentAssetId = ${JSON.stringify(assetId)};
+    let takeCreatedAtEpoch = ${JSON.stringify(take ? take.created_at : Math.floor(Date.now() / 1000))};
+    let lastKnownEtaSec = ${JSON.stringify(take && typeof take.eta_seconds === 'number' ? take.eta_seconds : null)};
+    let lastEtaSyncMs = Date.now();
+    let lastProgressPct = ${JSON.stringify(take ? take.progress : 0)};
     let activeBlobUrl = null;
     let loadingAssetId = null;
 
@@ -719,7 +811,39 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
       if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
       if (lower.endsWith('.webp')) return 'image/webp';
       if (lower.endsWith('.wav')) return 'audio/wav';
+      if (lower.endsWith('.mp3')) return 'audio/mpeg';
+      if (lower.endsWith('.ogg')) return 'audio/ogg';
+      if (lower.endsWith('.flac')) return 'audio/flac';
+      if (lower.endsWith('.webm')) return 'video/webm';
       return 'video/mp4';
+    }
+
+    function mediaKindForAsset(id) {
+      const lower = String(id || '').toLowerCase();
+      if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.webp')) {
+        return 'image';
+      }
+      if (lower.endsWith('.wav') || lower.endsWith('.mp3') || lower.endsWith('.ogg') || lower.endsWith('.flac')) {
+        return 'audio';
+      }
+      return 'video';
+    }
+
+    function formatDuration(seconds) {
+      if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '0s';
+      const total = Math.round(seconds);
+      if (total < 60) return total + 's';
+      const mins = Math.floor(total / 60);
+      const secs = total % 60;
+      if (mins < 60) return mins + 'm ' + (secs < 10 ? '0' : '') + secs + 's';
+      const hrs = Math.floor(mins / 60);
+      const remMins = mins % 60;
+      return hrs + 'h ' + (remMins < 10 ? '0' : '') + remMins + 'm';
+    }
+
+    function formatEta(seconds) {
+      if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '';
+      return 'Est. ~' + formatDuration(seconds) + ' left';
     }
 
     function formatMb(bytes) {
@@ -735,6 +859,8 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
       const btn = document.getElementById('downloadBtn');
       if (toolbar) toolbar.style.display = 'flex';
       if (!btn) return;
+      const kind = mediaKindForAsset(assetId);
+      btn.textContent = kind === 'audio' ? '⬇ Download Audio' : kind === 'image' ? '⬇ Download Image' : '⬇ Download MP4';
       btn.download = assetId || 'take.mp4';
       btn.href = blobUrl || buildHttpDownloadUrl(assetId);
     }
@@ -746,7 +872,7 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
         const res = await fetch(BASE_URL + '/runners');
         if (!res.ok) return '';
         const data = await res.json();
-        const list = Array.isArray(data.runners) ? data.runners : [];
+        const list = Array.isArray(data) ? data : (Array.isArray(data && data.runners) ? data.runners : []);
         const online = list.find((r) => r && r.status === 'online') || list[0];
         return online && online.id ? String(online.id) : '';
       } catch {
@@ -928,6 +1054,10 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
       const streamBytes = document.getElementById('streamBytes');
       const transportTag = document.getElementById('transportTag');
       const vid = document.getElementById('playerVideo');
+      const aud = document.getElementById('playerAudio');
+      const img = document.getElementById('playerImage');
+      const viz = document.getElementById('visualizerCanvas');
+      const kind = mediaKindForAsset(assetId);
 
       if (videoContainer) videoContainer.style.display = 'block';
       if (streamBanner) streamBanner.style.display = 'flex';
@@ -958,28 +1088,36 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
         }
       }
 
+      let mediaUrl = BASE_URL + '/assets/' + encodeURIComponent(assetId);
       if (blob) {
         if (activeBlobUrl) URL.revokeObjectURL(activeBlobUrl);
         activeBlobUrl = URL.createObjectURL(blob);
-        if (vid) {
-          vid.src = activeBlobUrl;
-          vid.play().catch(() => {});
-        }
+        mediaUrl = activeBlobUrl;
         updateDownloadLink(assetId, activeBlobUrl);
         if (streamStatus) streamStatus.textContent = 'Ready (' + usedTransport + ')';
         if (streamBytes) streamBytes.textContent = formatMb(blob.size);
         if (transportTag) transportTag.textContent = 'Transport: ' + usedTransport;
       } else {
-        const directUrl = BASE_URL + '/assets/' + encodeURIComponent(assetId);
-        if (vid) {
-          vid.src = directUrl;
-          vid.play().catch(() => {});
-        }
         updateDownloadLink(assetId, null);
         if (streamStatus) streamStatus.textContent = 'Direct stream URL ready';
         if (transportTag) transportTag.textContent = 'Transport: HTTP Direct';
       }
-      initAudioVisualizer();
+
+      if (vid) vid.style.display = kind === 'video' ? 'block' : 'none';
+      if (aud) aud.style.display = kind === 'audio' ? 'block' : 'none';
+      if (img) img.style.display = kind === 'image' ? 'block' : 'none';
+      if (viz) viz.style.display = kind === 'image' ? 'none' : 'block';
+
+      if (kind === 'image' && img) {
+        img.src = mediaUrl;
+      } else if (kind === 'audio' && aud) {
+        aud.src = mediaUrl;
+        initAudioVisualizer(aud);
+      } else if (vid) {
+        vid.src = mediaUrl;
+        vid.play().catch(() => {});
+        initAudioVisualizer(vid);
+      }
     }
 
     const downloadBtnEl = document.getElementById('downloadBtn');
@@ -1016,39 +1154,113 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
       loadAssetStream(currentAssetId);
     }
 
-    // Live polling for generating takes
+    // Live 1s elapsed/ETA ticker + 2s server polling for generating takes (video, audio, image)
     if (TAKE_ID && (currentStatus === 'generating' || currentStatus === 'pending')) {
-      const pollTimer = setInterval(async () => {
+      const renderClock = () => {
+        if (currentStatus !== 'generating' && currentStatus !== 'pending') return;
+        const elapsedEl = document.getElementById('progressElapsed');
+        const etaEl = document.getElementById('progressEta');
+        const elapsedSec = Math.max(0, Math.floor(Date.now() / 1000) - takeCreatedAtEpoch);
+        if (elapsedEl) {
+          elapsedEl.textContent = '⏱ Elapsed ' + formatDuration(elapsedSec);
+        }
+        if (etaEl) {
+          let eta = null;
+          if (typeof lastKnownEtaSec === 'number' && Number.isFinite(lastKnownEtaSec) && lastKnownEtaSec > 0) {
+            const drift = Math.floor((Date.now() - lastEtaSyncMs) / 1000);
+            eta = Math.max(1, lastKnownEtaSec - drift);
+          } else if (lastProgressPct >= 3 && lastProgressPct < 100 && elapsedSec > 0) {
+            eta = Math.max(1, Math.round((elapsedSec * (100 - lastProgressPct)) / lastProgressPct));
+          }
+          etaEl.textContent = eta ? '⏳ ' + formatEta(eta) : '⏳ Estimating time left...';
+        }
+      };
+
+      const clockTimer = setInterval(renderClock, 1000);
+      renderClock();
+
+      const pollOnce = async () => {
         try {
           const res = await fetch(BASE_URL + '/takes/' + encodeURIComponent(TAKE_ID));
           if (!res.ok) return;
           const data = await res.json();
-          const t = data.take;
-          if (!t) return;
+          const t = (data && data.take) ? data.take : data;
+          if (!t || !t.status) return;
 
           currentStatus = t.status;
-          document.getElementById('statusBadge').className = 'status-badge status-' + t.status;
-          document.getElementById('statusBadge').textContent = t.status;
-          document.getElementById('progressBar').style.width = t.progress + '%';
-          document.getElementById('progressStage').textContent = '⚡ GPU Pipeline: ' + (t.stage || t.status) + ' (' + t.progress + '%)';
+          if (typeof t.created_at === 'number' && t.created_at > 0) {
+            takeCreatedAtEpoch = t.created_at;
+          }
+          const pct = typeof t.progress === 'number' && Number.isFinite(t.progress) ? Math.max(0, Math.min(100, t.progress)) : 0;
+          lastProgressPct = pct;
+          if (typeof t.eta_seconds === 'number' && Number.isFinite(t.eta_seconds)) {
+            lastKnownEtaSec = t.eta_seconds;
+            lastEtaSyncMs = Date.now();
+          }
+
+          const badge = document.getElementById('statusBadge');
+          if (badge) {
+            badge.className = 'status-badge status-' + t.status;
+            badge.textContent = t.status;
+          }
+          const bar = document.getElementById('progressBar');
+          if (bar) bar.style.width = pct + '%';
+          const pctEl = document.getElementById('progressPercent');
+          if (pctEl) pctEl.textContent = pct + '%';
+
+          const stageEl = document.getElementById('progressStage');
+          const detailEl = document.getElementById('progressDetail');
+          const details = [];
+          if (t.total_steps && t.total_steps > 0) {
+            details.push('Step ' + (t.step ?? 0) + '/' + t.total_steps);
+          }
+          if (t.total_chunks && t.total_chunks > 0) {
+            details.push('Chunk ' + (t.chunk ?? 0) + '/' + t.total_chunks);
+          }
+
+          if (t.status === 'failed' || t.status === 'cancelled') {
+            clearInterval(pollTimer);
+            clearInterval(clockTimer);
+            if (stageEl) {
+              stageEl.style.color = '#f87171';
+              stageEl.textContent = '✕ Generation ' + t.status;
+            }
+            if (detailEl) detailEl.textContent = t.stage || ('Job ' + t.status);
+            const etaEl = document.getElementById('progressEta');
+            if (etaEl) etaEl.textContent = '';
+            return;
+          }
+
+          if (stageEl) {
+            stageEl.textContent = '⚡ GPU Pipeline: ' + (t.stage || t.status);
+          }
+          if (detailEl) {
+            detailEl.textContent = details.length > 0 ? details.join(' · ') : 'Running GPU inference pipeline...';
+          }
+          renderClock();
 
           if (t.status === 'completed' && t.image) {
             clearInterval(pollTimer);
-            document.getElementById('progressContainer').style.display = 'none';
+            clearInterval(clockTimer);
+            const prog = document.getElementById('progressContainer');
+            if (prog) prog.style.display = 'none';
             await loadAssetStream(t.image);
           }
         } catch (e) {
           console.warn('Poll error:', e);
         }
-      }, 1500);
+      };
+
+      const pollTimer = setInterval(pollOnce, 2000);
+      pollOnce();
     }
 
-    // Audio Visualizer Canvas
-    function initAudioVisualizer() {
-      const vid = document.getElementById('playerVideo');
+    // Audio Visualizer Canvas (works for both <video> and <audio>)
+    function initAudioVisualizer(mediaEl) {
+      const target = mediaEl || document.getElementById('playerVideo');
       const canvas = document.getElementById('visualizerCanvas');
-      if (!vid || !canvas || vid.dataset.vizBound === '1') return;
-      vid.dataset.vizBound = '1';
+      if (!target || !canvas || target.dataset.vizBound === '1') return;
+      target.dataset.vizBound = '1';
       const ctx = canvas.getContext('2d');
 
       let audioCtx = null;
@@ -1059,7 +1271,7 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
         if (audioCtx) return;
         try {
           audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-          const source = audioCtx.createMediaElementSource(vid);
+          const source = audioCtx.createMediaElementSource(target);
           analyser = audioCtx.createAnalyser();
           analyser.fftSize = 64;
           source.connect(analyser);
@@ -1089,12 +1301,11 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
         }
       }
 
-      vid.addEventListener('play', () => {
+      target.addEventListener('play', () => {
         setup();
         if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
       });
     }
-    initAudioVisualizer();
   </script>
 </body>
 </html>`;
@@ -1517,6 +1728,827 @@ export function renderSequenceStitcherWidget(opts: WidgetOptions = {}): string {
     });
 
     renderList();
+  </script>
+</body>
+</html>`;
+}
+
+export function renderTimelineWidget(opts: WidgetOptions = {}): string {
+  const baseUrl = opts.baseUrl || '';
+  const title = opts.timelineTitle || 'Timeline';
+  const transition = opts.timelineTransition === 'crossfade' ? 'crossfade' : 'cut';
+  const crossfadeSec =
+    typeof opts.timelineCrossfadeSec === 'number' && Number.isFinite(opts.timelineCrossfadeSec)
+      ? opts.timelineCrossfadeSec
+      : 0.25;
+  const shots = opts.timelineShots || [];
+  const totalDur = shots.reduce((acc, s) => Math.max(acc, s.end_sec || 0), 0);
+
+  const initialShotsJson = JSON.stringify(
+    shots.map((s) => ({
+      ...s,
+      included: s.status === 'completed' && Boolean(s.image),
+      trim_start: s.trim_start ?? 0,
+      trim_end: s.trim_end ?? 0
+    }))
+  );
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RTI — ${escapeHtml(title)}</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0d14;
+      --panel: #131722;
+      --panel-2: #191f2e;
+      --border: #283046;
+      --accent: #6366f1;
+      --accent-hover: #818cf8;
+      --cyan: #38bdf8;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --text: #f3f4f6;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .shell {
+      max-width: 1080px;
+      margin: 0 auto;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+    }
+    .top-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .title-group h2 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+    }
+    .title-sub {
+      margin-top: 3px;
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    button, a.btn-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      border: 1px solid var(--border);
+      background: #232a3d;
+      color: var(--text);
+      transition: all 0.15s ease;
+    }
+    button:hover, a.btn-link:hover { border-color: var(--cyan); background: #2c354d; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-play {
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #fff;
+    }
+    .btn-stitch {
+      background: linear-gradient(135deg, var(--accent), #4f46e5);
+      border-color: rgba(129, 140, 248, 0.5);
+      color: #fff;
+    }
+    .btn-emerald {
+      background: linear-gradient(135deg, #059669, var(--emerald));
+      border-color: rgba(16, 185, 129, 0.5);
+      color: #fff;
+    }
+    .player-stage {
+      background: #06080e;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      margin-bottom: 14px;
+    }
+    .player-stage video {
+      width: 100%;
+      max-height: 360px;
+      display: block;
+      background: #000;
+    }
+    .player-caption {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      font-size: 12px;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      font-variant-numeric: tabular-nums;
+    }
+    .track-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    .timeline-track {
+      display: flex;
+      gap: 10px;
+      overflow-x: auto;
+      padding: 10px;
+      background: #0b0e17;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      min-height: 184px;
+    }
+    .shot-card {
+      flex: 0 0 230px;
+      display: flex;
+      flex-direction: column;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .shot-card.active {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+    }
+    .shot-card.excluded { opacity: 0.55; }
+    .shot-thumb {
+      position: relative;
+      height: 100px;
+      background: #070a12;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      overflow: hidden;
+    }
+    .shot-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .shot-badge {
+      position: absolute;
+      top: 6px;
+      left: 6px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 700;
+      background: rgba(11, 13, 20, 0.85);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+    }
+    .shot-dur {
+      position: absolute;
+      bottom: 6px;
+      right: 6px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 10px;
+      font-weight: 700;
+      background: rgba(11, 13, 20, 0.85);
+      color: var(--cyan);
+      font-variant-numeric: tabular-nums;
+    }
+    .shot-body {
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex: 1;
+    }
+    .shot-title {
+      font-size: 12px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .shot-tc {
+      font-size: 11px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .mini-bar-bg {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: #232a3d;
+      overflow: hidden;
+    }
+    .mini-bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, var(--accent), var(--cyan));
+      transition: width 0.3s ease;
+    }
+    .shot-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      padding-top: 4px;
+      border-top: 1px dashed rgba(255, 255, 255, 0.08);
+    }
+    .shot-actions button {
+      padding: 3px 7px;
+      font-size: 11px;
+    }
+    .trim-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .trim-row input {
+      width: 48px;
+      padding: 2px 4px;
+      background: #0d1018;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      color: var(--text);
+      font-size: 10px;
+      text-align: center;
+    }
+    .section-box {
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 10px;
+      background: #0e131f;
+      border: 1px solid var(--border);
+    }
+    .continue-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .continue-row input[type="text"], .stitch-row input[type="text"], select {
+      background: #0a0d16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text);
+      padding: 7px 10px;
+      font-size: 12px;
+    }
+    .continue-row input[type="text"] { flex: 1; min-width: 220px; }
+    .stitch-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .status-line {
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="top-bar">
+      <div class="title-group">
+        <h2 id="timelineTitle">${escapeHtml(title)}</h2>
+        <div id="timelineSummary" class="title-sub">
+          ${shots.length} shot${shots.length === 1 ? '' : 's'} · Total ${totalDur.toFixed(1)}s · Transition: ${escapeHtml(transition)}
+        </div>
+      </div>
+      <div class="btn-row">
+        <button type="button" id="playAllBtn" class="btn-play">▶ Play Timeline</button>
+        <button type="button" id="stopSeqBtn">■ Stop</button>
+      </div>
+    </div>
+
+    <div class="player-stage">
+      <video id="timelineVideo" controls playsinline></video>
+      <div class="player-caption">
+        <span id="activeShotCaption">Click any shot below or press ▶ Play Timeline.</span>
+        <span id="activeTimecode">00:00.0 / ${totalDur.toFixed(1)}s</span>
+      </div>
+    </div>
+
+    <div class="track-header">
+      <span>Shot Track (Ordered)</span>
+      <span id="trackHint">Reorder, trim, continue, or optionally stitch into a master MP4</span>
+    </div>
+    <div id="timelineTrack" class="timeline-track"></div>
+
+    <!-- Optional Continue Scene from Final Completed Shot -->
+    <div class="section-box">
+      <div class="continue-row">
+        <strong style="font-size:12px;color:var(--emerald);white-space:nowrap;">+ Continue Scene:</strong>
+        <input type="text" id="continuePrompt" placeholder="Describe what happens next from the final frame of the last shot..." />
+        <select id="continueDuration">
+          <option value="5">5s (pi-H3 2-Step)</option>
+          <option value="10" selected>10s (pi-H3 2-Step)</option>
+        </select>
+        <button type="button" id="continueBtn" class="btn-emerald">+ Append Next Shot</button>
+      </div>
+      <div id="continueStatus" class="status-line" style="display:none;"></div>
+    </div>
+
+    <!-- Optional Stitch via Existing /takes/stitch -->
+    <div class="section-box">
+      <div class="stitch-row">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;flex:1;">
+          <strong style="font-size:12px;color:var(--text);">Optional Stitch:</strong>
+          <input type="text" id="stitchLabel" value="${escapeHtml(title)} (Master Cut)" style="min-width:200px;" />
+          <select id="stitchTransition">
+            <option value="cut" ${transition === 'cut' ? 'selected' : ''}>Clean Cut</option>
+            <option value="crossfade" ${transition === 'crossfade' ? 'selected' : ''}>Crossfade (${crossfadeSec}s)</option>
+          </select>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="stitchBtn" class="btn-stitch">⚡ Stitch Master MP4</button>
+          <a id="masterDownloadLink" class="btn-link btn-emerald" href="#" download style="display:none;">⬇ Download Master</a>
+        </div>
+      </div>
+      <div id="stitchStatus" class="status-line">Ready — preview shots above or click Stitch Master MP4 when happy with the timeline.</div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const BASE_URL = ${JSON.stringify(baseUrl)};
+      const CROSSFADE_SEC = ${JSON.stringify(crossfadeSec)};
+      let shots = ${initialShotsJson};
+      let activeIndex = -1;
+      let playingSequence = false;
+      const blobCache = new Map();
+
+      const videoEl = document.getElementById('timelineVideo');
+      const trackEl = document.getElementById('timelineTrack');
+      const summaryEl = document.getElementById('timelineSummary');
+      const activeCaptionEl = document.getElementById('activeShotCaption');
+      const activeTimecodeEl = document.getElementById('activeTimecode');
+      const stitchStatusEl = document.getElementById('stitchStatus');
+      const continueStatusEl = document.getElementById('continueStatus');
+      const masterDownloadLink = document.getElementById('masterDownloadLink');
+
+      function fmtTime(sec) {
+        if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '00:00.0';
+        const m = Math.floor(sec / 60);
+        const s = (sec % 60).toFixed(1).padStart(4, '0');
+        return String(m).padStart(2, '0') + ':' + s;
+      }
+
+      function fmtShort(sec) {
+        if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '0s';
+        const t = Math.round(sec);
+        if (t < 60) return t + 's';
+        const m = Math.floor(t / 60);
+        const s = t % 60;
+        return m + 'm ' + (s < 10 ? '0' : '') + s + 's';
+      }
+
+      function recomputeTimecodes() {
+        const trans = document.getElementById('stitchTransition').value;
+        let cursor = 0;
+        shots.forEach((s, i) => {
+          s.index = i;
+          const rawDur = typeof s.duration_sec === 'number' && s.duration_sec > 0 ? s.duration_sec : 0;
+          const tIn = Math.max(0, Number(s.trim_start) || 0);
+          const tOut = Number(s.trim_end) || 0;
+          const effDur = rawDur > 0
+            ? Math.max(0.1, (tOut > tIn && tOut <= rawDur ? tOut : rawDur) - tIn)
+            : 0;
+          s.start_sec = cursor;
+          s.end_sec = cursor + effDur;
+          if (effDur > 0) {
+            cursor += effDur;
+            if (trans === 'crossfade' && i < shots.length - 1 && effDur > CROSSFADE_SEC) {
+              cursor = Math.max(0, cursor - CROSSFADE_SEC);
+            }
+          }
+        });
+        summaryEl.textContent =
+          shots.length + ' shot' + (shots.length === 1 ? '' : 's') +
+          ' · Total ' + fmtTime(cursor) +
+          ' · Transition: ' + trans;
+        return cursor;
+      }
+
+      async function resolvePlayableSrc(assetName) {
+        if (!assetName) return '';
+        if (blobCache.has(assetName)) return blobCache.get(assetName);
+        const url = BASE_URL + '/assets/' + encodeURIComponent(assetName);
+        try {
+          const res = await fetch(url);
+          if (res.ok) {
+            const blob = await res.blob();
+            const objUrl = URL.createObjectURL(blob);
+            blobCache.set(assetName, objUrl);
+            return objUrl;
+          }
+        } catch (_e) {}
+        return url;
+      }
+
+      async function playShot(idx, continueSeq) {
+        if (idx < 0 || idx >= shots.length) {
+          playingSequence = false;
+          return;
+        }
+        const s = shots[idx];
+        activeIndex = idx;
+        playingSequence = Boolean(continueSeq);
+        renderTrack();
+        const totalDur = recomputeTimecodes();
+        activeTimecodeEl.textContent = fmtTime(s.start_sec) + ' / ' + fmtTime(totalDur);
+
+        if (!s.image || s.status !== 'completed') {
+          activeCaptionEl.textContent =
+            'Shot ' + (idx + 1) + ': ' + s.label + ' (' + s.status + ' · ' + (s.progress || 0) + '%)';
+          if (playingSequence) {
+            playNextCompleted(idx + 1);
+          }
+          return;
+        }
+
+        activeCaptionEl.textContent = 'Loading Shot ' + (idx + 1) + '/' + shots.length + ': ' + s.label + '...';
+        const src = await resolvePlayableSrc(s.image);
+        videoEl.src = src;
+        videoEl.onloadedmetadata = () => {
+          const tIn = Math.max(0, Number(s.trim_start) || 0);
+          if (tIn > 0 && tIn < videoEl.duration) videoEl.currentTime = tIn;
+          videoEl.play().catch(() => {});
+        };
+        activeCaptionEl.textContent =
+          'Shot ' + (idx + 1) + '/' + shots.length + ': ' + s.label + ' (' + fmtTime(s.start_sec) + ' – ' + fmtTime(s.end_sec) + ')';
+      }
+
+      function playNextCompleted(fromIdx) {
+        for (let i = fromIdx; i < shots.length; i++) {
+          if (shots[i].included && shots[i].status === 'completed' && shots[i].image) {
+            playShot(i, true);
+            return;
+          }
+        }
+        playingSequence = false;
+        activeCaptionEl.textContent = '✓ Timeline playback finished.';
+      }
+
+      videoEl.addEventListener('timeupdate', () => {
+        if (activeIndex < 0 || activeIndex >= shots.length) return;
+        const s = shots[activeIndex];
+        const tOut = Number(s.trim_end) || 0;
+        const tIn = Math.max(0, Number(s.trim_start) || 0);
+        if (tOut > tIn && videoEl.currentTime >= tOut) {
+          if (playingSequence) {
+            playNextCompleted(activeIndex + 1);
+          } else {
+            videoEl.pause();
+          }
+        }
+      });
+
+      videoEl.addEventListener('ended', () => {
+        if (playingSequence) {
+          playNextCompleted(activeIndex + 1);
+        }
+      });
+
+      function renderTrack() {
+        recomputeTimecodes();
+        trackEl.innerHTML = '';
+        if (shots.length === 0) {
+          trackEl.innerHTML = '<div style="margin:auto;color:var(--muted);font-size:13px;">No takes in this timeline yet.</div>';
+          return;
+        }
+        shots.forEach((s, idx) => {
+          const card = document.createElement('div');
+          card.className = 'shot-card' + (idx === activeIndex ? ' active' : '') + (!s.included ? ' excluded' : '');
+
+          const thumb = document.createElement('div');
+          thumb.className = 'shot-thumb';
+          thumb.onclick = () => playShot(idx, false);
+          if (s.thumbnail_url) {
+            const img = document.createElement('img');
+            img.src = s.thumbnail_url;
+            img.alt = s.label || ('Shot ' + (idx + 1));
+            thumb.appendChild(img);
+          } else {
+            const ph = document.createElement('div');
+            ph.style.cssText = 'font-size:12px;color:var(--muted);text-align:center;padding:8px;';
+            ph.textContent = s.status === 'completed' ? '▶ Click to Preview' : ('⚡ ' + (s.stage || s.status));
+            thumb.appendChild(ph);
+          }
+
+          const numBadge = document.createElement('span');
+          numBadge.className = 'shot-badge';
+          numBadge.textContent = '#' + (idx + 1);
+          thumb.appendChild(numBadge);
+
+          const durBadge = document.createElement('span');
+          durBadge.className = 'shot-dur';
+          durBadge.textContent = s.duration_sec ? s.duration_sec.toFixed(1) + 's' : ((s.progress || 0) + '%');
+          thumb.appendChild(durBadge);
+
+          const body = document.createElement('div');
+          body.className = 'shot-body';
+
+          const titleEl = document.createElement('div');
+          titleEl.className = 'shot-title';
+          titleEl.title = s.label || s.take_id;
+          titleEl.textContent = s.label || s.take_id;
+          body.appendChild(titleEl);
+
+          const tcEl = document.createElement('div');
+          tcEl.className = 'shot-tc';
+          if (s.status === 'generating' || s.status === 'pending') {
+            const etaPart = s.eta_seconds ? (' · ~' + fmtShort(s.eta_seconds) + ' left') : '';
+            tcEl.textContent = (s.stage || s.status) + ' · ' + (s.progress || 0) + '%' + etaPart;
+          } else {
+            tcEl.textContent = fmtTime(s.start_sec) + ' → ' + fmtTime(s.end_sec);
+          }
+          body.appendChild(tcEl);
+
+          if (s.status === 'generating' || s.status === 'pending') {
+            const barBg = document.createElement('div');
+            barBg.className = 'mini-bar-bg';
+            const barFill = document.createElement('div');
+            barFill.className = 'mini-bar-fill';
+            barFill.style.width = Math.max(0, Math.min(100, s.progress || 0)) + '%';
+            barBg.appendChild(barFill);
+            body.appendChild(barBg);
+          }
+
+          const trimRow = document.createElement('div');
+          trimRow.className = 'trim-row';
+          trimRow.innerHTML =
+            '<span>In</span><input type="number" min="0" step="0.1" value="' + (s.trim_start || 0) + '" class="t-in" />' +
+            '<span>Out</span><input type="number" min="0" step="0.1" value="' + (s.trim_end || 0) + '" class="t-out" />';
+          const inEl = trimRow.querySelector('.t-in');
+          const outEl = trimRow.querySelector('.t-out');
+          inEl.onchange = () => { s.trim_start = parseFloat(inEl.value) || 0; recomputeTimecodes(); };
+          outEl.onchange = () => { s.trim_end = parseFloat(outEl.value) || 0; recomputeTimecodes(); };
+          body.appendChild(trimRow);
+
+          const actions = document.createElement('div');
+          actions.className = 'shot-actions';
+
+          const incBox = document.createElement('input');
+          incBox.type = 'checkbox';
+          incBox.checked = Boolean(s.included);
+          incBox.title = 'Include in playback & stitch';
+          incBox.onchange = () => { s.included = incBox.checked; renderTrack(); };
+
+          const leftBtn = document.createElement('button');
+          leftBtn.type = 'button';
+          leftBtn.textContent = '←';
+          leftBtn.disabled = idx === 0;
+          leftBtn.onclick = () => {
+            if (idx > 0) {
+              const tmp = shots[idx - 1];
+              shots[idx - 1] = shots[idx];
+              shots[idx] = tmp;
+              renderTrack();
+            }
+          };
+
+          const rightBtn = document.createElement('button');
+          rightBtn.type = 'button';
+          rightBtn.textContent = '→';
+          rightBtn.disabled = idx === shots.length - 1;
+          rightBtn.onclick = () => {
+            if (idx < shots.length - 1) {
+              const tmp = shots[idx + 1];
+              shots[idx + 1] = shots[idx];
+              shots[idx] = tmp;
+              renderTrack();
+            }
+          };
+
+          const playBtn = document.createElement('button');
+          playBtn.type = 'button';
+          playBtn.textContent = '▶';
+          playBtn.disabled = !(s.status === 'completed' && s.image);
+          playBtn.onclick = () => playShot(idx, false);
+
+          actions.appendChild(incBox);
+          actions.appendChild(leftBtn);
+          actions.appendChild(rightBtn);
+          actions.appendChild(playBtn);
+          body.appendChild(actions);
+
+          card.appendChild(thumb);
+          card.appendChild(body);
+          trackEl.appendChild(card);
+        });
+      }
+
+      document.getElementById('playAllBtn').addEventListener('click', () => {
+        playNextCompleted(0);
+      });
+      document.getElementById('stopSeqBtn').addEventListener('click', () => {
+        playingSequence = false;
+        videoEl.pause();
+      });
+      document.getElementById('stitchTransition').addEventListener('change', () => {
+        recomputeTimecodes();
+      });
+
+      document.getElementById('continueBtn').addEventListener('click', async () => {
+        const prompt = document.getElementById('continuePrompt').value.trim();
+        if (!prompt) {
+          continueStatusEl.style.display = 'block';
+          continueStatusEl.textContent = 'Enter a prompt describing what happens next.';
+          return;
+        }
+        const lastCompleted = [...shots].reverse().find((s) => s.status === 'completed' && s.image);
+        if (!lastCompleted) {
+          continueStatusEl.style.display = 'block';
+          continueStatusEl.textContent = 'No completed shot found on the timeline to continue from.';
+          return;
+        }
+        const btn = document.getElementById('continueBtn');
+        btn.disabled = true;
+        continueStatusEl.style.display = 'block';
+        continueStatusEl.textContent = 'Extracting final frame & audio tail from "' + lastCompleted.label + '"...';
+        try {
+          const contRes = await fetch(BASE_URL + '/takes/' + encodeURIComponent(lastCompleted.take_id) + '/continuation', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ tail_audio_sec: 0.25 })
+          });
+          const contData = await contRes.json();
+          if (!contRes.ok) throw new Error(contData.error || 'Failed to extract continuation state');
+
+          const durSec = Number(document.getElementById('continueDuration').value) || 10;
+          const nextNum = shots.length + 1;
+          const genRes = await fetch(BASE_URL + '/takes', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              label: 'Shot ' + nextNum + ' (Continuation)',
+              prompt,
+              action: 'Generate',
+              model_id: 'minimax-h3-pi-2step-dwd-int8.safetensors',
+              duration_sec: durSec,
+              steps: 2,
+              continuation: true,
+              first_frame: contData.frame_asset_id,
+              reference_audio_tail: contData.audio_tail_asset_id || undefined
+            })
+          });
+          const genData = await genRes.json();
+          if (!genRes.ok) throw new Error(genData.error || 'Failed to queue continuation take');
+
+          shots.push({
+            index: shots.length,
+            take_id: genData.id,
+            label: genData.label || ('Shot ' + nextNum),
+            prompt,
+            status: genData.status || 'pending',
+            image: null,
+            asset_url: null,
+            thumbnail_url: contData.frame_url || null,
+            duration_sec: null,
+            start_sec: 0,
+            end_sec: 0,
+            width: null,
+            height: null,
+            has_audio: true,
+            progress: 0,
+            step: 0,
+            total_steps: 2,
+            stage: 'Queued',
+            elapsed_seconds: 0,
+            eta_seconds: null,
+            created_at: Math.floor(Date.now() / 1000),
+            included: true,
+            trim_start: 0,
+            trim_end: 0
+          });
+          document.getElementById('continuePrompt').value = '';
+          continueStatusEl.textContent = '✓ Queued continuation Shot ' + nextNum + ' (' + genData.id + '). Tracking live progress...';
+          renderTrack();
+        } catch (err) {
+          continueStatusEl.textContent = '✕ ' + err.message;
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      document.getElementById('stitchBtn').addEventListener('click', async () => {
+        const chosen = shots.filter((s) => s.included && s.status === 'completed' && s.image);
+        if (chosen.length === 0) {
+          stitchStatusEl.textContent = 'Include at least 1 completed shot to stitch.';
+          return;
+        }
+        const label = document.getElementById('stitchLabel').value.trim() || 'Stitched Master Cut';
+        const transition = document.getElementById('stitchTransition').value;
+        stitchStatusEl.textContent = 'Stitching ' + chosen.length + ' shot(s) via FFmpeg (' + transition + ')...';
+        try {
+          const clips = chosen.map((s) => ({
+            take_id: s.take_id,
+            trim_start: s.trim_start > 0 ? s.trim_start : undefined,
+            trim_end: s.trim_end > (s.trim_start || 0) ? s.trim_end : undefined
+          }));
+          const res = await fetch(BASE_URL + '/takes/stitch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              take_ids: chosen.map((s) => s.take_id),
+              clips,
+              label,
+              transition,
+              crossfade_duration_sec: transition === 'crossfade' ? CROSSFADE_SEC : 0
+            })
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Stitching failed');
+
+          const assetName = data.take.image;
+          const dlUrl = BASE_URL + '/assets/' + encodeURIComponent(assetName) + '?download=1';
+          masterDownloadLink.href = dlUrl;
+          masterDownloadLink.download = assetName;
+          masterDownloadLink.style.display = 'inline-flex';
+          stitchStatusEl.innerHTML = '✓ Stitched master ready: <strong>' + assetName + '</strong>';
+          playingSequence = false;
+          const src = await resolvePlayableSrc(assetName);
+          videoEl.src = src;
+          videoEl.play().catch(() => {});
+          activeCaptionEl.textContent = 'Playing Stitched Master: ' + data.take.label;
+        } catch (err) {
+          stitchStatusEl.textContent = '✕ Stitch error: ' + err.message;
+        }
+      });
+
+      // Live poll any generating/pending shots on the timeline every 2.5s
+      setInterval(async () => {
+        const activeShots = shots.filter((s) => s.status === 'generating' || s.status === 'pending');
+        if (activeShots.length === 0) return;
+        let changed = false;
+        for (const s of activeShots) {
+          try {
+            const res = await fetch(BASE_URL + '/takes/' + encodeURIComponent(s.take_id));
+            if (!res.ok) continue;
+            const t = await res.json();
+            if (!t || !t.status) continue;
+            s.status = t.status;
+            s.progress = typeof t.progress === 'number' ? t.progress : s.progress;
+            s.stage = t.stage || s.stage;
+            s.step = t.step;
+            s.total_steps = t.total_steps;
+            s.elapsed_seconds = t.elapsed_seconds || 0;
+            s.eta_seconds = t.eta_seconds;
+            if (t.status === 'completed' && t.image) {
+              s.image = t.image;
+              s.asset_url = BASE_URL + '/assets/' + encodeURIComponent(t.image);
+              s.included = true;
+            }
+            changed = true;
+          } catch (_e) {}
+        }
+        if (changed) renderTrack();
+      }, 2500);
+
+      renderTrack();
+    })();
   </script>
 </body>
 </html>`;

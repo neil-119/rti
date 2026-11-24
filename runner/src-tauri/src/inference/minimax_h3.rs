@@ -400,6 +400,7 @@ impl MiniMaxH3Pipeline {
             duration_seconds: 5.0,
             format: "video/mp4".to_string(),
             prompt: req.prompt.clone(),
+            latent_tail_filename: None,
         })
     }
 
@@ -517,24 +518,27 @@ impl MiniMaxH3Pipeline {
             u64::from_le_bytes(digest[0..8].try_into().unwrap_or([0x42; 8]))
         };
 
-        // Attempt execution via RTI MiniMax H3 Real Neural Inference Engine on CUDA
-        let models_candidates = [
-            crate::model_store::ModelStore::default_dir().join("minimax-h3"),
-            std::path::PathBuf::from(r"c:\repos\rti\models\minimax-h3"),
-            output_dir.join("models").join("minimax-h3"),
-            self.manifest.directory.join("models").join("minimax-h3"),
-            self.manifest.directory.clone(),
-        ];
-        let found_models_dir = models_candidates.iter().find(|d| {
-            (d.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors").exists()
-                || d.join("minimax_h3_ref2va_pruned_int8_convrot.safetensors").exists())
-                && d.join("minimax_h3_video_vae_int8_convrot.safetensors").exists()
-                && d.join("qwen3vl_32b_minimax_h3_int8_convrot.safetensors").exists()
-        });
+        let requested_model = req
+            .model_id
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let use_pi_4step_dwd = requested_model.contains("pi-4step-dwd")
+            || requested_model.contains("4step_dwd")
+            || requested_model.contains("4step-dwd");
+        let use_pi_dwd = use_pi_4step_dwd
+            || requested_model.contains("pi-2step-dwd")
+            || requested_model.contains("pi_h3")
+            || requested_model.contains("pi-h3")
+            || requested_model.contains("dwd");
 
-        // Resolve and authorize optional first_frame, reference_frames, reference_audio, and audio tail
+        // Resolve and authorize optional first_frame, last_frame, reference_frames, reference_audio, and audio tail
         let resolved_first_frame = req
             .first_frame
+            .as_deref()
+            .and_then(|s| crate::inference::resolve_authorized_media_path(s, output_dir).ok());
+        let resolved_last_frame = req
+            .last_frame
             .as_deref()
             .and_then(|s| crate::inference::resolve_authorized_media_path(s, output_dir).ok());
         let resolved_ref_images =
@@ -547,14 +551,99 @@ impl MiniMaxH3Pipeline {
             .reference_audio_tail
             .as_deref()
             .and_then(|s| crate::inference::resolve_authorized_media_path(s, output_dir).ok());
+        let resolved_latent_tail = req
+            .latent_tail_path
+            .as_deref()
+            .and_then(|s| crate::inference::resolve_authorized_media_path(s, output_dir).ok());
+        let resolved_sink_frame = req
+            .sink_frame_path
+            .as_deref()
+            .and_then(|s| crate::inference::resolve_authorized_media_path(s, output_dir).ok());
+        let resolved_mid_anchors =
+            crate::inference::resolve_authorized_media_list(&req.mid_anchor_paths, output_dir);
+
+        let is_st = |p: &std::path::Path| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.eq_ignore_ascii_case("safetensors"))
+                .unwrap_or(false)
+        };
+        let needs_video_vae_encoder = (resolved_first_frame.is_some() && resolved_latent_tail.is_none())
+            || resolved_last_frame.is_some()
+            || !resolved_ref_images.is_empty()
+            || resolved_sink_frame.as_deref().map(|p| !is_st(p)).unwrap_or(false)
+            || resolved_mid_anchors.iter().any(|p| !is_st(p));
+
+        // Attempt execution via RTI MiniMax H3 Real Neural Inference Engine on CUDA
+        let models_candidates = [
+            crate::model_store::ModelStore::default_dir().join("minimax-h3"),
+            std::path::PathBuf::from(r"c:\repos\rti\models\minimax-h3"),
+            output_dir.join("models").join("minimax-h3"),
+            self.manifest.directory.join("models").join("minimax-h3"),
+            self.manifest.directory.clone(),
+        ];
+        let found_models_dir = models_candidates.iter().find(|d| {
+            let has_dit = if use_pi_dwd {
+                d.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors").exists()
+                    || d.join("minimax_h3_fl2va_pruned_bf16.safetensors").exists()
+            } else {
+                d.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors").exists()
+                    || d.join("minimax_h3_ref2va_pruned_int8_convrot.safetensors").exists()
+            };
+            let has_qwen = d.join("qwen3vl_32b_minimax_h3_int8_convrot.safetensors").exists();
+            let has_vae = if use_pi_dwd && !needs_video_vae_encoder {
+                true // DWD T2VA skips the 36-layer Video VAE completely!
+            } else {
+                d.join("minimax_h3_video_vae_int8_convrot.safetensors").exists()
+            };
+            has_dit && has_qwen && has_vae
+        });
 
         if let Some(m_dir) = found_models_dir {
-            let engine_steps = req.steps.unwrap_or(20).clamp(4, 50);
+            let dwd_adapter_path = if use_pi_dwd {
+                let adapter_filename = if use_pi_4step_dwd {
+                    "pi_h3_4step_dwd_adapter_int8_convrot.safetensors"
+                } else {
+                    "pi_h3_2step_dwd_adapter_int8_convrot.safetensors"
+                };
+                let candidate = m_dir.join(adapter_filename);
+                if !candidate.is_file() {
+                    return Err(InferenceError::Config(format!(
+                        "Requested pi-H3 {}-step DWD model, but adapter safetensors was not found at {:?}. Download {} from Lakonik/pi-H3.",
+                        if use_pi_4step_dwd { 4 } else { 2 },
+                        candidate,
+                        adapter_filename
+                    )));
+                }
+                crate::model_store::ModelStore::validate_safetensors_extension(&candidate)?;
+                Some(candidate)
+            } else {
+                None
+            };
+
+            let engine_steps = if use_pi_4step_dwd {
+                req.steps.unwrap_or(4).clamp(1, 4)
+            } else if use_pi_dwd {
+                req.steps.unwrap_or(2).clamp(1, 4)
+            } else {
+                req.steps.unwrap_or(20).clamp(4, 50)
+            };
             let target_duration = req.duration.unwrap_or(5.0);
             let enable_audio = req.audio.unwrap_or(true);
             let target_w = req.width.unwrap_or(960).clamp(192, 1920);
             let target_h = req.height.unwrap_or(544).clamp(192, 1920);
             let cb_ref = req.progress_callback.as_ref().map(|f| &**f as &dyn Fn(crate::inference::ProgressUpdate));
+
+            let should_emit_tail = req.emit_latent_tail.unwrap_or(use_pi_dwd);
+            let latent_tail_filename = if should_emit_tail {
+                let stem = filename.trim_end_matches(".mp4");
+                Some(format!("latent_tail_{}.safetensors", stem))
+            } else {
+                None
+            };
+            let latent_tail_out_path = latent_tail_filename
+                .as_ref()
+                .map(|name| output_dir.join(name));
 
             match crate::inference::minimax_pipeline::generate_minimax_h3_video_with_options(
                 &req.prompt,
@@ -573,23 +662,53 @@ impl MiniMaxH3Pipeline {
                     reference_audio_tail_path: resolved_ref_audio_tail.as_deref(),
                     reference_image_paths: Some(&resolved_ref_images),
                     first_frame_path: resolved_first_frame.as_deref(),
+                    last_frame_path: resolved_last_frame.as_deref(),
+                    dwd_adapter_path: dwd_adapter_path.as_deref(),
                     seed: req.seed,
                     continuation: req.continuation,
                     enable_scene_cuts: req.enable_scene_cuts.unwrap_or(false),
                     camera_movement: req.camera_movement.as_deref(),
+                    context_noise_sigma: req.context_noise_sigma,
+                    latent_tail_path: resolved_latent_tail.as_deref(),
+                    latent_tail_frames: req.latent_tail_frames,
+                    emit_latent_tail_path: latent_tail_out_path.as_deref(),
+                    sink_frame_path: resolved_sink_frame.as_deref(),
+                    mid_anchor_paths: if resolved_mid_anchors.is_empty() {
+                        None
+                    } else {
+                        Some(&resolved_mid_anchors)
+                    },
+                    hierakv_shallow_blocks: req.hierakv_shallow_blocks,
+                    window_prompts: if req.window_prompts.is_empty() {
+                        None
+                    } else {
+                        Some(&req.window_prompts)
+                    },
+                    window_overlap_sec: req.window_overlap_sec,
                 },
             ) {
                 Ok(_) if output_path.exists() => {
                     let measured_duration = crate::inference::probe_media_duration_secs(&output_path)
                         .unwrap_or(target_duration);
+                    let emitted_tail = latent_tail_out_path
+                        .as_ref()
+                        .filter(|p| p.is_file())
+                        .and(latent_tail_filename);
                     return Ok(GenerationResult {
-                        model_id: "minimax-h3".to_string(),
+                        model_id: if use_pi_4step_dwd {
+                            "minimax-h3-pi-4step-dwd-int8.safetensors".to_string()
+                        } else if use_pi_dwd {
+                            "minimax-h3-pi-2step-dwd-int8.safetensors".to_string()
+                        } else {
+                            "minimax-h3".to_string()
+                        },
                         asset_filename: filename,
                         width: target_w,
                         height: target_h,
                         duration_seconds: measured_duration,
                         format: "video/mp4".to_string(),
                         prompt: req.prompt.clone(),
+                        latent_tail_filename: emitted_tail,
                     });
                 }
                 Err(e) => {
@@ -598,6 +717,11 @@ impl MiniMaxH3Pipeline {
                 }
                 _ => {}
             }
+        } else if use_pi_dwd {
+            return Err(InferenceError::Config(format!(
+                "Requested pi-H3 {}-step DWD model, but required base MiniMax-H3 FL2VA + Qwen3-VL .safetensors files were not found.",
+                if use_pi_4step_dwd { 4 } else { 2 }
+            )));
         }
 
         // Initialize temporally-coherent structured latent tensor [T, 24, lat_h, lat_w]
@@ -1006,6 +1130,7 @@ impl MiniMaxH3Pipeline {
                 duration_seconds: duration,
                 format: "video/mp4".to_string(),
                 prompt: req.prompt.clone(),
+                latent_tail_filename: None,
             }),
             Ok(out) => Err(InferenceError::Io(std::io::Error::new(
                 std::io::ErrorKind::Other,

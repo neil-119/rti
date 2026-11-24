@@ -35,6 +35,7 @@ export interface TakeRecord {
   action: string;
   status: string;
   image: string | null;
+  latent_tail_asset_id: string | null;
   progress: number;
   step: number | null;
   total_steps: number | null;
@@ -42,6 +43,7 @@ export interface TakeRecord {
   total_chunks: number | null;
   stage: string | null;
   eta_seconds: number | null;
+  elapsed_seconds: number;
   created_at: number;
   updated_at: number;
 }
@@ -85,6 +87,75 @@ export interface MembershipRecord {
   firebase_uid: string;
   role: string;
   tenant_name: string;
+}
+
+export type AudioPolicyMode = 'default' | 'diegetic_only';
+
+export interface ContinuityProfileRecord {
+  id: string;
+  tenant_id: string;
+  name: string;
+  character_bible: string;
+  set_bible: string;
+  audio_policy: AudioPolicyMode;
+  forbidden_terms: string[];
+  reference_image_paths: string[];
+  voice_ref_audio: string | null;
+  default_seed: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function escapeRegexLiteral(term: string): string {
+  return term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Validates a take prompt against a Continuity Profile's forbidden_terms list
+ * (word-boundary, case-insensitive matching so e.g. banning "cockpit" or "pilot"
+ * prevents character/set drift).
+ */
+export function validatePromptAgainstProfile(
+  prompt: string,
+  profile: ContinuityProfileRecord
+): { valid: boolean; violations: string[]; reason?: string } {
+  const violations: string[] = [];
+  for (const rawTerm of profile.forbidden_terms) {
+    const term = rawTerm.trim();
+    if (!term) continue;
+    const regex = new RegExp(`(?<![a-z0-9])${escapeRegexLiteral(term)}(?![a-z0-9])`, 'i');
+    if (regex.test(prompt)) {
+      violations.push(term);
+    }
+  }
+  if (violations.length > 0) {
+    return {
+      valid: false,
+      violations,
+      reason: `Continuity Profile '${profile.id}' rejected prompt due to forbidden term(s): ${violations
+        .map((v) => `'${v}'`)
+        .join(', ')}`
+    };
+  }
+  return { valid: true, violations: [] };
+}
+
+/**
+ * Enforces diegetic-only audio when a Continuity Profile sets `audio_policy = 'diegetic_only'`,
+ * using MiniMax-H3's official `non_diegetic_music: N/A` syntax (from `VIDEO_PROMPT_WRITING_GUIDE_base_en.md`)
+ * so individual video takes never invent colliding background music.
+ */
+export function applyProfileAudioPolicy(prompt: string, profile: ContinuityProfileRecord): string {
+  if (profile.audio_policy !== 'diegetic_only') {
+    return prompt;
+  }
+  if (/^\s*non_diegetic_music\s*:\s*N\/A\s*$/im.test(prompt)) {
+    return prompt;
+  }
+  if (/^\s*non_diegetic_music\s*:.*$/im.test(prompt)) {
+    return prompt.replace(/^\s*non_diegetic_music\s*:.*$/im, 'non_diegetic_music: N/A');
+  }
+  return `${prompt.trim()}\n\nnon_diegetic_music: N/A`;
 }
 
 const PROHIBITED_WEIGHT_EXTENSIONS = ['.ckpt', '.pt', '.bin', '.pth', '.pickle', '.pkl'];
@@ -177,6 +248,7 @@ export class RtiDatabase {
         action TEXT NOT NULL DEFAULT 'Generate',
         status TEXT NOT NULL DEFAULT 'pending',
         image TEXT,
+        latent_tail_asset_id TEXT,
         progress INTEGER NOT NULL DEFAULT 0,
         step INTEGER,
         total_steps INTEGER,
@@ -231,7 +303,28 @@ export class RtiDatabase {
         payload_json TEXT NOT NULL DEFAULT '{}',
         created_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS continuity_profiles (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        character_bible TEXT NOT NULL DEFAULT '',
+        set_bible TEXT NOT NULL DEFAULT '',
+        audio_policy TEXT NOT NULL DEFAULT 'default',
+        forbidden_terms_json TEXT NOT NULL DEFAULT '[]',
+        reference_image_paths_json TEXT NOT NULL DEFAULT '[]',
+        voice_ref_audio TEXT,
+        default_seed INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
+
+    // Idempotent column migration for existing SQLite databases
+    const takeCols = this.db.prepare(`PRAGMA table_info(takes)`).all() as Array<{ name: string }>;
+    if (!takeCols.some((c) => c.name === 'latent_tail_asset_id')) {
+      this.db.exec(`ALTER TABLE takes ADD COLUMN latent_tail_asset_id TEXT`);
+    }
   }
 
   public nowEpochSeconds(): number {
@@ -551,6 +644,24 @@ export class RtiDatabase {
   }
 
   private mapTakeRow(row: Record<string, unknown>): TakeRecord {
+    const status = String(row.status);
+    const progress = Number(row.progress ?? 0);
+    const createdAt = Number(row.created_at);
+    const updatedAt = Number(row.updated_at);
+    const now = this.nowEpochSeconds();
+    const isTerminal = status === 'completed' || status === 'failed' || status === 'cancelled';
+    const elapsedSeconds = Math.max(0, (isTerminal ? updatedAt : now) - createdAt);
+
+    let etaSeconds: number | null = row.eta_seconds != null ? Number(row.eta_seconds) : null;
+    if (isTerminal) {
+      etaSeconds = status === 'completed' ? 0 : etaSeconds;
+    } else if (etaSeconds != null && etaSeconds > 0) {
+      const sinceUpdate = Math.max(0, now - updatedAt);
+      etaSeconds = Math.max(1, Math.round(etaSeconds - sinceUpdate));
+    } else if (status === 'generating' && progress >= 3 && progress < 100 && elapsedSeconds > 0) {
+      etaSeconds = Math.max(1, Math.round((elapsedSeconds * (100 - progress)) / progress));
+    }
+
     return {
       id: String(row.id),
       tenant_id: String(row.tenant_id),
@@ -559,17 +670,19 @@ export class RtiDatabase {
       label: String(row.label),
       prompt: String(row.prompt),
       action: String(row.action),
-      status: String(row.status),
+      status,
       image: row.image ? String(row.image) : null,
-      progress: Number(row.progress ?? 0),
+      latent_tail_asset_id: row.latent_tail_asset_id ? String(row.latent_tail_asset_id) : null,
+      progress,
       step: row.step != null ? Number(row.step) : null,
       total_steps: row.total_steps != null ? Number(row.total_steps) : null,
       chunk: row.chunk != null ? Number(row.chunk) : null,
       total_chunks: row.total_chunks != null ? Number(row.total_chunks) : null,
       stage: row.stage != null ? String(row.stage) : null,
-      eta_seconds: row.eta_seconds != null ? Number(row.eta_seconds) : null,
-      created_at: Number(row.created_at),
-      updated_at: Number(row.updated_at)
+      eta_seconds: etaSeconds,
+      elapsed_seconds: elapsedSeconds,
+      created_at: createdAt,
+      updated_at: updatedAt
     };
   }
 
@@ -688,6 +801,7 @@ export class RtiDatabase {
       action: string;
       status: string;
       image: string | null;
+      latent_tail_asset_id: string | null;
       progress: number;
       step: number | null;
       total_steps: number | null;
@@ -708,6 +822,7 @@ export class RtiDatabase {
              action = ?,
              status = ?,
              image = ?,
+             latent_tail_asset_id = ?,
              progress = ?,
              step = ?,
              total_steps = ?,
@@ -724,6 +839,7 @@ export class RtiDatabase {
         patch.action ?? existing.action,
         patch.status ?? existing.status,
         patch.image !== undefined ? patch.image : existing.image,
+        patch.latent_tail_asset_id !== undefined ? patch.latent_tail_asset_id : existing.latent_tail_asset_id,
         patch.progress ?? existing.progress,
         patch.step !== undefined ? patch.step : existing.step,
         patch.total_steps !== undefined ? patch.total_steps : existing.total_steps,
@@ -964,15 +1080,28 @@ export class RtiDatabase {
         this.db.prepare(`UPDATE jobs SET status = 'running', updated_at = ? WHERE id = ?`).run(now, jobId);
       }
       if (takeId) {
+        const clampedProgress =
+          typeof p.progress === 'number' ? Math.max(0, Math.min(99, Math.round(p.progress))) : undefined;
+        let computedEta: number | undefined =
+          typeof p.eta_seconds === 'number' && Number.isFinite(p.eta_seconds) && p.eta_seconds >= 0
+            ? Math.round(p.eta_seconds)
+            : undefined;
+        if (computedEta === undefined && clampedProgress !== undefined && clampedProgress >= 3 && clampedProgress < 100) {
+          const existingTake = this.getTake(takeId);
+          if (existingTake) {
+            const elapsed = Math.max(1, now - existingTake.created_at);
+            computedEta = Math.max(1, Math.round((elapsed * (100 - clampedProgress)) / clampedProgress));
+          }
+        }
         this.updateTake(takeId, {
           status: 'generating',
-          progress: typeof p.progress === 'number' ? Math.max(0, Math.min(99, Math.round(p.progress))) : undefined,
+          progress: clampedProgress,
           step: typeof p.step === 'number' ? p.step : undefined,
           total_steps: typeof p.total_steps === 'number' ? p.total_steps : undefined,
           chunk: typeof p.chunk === 'number' ? p.chunk : undefined,
           total_chunks: typeof p.total_chunks === 'number' ? p.total_chunks : undefined,
           stage: typeof p.stage === 'string' ? p.stage : undefined,
-          eta_seconds: typeof p.eta_seconds === 'number' ? p.eta_seconds : undefined
+          eta_seconds: computedEta
         });
       }
     } else if (params.kind === 'job_complete') {
@@ -981,9 +1110,14 @@ export class RtiDatabase {
       }
       if (takeId) {
         const assetId = typeof p.asset_id === 'string' ? p.asset_id : typeof p.image === 'string' ? p.image : null;
+        const latentTailId =
+          typeof p.latent_tail_asset_id === 'string' && p.latent_tail_asset_id.trim()
+            ? p.latent_tail_asset_id.trim()
+            : undefined;
         this.updateTake(takeId, {
           status: 'completed',
           image: assetId,
+          latent_tail_asset_id: latentTailId,
           progress: 100,
           stage: 'Complete',
           eta_seconds: 0
@@ -1022,5 +1156,135 @@ export class RtiDatabase {
       payload: JSON.parse(String(r.payload_json || '{}')),
       created_at: Number(r.created_at)
     }));
+  }
+
+  private mapProfileRow(r: Record<string, unknown>): ContinuityProfileRecord {
+    const rawPolicy = String(r.audio_policy || 'default');
+    const audio_policy: AudioPolicyMode = rawPolicy === 'diegetic_only' ? 'diegetic_only' : 'default';
+    return {
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      name: String(r.name),
+      character_bible: String(r.character_bible || ''),
+      set_bible: String(r.set_bible || ''),
+      audio_policy,
+      forbidden_terms: JSON.parse(String(r.forbidden_terms_json || '[]')),
+      reference_image_paths: JSON.parse(String(r.reference_image_paths_json || '[]')),
+      voice_ref_audio: r.voice_ref_audio ? String(r.voice_ref_audio) : null,
+      default_seed: typeof r.default_seed === 'number' ? r.default_seed : r.default_seed != null ? Number(r.default_seed) : null,
+      created_at: Number(r.created_at),
+      updated_at: Number(r.updated_at)
+    };
+  }
+
+  public upsertProfile(params: {
+    id: string;
+    tenant_id: string;
+    name?: string;
+    character_bible?: string;
+    set_bible?: string;
+    audio_policy?: AudioPolicyMode;
+    forbidden_terms?: string[];
+    reference_image_paths?: string[];
+    voice_ref_audio?: string | null;
+    default_seed?: number | null;
+  }): ContinuityProfileRecord {
+    const cleanId = params.id.trim().replace(/[^a-zA-Z0-9._-]/g, '-');
+    if (!cleanId) {
+      throw new Error('profile id is required');
+    }
+    const existing = this.getProfile(cleanId);
+    const now = this.nowEpochSeconds();
+    const name = params.name?.trim() || existing?.name || cleanId;
+    const character_bible = params.character_bible !== undefined ? params.character_bible : existing?.character_bible ?? '';
+    const set_bible = params.set_bible !== undefined ? params.set_bible : existing?.set_bible ?? '';
+    const audio_policy: AudioPolicyMode =
+      params.audio_policy === 'diegetic_only'
+        ? 'diegetic_only'
+        : params.audio_policy === 'default'
+          ? 'default'
+          : existing?.audio_policy ?? 'default';
+    const forbidden_terms =
+      params.forbidden_terms !== undefined
+        ? params.forbidden_terms.map((t) => String(t).trim()).filter(Boolean)
+        : existing?.forbidden_terms ?? [];
+    const reference_image_paths =
+      params.reference_image_paths !== undefined
+        ? params.reference_image_paths.map((p) => String(p).trim()).filter(Boolean)
+        : existing?.reference_image_paths ?? [];
+    const voice_ref_audio =
+      params.voice_ref_audio !== undefined ? params.voice_ref_audio : existing?.voice_ref_audio ?? null;
+    const default_seed =
+      params.default_seed !== undefined ? params.default_seed : existing?.default_seed ?? null;
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE continuity_profiles
+           SET name = ?, character_bible = ?, set_bible = ?, audio_policy = ?,
+               forbidden_terms_json = ?, reference_image_paths_json = ?,
+               voice_ref_audio = ?, default_seed = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          name,
+          character_bible,
+          set_bible,
+          audio_policy,
+          JSON.stringify(forbidden_terms),
+          JSON.stringify(reference_image_paths),
+          voice_ref_audio,
+          default_seed,
+          now,
+          cleanId
+        );
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO continuity_profiles
+           (id, tenant_id, name, character_bible, set_bible, audio_policy,
+            forbidden_terms_json, reference_image_paths_json, voice_ref_audio,
+            default_seed, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          cleanId,
+          params.tenant_id,
+          name,
+          character_bible,
+          set_bible,
+          audio_policy,
+          JSON.stringify(forbidden_terms),
+          JSON.stringify(reference_image_paths),
+          voice_ref_audio,
+          default_seed,
+          now,
+          now
+        );
+    }
+    return this.getProfile(cleanId)!;
+  }
+
+  public getProfile(id: string): ContinuityProfileRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM continuity_profiles WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapProfileRow(row) : null;
+  }
+
+  public listProfiles(tenantId?: string): ContinuityProfileRecord[] {
+    const rows = (
+      tenantId
+        ? this.db
+            .prepare(`SELECT * FROM continuity_profiles WHERE tenant_id = ? ORDER BY updated_at DESC`)
+            .all(tenantId)
+        : this.db.prepare(`SELECT * FROM continuity_profiles ORDER BY updated_at DESC`).all()
+    ) as Record<string, unknown>[];
+    return rows.map((r) => this.mapProfileRow(r));
+  }
+
+  public deleteProfile(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM continuity_profiles WHERE id = ?`).run(id);
+    return Number(res.changes ?? 0) > 0;
   }
 }
