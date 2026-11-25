@@ -37,6 +37,13 @@ impl SafeTensorsFile {
         Ok(view.shape().to_vec())
     }
 
+    /// Returns the native SafeTensors storage dtype of a tensor without decoding it.
+    pub fn tensor_dtype(&self, name: &str) -> CandleResult<safetensors::Dtype> {
+        let view = self.tensors.tensor(name)
+            .map_err(|e| candle_core::Error::Msg(format!("Tensor '{}' not found: {}", name, e)))?;
+        Ok(view.dtype())
+    }
+
     /// Returns all tensor names in the file
     pub fn tensor_names(&self) -> Vec<String> {
         self.tensors.names().into_iter().map(|s| s.to_string()).collect()

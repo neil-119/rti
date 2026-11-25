@@ -391,6 +391,7 @@ pub fn canonical_storage_model_id(model_id: &str) -> &str {
     match model_id {
         "minimax-h3-pi-2step-dwd" | "minimax-h3-pi-4step-dwd" => "minimax-h3",
         "ace-step-1.5-turbo" | "ace-step-1.5-turbo.safetensors" | "acestep-v15-turbo" => "ace-step-1.5",
+        m if m.starts_with("seedvr2") => "seedvr2",
         other => other,
     }
 }
@@ -930,6 +931,90 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         quants: ltx_quants,
     };
 
+    // SenseNova-U1.6-8B-MoT (sensenova/SenseNova-U1.6-8B-MoT-Native + LoRAs) - Pure-Rust Candle Image Gen & Editing
+    let sensenova_quants = vec![
+        ModelQuant {
+            quant_id: "sensenova_u16_int8_convrot".to_string(),
+            filename: "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors".to_string(),
+            huggingface_repo: "sensenova/SenseNova-U1.6-8B-MoT-Native".to_string(),
+            huggingface_path: "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors".to_string(),
+            download_url: "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-Native/resolve/main/SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors".to_string(),
+            precision: "INT8 ConvRot W8A8 (Recommended 18 GB Unified MoT)".to_string(),
+            size_gb: 18.87,
+            min_vram_gb: 20.0,
+            is_compatible: specs.gpu_vram_gb >= 20.0 || specs.ram_total_gb >= 32.0,
+            is_downloaded: check_model_downloaded("sensenova-u1.6-8b-mot", "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("sensenova-u1.6-8b-mot", "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("image".to_string()),
+        },
+        ModelQuant {
+            quant_id: "sensenova_u16_fp8_e4m3fn".to_string(),
+            filename: "SenseNova-U1.6-FP8-E4M3FN-W8A8.safetensors".to_string(),
+            huggingface_repo: "sensenova/SenseNova-U1.6-8B-MoT-Native".to_string(),
+            huggingface_path: "SenseNova-U1.6-FP8-E4M3FN-W8A8.safetensors".to_string(),
+            download_url: "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-Native/resolve/main/SenseNova-U1.6-FP8-E4M3FN-W8A8.safetensors".to_string(),
+            precision: "FP8 E4M3FN W8A8 (18.9 GB Unified MoT)".to_string(),
+            size_gb: 18.87,
+            min_vram_gb: 20.0,
+            is_compatible: specs.gpu_vram_gb >= 20.0 || specs.ram_total_gb >= 32.0,
+            is_downloaded: check_model_downloaded("sensenova-u1.6-8b-mot", "SenseNova-U1.6-FP8-E4M3FN-W8A8.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("sensenova-u1.6-8b-mot", "SenseNova-U1.6-FP8-E4M3FN-W8A8.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: None,
+        },
+        ModelQuant {
+            quant_id: "sensenova_u16_bf16".to_string(),
+            filename: "SenseNova-U1.6-BF16.safetensors".to_string(),
+            huggingface_repo: "sensenova/SenseNova-U1.6-8B-MoT-Native".to_string(),
+            huggingface_path: "SenseNova-U1.6-BF16.safetensors".to_string(),
+            download_url: "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-Native/resolve/main/SenseNova-U1.6-BF16.safetensors".to_string(),
+            precision: "BF16 Consolidated Full Precision (35.1 GB)".to_string(),
+            size_gb: 35.07,
+            min_vram_gb: 40.0,
+            is_compatible: specs.gpu_vram_gb >= 40.0,
+            is_downloaded: check_model_downloaded("sensenova-u1.6-8b-mot", "SenseNova-U1.6-BF16.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("sensenova-u1.6-8b-mot", "SenseNova-U1.6-BF16.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("quality".to_string()),
+        },
+        ModelQuant {
+            quant_id: "sensenova_u16_lora_4step".to_string(),
+            filename: "SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors".to_string(),
+            huggingface_repo: "sensenova/SenseNova-U1.6-8B-MoT-LoRAs".to_string(),
+            huggingface_path: "SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors".to_string(),
+            download_url: "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-LoRAs/resolve/main/SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors".to_string(),
+            precision: "BF16 4-Step Distilled Turbo LoRA (CFG=1.0, 12.5x faster)".to_string(),
+            size_gb: 1.76,
+            min_vram_gb: 2.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("sensenova-u1.6-8b-mot", "SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("sensenova-u1.6-8b-mot", "SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+        ModelQuant {
+            quant_id: "sensenova_u16_lora_8step".to_string(),
+            filename: "SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors".to_string(),
+            huggingface_repo: "sensenova/SenseNova-U1.6-8B-MoT-LoRAs".to_string(),
+            huggingface_path: "SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors".to_string(),
+            download_url: "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-LoRAs/resolve/main/SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors".to_string(),
+            precision: "BF16 8-Step Distilled High-Detail LoRA (CFG=1.0)".to_string(),
+            size_gb: 1.76,
+            min_vram_gb: 2.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("sensenova-u1.6-8b-mot", "SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("sensenova-u1.6-8b-mot", "SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+    ];
+
+    let sensenova_model = ModelDescriptor {
+        id: "sensenova-u1.6-8b-mot".to_string(),
+        name: "SenseNova-U1.6 8B MoT (Image Gen & Editing)".to_string(),
+        modality: "Image".to_string(),
+        author: "SenseTime SenseNova (Apache 2.0)".to_string(),
+        description: "Pure-Rust Candle VAE-free unified Mixture-of-Transformers (NEO-unify) for native text-to-image (up to 4K) and single/multi-reference image editing with 4-step/8-step distilled LoRAs. Zero Python, strictly .safetensors-only.".to_string(),
+        is_preferred: true,
+        quants: sensenova_quants,
+    };
+
     // Flux.1 Schnell Companion (Image)
     let flux_quants = vec![
         ModelQuant {
@@ -1098,6 +1183,118 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         quants: acestep_quants,
     };
 
+    // SeedVR2 One-Step Video & Image Restoration / Super-Resolution (Comfy-Org/SeedVR2, strictly .safetensors-only)
+    let seedvr2_quants = vec![
+        ModelQuant {
+            quant_id: "seedvr2_3b_int8_convrot".to_string(),
+            filename: "seedvr2_3b_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/SeedVR2".to_string(),
+            huggingface_path: "diffusion_models/seedvr2_3b_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/diffusion_models/seedvr2_3b_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot 3B NaDiT (Fast 1-Step Video/Image Upscaler)".to_string(),
+            size_gb: 3.46,
+            min_vram_gb: 8.0,
+            is_compatible: specs.gpu_vram_gb >= 8.0 || specs.ram_total_gb >= 16.0,
+            is_downloaded: check_model_downloaded("seedvr2", "seedvr2_3b_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("seedvr2", "seedvr2_3b_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("upscale".to_string()),
+        },
+        ModelQuant {
+            quant_id: "seedvr2_3b_fp8_e4m3fn".to_string(),
+            filename: "seedvr2_3b_fp8_e4m3fn.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/SeedVR2".to_string(),
+            huggingface_path: "diffusion_models/seedvr2_3b_fp8_e4m3fn.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/diffusion_models/seedvr2_3b_fp8_e4m3fn.safetensors".to_string(),
+            precision: "FP8 E4M3FN 3B NaDiT".to_string(),
+            size_gb: 3.39,
+            min_vram_gb: 8.0,
+            is_compatible: specs.gpu_vram_gb >= 8.0 || specs.ram_total_gb >= 16.0,
+            is_downloaded: check_model_downloaded("seedvr2", "seedvr2_3b_fp8_e4m3fn.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("seedvr2", "seedvr2_3b_fp8_e4m3fn.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: None,
+        },
+        ModelQuant {
+            quant_id: "seedvr2_3b_fp16".to_string(),
+            filename: "seedvr2_3b_fp16.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/SeedVR2".to_string(),
+            huggingface_path: "diffusion_models/seedvr2_3b_fp16.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/diffusion_models/seedvr2_3b_fp16.safetensors".to_string(),
+            precision: "FP16 3B NaDiT".to_string(),
+            size_gb: 6.78,
+            min_vram_gb: 12.0,
+            is_compatible: specs.gpu_vram_gb >= 12.0 || specs.ram_total_gb >= 24.0,
+            is_downloaded: check_model_downloaded("seedvr2", "seedvr2_3b_fp16.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("seedvr2", "seedvr2_3b_fp16.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: None,
+        },
+        ModelQuant {
+            quant_id: "seedvr2_7b_int8_convrot".to_string(),
+            filename: "seedvr2_7b_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/SeedVR2".to_string(),
+            huggingface_path: "diffusion_models/seedvr2_7b_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/diffusion_models/seedvr2_7b_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot 7B NaDiT (Studio Video/Image Upscaler)".to_string(),
+            size_gb: 8.33,
+            min_vram_gb: 16.0,
+            is_compatible: specs.gpu_vram_gb >= 16.0 || specs.ram_total_gb >= 32.0,
+            is_downloaded: check_model_downloaded("seedvr2", "seedvr2_7b_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("seedvr2", "seedvr2_7b_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("quality".to_string()),
+        },
+        ModelQuant {
+            quant_id: "seedvr2_7b_sharp_int8_convrot".to_string(),
+            filename: "seedvr2_7b_sharp_int8_convrot.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/SeedVR2".to_string(),
+            huggingface_path: "diffusion_models/seedvr2_7b_sharp_int8_convrot.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/diffusion_models/seedvr2_7b_sharp_int8_convrot.safetensors".to_string(),
+            precision: "INT8 ConvRot 7B Sharp NaDiT (Crisp Detail Restoration)".to_string(),
+            size_gb: 8.33,
+            min_vram_gb: 16.0,
+            is_compatible: specs.gpu_vram_gb >= 16.0 || specs.ram_total_gb >= 32.0,
+            is_downloaded: check_model_downloaded("seedvr2", "seedvr2_7b_sharp_int8_convrot.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("seedvr2", "seedvr2_7b_sharp_int8_convrot.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: None,
+        },
+        ModelQuant {
+            quant_id: "seedvr2_7b_fp16".to_string(),
+            filename: "seedvr2_7b_fp16.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/SeedVR2".to_string(),
+            huggingface_path: "diffusion_models/seedvr2_7b_fp16.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/diffusion_models/seedvr2_7b_fp16.safetensors".to_string(),
+            precision: "FP16 7B NaDiT".to_string(),
+            size_gb: 16.48,
+            min_vram_gb: 24.0,
+            is_compatible: specs.gpu_vram_gb >= 24.0,
+            is_downloaded: check_model_downloaded("seedvr2", "seedvr2_7b_fp16.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("seedvr2", "seedvr2_7b_fp16.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: None,
+        },
+        ModelQuant {
+            quant_id: "seedvr2_ema_vae_fp16".to_string(),
+            filename: "seedvr2_ema_vae_fp16.safetensors".to_string(),
+            huggingface_repo: "Comfy-Org/SeedVR2".to_string(),
+            huggingface_path: "vae/seedvr2_ema_vae_fp16.safetensors".to_string(),
+            download_url: "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/vae/seedvr2_ema_vae_fp16.safetensors".to_string(),
+            precision: "FP16 3D Causal EMA Video VAE (Required Companion)".to_string(),
+            size_gb: 0.50,
+            min_vram_gb: 2.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("seedvr2", "seedvr2_ema_vae_fp16.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("seedvr2", "seedvr2_ema_vae_fp16.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+    ];
+
+    let seedvr2_model = ModelDescriptor {
+        id: "seedvr2".to_string(),
+        name: "SeedVR2 Video & Image Super-Resolution (Video)".to_string(),
+        modality: "Video".to_string(),
+        author: "ByteDance-Seed / Comfy-Org".to_string(),
+        description: "Pure-Rust Candle 1-step diffusion video & image super-resolution and restoration (3B & 7B/7B-sharp NaDiT + 3D Causal EMA VAE + Wavelet/AdaIN color fix). Zero Python, strictly .safetensors-only.".to_string(),
+        is_preferred: true,
+        quants: seedvr2_quants,
+    };
+
     // Llama 3.1 Text Companion (Text)
     let llama_quants = vec![
         ModelQuant {
@@ -1144,7 +1341,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
 
     ModelCatalogResponse {
         specs: specs.clone(),
-        models: vec![pi_h3_model, pi_h3_4step_model, minimax_model, fastvideo_model, wan_model, ltx_model, flux_model, acestep_model, ming_tts_model, whisper_model, llama_model],
+        models: vec![pi_h3_model, pi_h3_4step_model, minimax_model, fastvideo_model, seedvr2_model, sensenova_model, wan_model, ltx_model, flux_model, acestep_model, ming_tts_model, whisper_model, llama_model],
         peer_runners,
         pool_summary,
     }
@@ -1438,6 +1635,39 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
             companion_files: companions,
             explanation,
         })
+    } else if lower_family.contains("sensenova") || lower_family == "image" {
+        let sn = catalog.models.iter().find(|m| m.id == "sensenova-u1.6-8b-mot")
+            .ok_or_else(|| "SenseNova-U1.6 model definition not found".to_string())?;
+
+        let proto = sn.quants.iter().find(|q| q.quant_id == "sensenova_u16_int8_convrot")
+            .cloned().unwrap_or_else(|| sn.quants[0].clone());
+
+        let quality = if specs.gpu_vram_gb >= 48.0 {
+            sn.quants.iter().find(|q| q.quant_id == "sensenova_u16_bf16")
+                .cloned().unwrap_or_else(|| proto.clone())
+        } else {
+            proto.clone()
+        };
+
+        let companions: Vec<ModelQuant> = sn
+            .quants
+            .iter()
+            .filter(|q| q.recommended_for.as_deref() == Some("companion"))
+            .cloned()
+            .collect();
+
+        let explanation = format!(
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected SenseNova-U1.6-8B-MoT ({:.2} GB) + 4-step & 8-step distilled .safetensors LoRAs for pure-Rust Candle text-to-image (up to 4K) and multi-reference image editing.",
+            specs.gpu_name, specs.gpu_vram_gb, quality.size_gb
+        );
+
+        Ok(AutoDownloadPlan {
+            family: "sensenova-u1.6-8b-mot".to_string(),
+            fast_prototyping_quant: proto,
+            studio_quality_quant: quality,
+            companion_files: companions,
+            explanation,
+        })
     } else if lower_family.contains("ace-step") || lower_family.contains("acestep") || lower_family == "music" {
         let ace = catalog.models.iter().find(|m| m.id == "ace-step-1.5")
             .ok_or_else(|| "ACE-Step 1.5 model definition not found".to_string())?;
@@ -1627,6 +1857,35 @@ mod tests {
         assert!(plan.companion_files.iter().any(|q| q.filename == "acestep_qwen3_embedding_0.6b.safetensors"));
         assert!(plan.companion_files.iter().any(|q| q.filename == "acestep_oobleck_vae.safetensors"));
         for q in std::iter::once(&plan.fast_prototyping_quant).chain(plan.companion_files.iter()) {
+            assert!(q.filename.ends_with(".safetensors"));
+            assert!(q.download_url.ends_with(".safetensors"));
+        }
+    }
+
+    #[test]
+    fn test_sensenova_u16_catalog_and_download_plan_strictly_safetensors() {
+        let temp_dir = std::env::temp_dir().join("rti_test_sensenova_catalog");
+        let specs_24 = mock_specs(24.0);
+        let plan_24 = get_auto_download_plan("sensenova-u1.6-8b-mot", &specs_24, &temp_dir).unwrap();
+        assert_eq!(plan_24.family, "sensenova-u1.6-8b-mot");
+        assert_eq!(
+            plan_24.fast_prototyping_quant.filename,
+            "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors"
+        );
+        assert_eq!(
+            plan_24.studio_quality_quant.filename,
+            "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors"
+        );
+        assert!(plan_24.companion_files.iter().any(|q| q.filename == "SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors"));
+        assert!(plan_24.companion_files.iter().any(|q| q.filename == "SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors"));
+
+        let specs_128 = mock_specs(128.0);
+        let plan_128 = get_auto_download_plan("sensenova", &specs_128, &temp_dir).unwrap();
+        assert_eq!(plan_128.studio_quality_quant.filename, "SenseNova-U1.6-BF16.safetensors");
+        for q in std::iter::once(&plan_128.fast_prototyping_quant)
+            .chain(std::iter::once(&plan_128.studio_quality_quant))
+            .chain(plan_128.companion_files.iter())
+        {
             assert!(q.filename.ends_with(".safetensors"));
             assert!(q.download_url.ends_with(".safetensors"));
         }

@@ -12,15 +12,11 @@ sample_output/
 *.safetensors
 rti_models/
 
-# Generated/uploaded runtime & test assets in server/static/assets
-server/static/assets/frame_*
-server/static/assets/tail_*
-server/static/assets/test_upload_*
-server/static/assets/stitched_*
-server/static/assets/latent_tail_*
-server/static/assets/minimax_h3_*
-server/static/assets/acestep_*
-server/static/assets/ming_tts_*
+# Generated/uploaded runtime, sample, and test assets
+server/static/assets/*
+!server/static/assets/.gitkeep
+archive/frontend/static/assets/*
+archive/frontend/public/assets/*
 
 # Environment files
 .env

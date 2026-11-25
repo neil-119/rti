@@ -115,7 +115,12 @@ pub async fn process_job(
     plane: &dyn ControlPlane,
     job: &crate::model::Job,
 ) -> Result<(), ControlError> {
-    if job.job_type == "take_generate" || job.job_type == "generate_take" {
+    if job.job_type == "take_generate"
+        || job.job_type == "generate_take"
+        || job.job_type == "image_generate"
+        || job.job_type == "generate_image"
+        || job.job_type == "edit_image"
+    {
         let take_id = job
             .payload
             .get("take_id")
@@ -219,6 +224,8 @@ pub async fn process_job(
             }
             m if m.starts_with("minimax-h3-fastvideo") || m.contains("fastvideo") => "minimax-h3-fastvideo",
             m if m.starts_with("ace-step") || m.contains("acestep") => "ace-step-1.5",
+            m if m.starts_with("seedvr2") || m.contains("seedvr2") => "seedvr2",
+            m if m.starts_with("sensenova") || m.contains("sensenova") => "sensenova-u1.6-8b-mot",
             m if m.starts_with("ming-3.0-tts") || m == "ming-tts" => "ming-3.0-tts-0.5b",
             m if m.starts_with("wan-2.1") => "wan-2.1",
             m if m.starts_with("ltx-video") => "ltx-video",
@@ -235,6 +242,10 @@ pub async fn process_job(
         } else {
             let filename = if store_model_id == "ace-step-1.5" {
                 "acestep_v15_turbo.safetensors"
+            } else if store_model_id == "seedvr2" {
+                "seedvr2_3b_int8_convrot.safetensors"
+            } else if store_model_id == "sensenova-u1.6-8b-mot" {
+                "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors"
             } else if store_model_id.contains("ming") || store_model_id.contains("tts") {
                 "model.safetensors"
             } else if safe_model_id.contains("ref2va") {
@@ -382,6 +393,112 @@ pub async fn process_job(
             Some(s) => resolve_enclave_asset(plane, &enclave_dir, s).await,
             None => None,
         };
+        let source_asset_path = match job
+            .payload
+            .get("source_asset_id")
+            .or_else(|| job.payload.get("source_image"))
+            .or_else(|| job.payload.get("source_asset"))
+            .or_else(|| job.payload.get("input_asset_id"))
+            .and_then(|v| v.as_str())
+        {
+            Some(s) => resolve_enclave_asset(plane, &enclave_dir, s).await,
+            None => None,
+        };
+        let sensenova_width = job
+            .payload
+            .get("width")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let sensenova_height = job
+            .payload
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let sensenova_aspect_ratio = job
+            .payload
+            .get("aspect_ratio")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let sensenova_pixel_budget = job
+            .payload
+            .get("pixel_budget")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(1024 * 1024);
+        let sensenova_steps = job
+            .payload
+            .get("steps")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let sensenova_cfg_scale = job
+            .payload
+            .get("cfg_scale")
+            .or_else(|| job.payload.get("guidance_scale"))
+            .and_then(|v| v.as_f64());
+        let sensenova_img_cfg_scale = job
+            .payload
+            .get("img_cfg_scale")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0);
+        let sensenova_cfg_norm = job
+            .payload
+            .get("cfg_norm")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let sensenova_timestep_shift = job
+            .payload
+            .get("timestep_shift")
+            .or_else(|| job.payload.get("shift"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(3.0);
+        let sensenova_fast_lora = job
+            .payload
+            .get("fast_lora")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let sensenova_lora_strength = job
+            .payload
+            .get("lora_strength")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0);
+        let seedvr2_upscale_factor = job
+            .payload
+            .get("upscale_factor")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(2.0);
+        let seedvr2_target_resolution = job
+            .payload
+            .get("target_resolution")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let seedvr2_color_fix = job
+            .payload
+            .get("color_fix")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let seedvr2_batch_size = job
+            .payload
+            .get("batch_size")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(5);
+        let seedvr2_aspect_ratio = job
+            .payload
+            .get("aspect_ratio")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let seedvr2_tile_size = job
+            .payload
+            .get("tile_size")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(768);
+        let seedvr2_tile_overlap = job
+            .payload
+            .get("tile_overlap")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(64);
         let last_frame = match job
             .payload
             .get("last_frame")
@@ -397,6 +514,7 @@ pub async fn process_job(
             .payload
             .get("references")
             .or_else(|| job.payload.get("reference_image_paths"))
+            .or_else(|| job.payload.get("reference_images"))
             .and_then(|v| v.as_array())
         {
             for item in arr.iter().take(16) {
@@ -835,8 +953,148 @@ pub async fn process_job(
                 None
             };
 
-            // Case 2: Music / Speech / Video Take
+            // Case 2: Music / Speech / Super-Resolution / Image / Video Take
             let video_res = match model_id_owned.as_str() {
+                m if m.starts_with("sensenova") || m.contains("sensenova") => {
+                    let models_root = crate::model_store::ModelStore::default_dir();
+                    match crate::inference::sensenova_pipeline::resolve_sensenova_local_paths(
+                        &model_id_owned,
+                        sensenova_fast_lora.as_deref(),
+                        &models_root,
+                    ) {
+                        Err(e) => Err(e),
+                        Ok((model_path, lora_path, default_steps, default_cfg)) => {
+                            let mut ref_paths: Vec<std::path::PathBuf> = Vec::new();
+                            for cand in source_asset_path
+                                .iter()
+                                .chain(req_clone.first_frame.iter())
+                                .chain(req_clone.reference_frames.iter())
+                            {
+                                let pb = std::path::PathBuf::from(cand);
+                                if pb.is_file() && !ref_paths.contains(&pb) {
+                                    ref_paths.push(pb);
+                                }
+                            }
+                            let out_filename = format!("sensenova_{}.png", uuid::Uuid::new_v4());
+                            let out_path = enclave_clone.join(&out_filename);
+                            let cfg = crate::inference::sensenova_pipeline::SenseNovaImageConfig {
+                                model_path,
+                                lora_path,
+                                lora_strength: sensenova_lora_strength,
+                                width: sensenova_width,
+                                height: sensenova_height,
+                                aspect_ratio: sensenova_aspect_ratio.clone(),
+                                pixel_budget: sensenova_pixel_budget,
+                                num_steps: sensenova_steps.unwrap_or(default_steps).max(1),
+                                cfg_scale: sensenova_cfg_scale.unwrap_or(default_cfg),
+                                img_cfg_scale: sensenova_img_cfg_scale,
+                                cfg_norm: crate::inference::sensenova_pipeline::SenseNovaCfgNorm::from_str_opt(
+                                    sensenova_cfg_norm.as_deref(),
+                                ),
+                                timestep_shift: sensenova_timestep_shift,
+                                cfg_interval: (0.0, 1.0),
+                                seed: req_clone.seed.unwrap_or(42),
+                            };
+                            let cb_opt = req_clone.progress_callback.clone();
+                            let pipeline = crate::inference::sensenova_pipeline::SenseNovaImagePipeline::new(cfg);
+                            pipeline
+                                .generate_or_edit(&req_clone.prompt, &ref_paths, &out_path, |frac, stage| {
+                                    if let Some(cb) = &cb_opt {
+                                        (cb.0)(crate::inference::ProgressUpdate {
+                                            progress: (frac * 100.0).clamp(0.0, 100.0) as u8,
+                                            step: None,
+                                            total_steps: None,
+                                            chunk: None,
+                                            total_chunks: None,
+                                            stage: Some(stage.to_string()),
+                                        });
+                                    }
+                                })
+                                .map(|res| crate::inference::GenerationResult {
+                                    model_id: model_id_owned.clone(),
+                                    asset_filename: out_filename,
+                                    width: res.width,
+                                    height: res.height,
+                                    duration_seconds: 0.0,
+                                    format: "png".to_string(),
+                                    prompt: req_clone.prompt.clone(),
+                                    latent_tail_filename: None,
+                                })
+                        }
+                    }
+                }
+                m if m.starts_with("seedvr2") || m.contains("seedvr2") => {
+                    let input_str = source_asset_path
+                        .clone()
+                        .or_else(|| req_clone.first_frame.clone())
+                        .ok_or_else(|| {
+                            crate::inference::InferenceError::Config(
+                                "SeedVR2 upscale requires source_asset_id (or first_frame_path) pointing to an input video or image.".to_string(),
+                            )
+                        });
+                    match input_str {
+                        Err(e) => Err(e),
+                        Ok(in_str) => {
+                            let in_path = std::path::PathBuf::from(&in_str);
+                            let in_ext = in_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("mp4")
+                                .to_ascii_lowercase();
+                            let out_is_video = matches!(in_ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi");
+                            let out_ext = if out_is_video { "mp4" } else { "png" };
+                            let out_filename = format!("seedvr2_{}.{}", uuid::Uuid::new_v4(), out_ext);
+                            let out_path = enclave_clone.join(&out_filename);
+
+                            let cfg = crate::inference::seedvr2_pipeline::SeedVR2Config {
+                                dit_filename: crate::inference::seedvr2_pipeline::resolve_seedvr2_dit_filename(&model_id_owned),
+                                vae_filename: "seedvr2_ema_vae_fp16.safetensors".to_string(),
+                                upscale_factor: seedvr2_upscale_factor,
+                                target_resolution: seedvr2_target_resolution,
+                                aspect_ratio: seedvr2_aspect_ratio.clone(),
+                                tile_size: seedvr2_tile_size,
+                                tile_overlap: seedvr2_tile_overlap,
+                                batch_size: seedvr2_batch_size,
+                                steps: req_clone.steps.unwrap_or(1).max(1),
+                                color_fix: crate::inference::seedvr2_pipeline::SeedVR2ColorFix::from_str_opt(
+                                    seedvr2_color_fix.as_deref(),
+                                ),
+                                seed: req_clone.seed.unwrap_or(42),
+                            };
+                            let cb_opt = req_clone.progress_callback.clone();
+                            match crate::inference::seedvr2_pipeline::SeedVR2Pipeline::new(cfg, false) {
+                                Ok(pipeline) => pipeline
+                                    .upscale_media(&in_path, &out_path, |frac, stage| {
+                                        if let Some(cb) = &cb_opt {
+                                            (cb.0)(crate::inference::ProgressUpdate {
+                                                progress: (frac * 100.0).clamp(0.0, 100.0) as u8,
+                                                step: None,
+                                                total_steps: None,
+                                                chunk: None,
+                                                total_chunks: None,
+                                                stage: Some(stage.to_string()),
+                                            });
+                                        }
+                                    })
+                                    .map(|res| crate::inference::GenerationResult {
+                                        model_id: model_id_owned.clone(),
+                                        asset_filename: out_filename,
+                                        width: res.width,
+                                        height: res.height,
+                                        duration_seconds: if res.is_video && res.fps > 0.0 {
+                                            res.num_frames as f64 / res.fps
+                                        } else {
+                                            0.0
+                                        },
+                                        format: out_ext.to_string(),
+                                        prompt: req_clone.prompt.clone(),
+                                        latent_tail_filename: None,
+                                    }),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                }
                 m if m.starts_with("ace-step") || m.contains("acestep") => {
                     let audio_req = crate::inference::AudioGenerationRequest {
                         prompt: req_clone.prompt.clone(),
@@ -1006,7 +1264,9 @@ pub async fn process_job(
                 && !model_id_owned.starts_with("ltx-video")
                 && !model_id_owned.contains("ming")
                 && !model_id_owned.contains("ace-step")
-                && !model_id_owned.contains("acestep");
+                && !model_id_owned.contains("acestep")
+                && !model_id_owned.contains("seedvr2")
+                && !model_id_owned.contains("sensenova");
             let minimax_native_conditioned = is_minimax_engine
                 && req_clone.reference_audio.is_some()
                 && req_clone.audio.unwrap_or(true);
@@ -1204,6 +1464,8 @@ pub async fn process_job(
         if plane.auto_unload_models() {
             crate::inference::minimax_pipeline::clear_resident_minimax_cache();
             crate::inference::acestep_pipeline::clear_resident_acestep_cache();
+            crate::inference::seedvr2_pipeline::clear_resident_seedvr2_cache();
+            crate::inference::sensenova_pipeline::clear_resident_sensenova_cache();
             println!(
                 "[Model Lifecycle] Auto-unload models enabled: Evicted model '{}' and freed VRAM/RAM allocations.",
                 model_id

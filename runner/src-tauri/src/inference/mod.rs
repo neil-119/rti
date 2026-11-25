@@ -14,6 +14,13 @@ pub mod minimax_pipeline;
 pub mod minimax_qwen;
 pub mod minimax_vae;
 pub mod safetensors_loader;
+#[cfg(feature = "cuda")]
+pub mod seedvr2_cuda;
+pub mod seedvr2_dit;
+pub mod seedvr2_pipeline;
+pub mod seedvr2_vae;
+pub mod sensenova_mot;
+pub mod sensenova_pipeline;
 pub mod wan2_1;
 pub mod wan_dit;
 pub mod wan_pipeline;
@@ -357,14 +364,39 @@ pub struct AudioGenerationResult {
     pub format: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ImageGenerationRequest {
     pub prompt: String,
+    #[serde(default)]
     pub negative_prompt: Option<String>,
+    #[serde(default)]
     pub width: Option<usize>,
+    #[serde(default)]
     pub height: Option<usize>,
+    #[serde(default)]
+    pub aspect_ratio: Option<String>,
+    #[serde(default)]
+    pub pixel_budget: Option<usize>,
+    #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(default)]
     pub steps: Option<usize>,
+    #[serde(default)]
+    pub cfg_scale: Option<f64>,
+    #[serde(default)]
+    pub img_cfg_scale: Option<f64>,
+    #[serde(default)]
+    pub cfg_norm: Option<String>,
+    #[serde(default)]
+    pub timestep_shift: Option<f64>,
+    #[serde(default)]
+    pub fast_lora: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub reference_images: Vec<String>,
+    #[serde(skip)]
+    pub progress_callback: Option<ProgressCallback>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

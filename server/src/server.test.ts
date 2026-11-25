@@ -1448,4 +1448,218 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
       }
     }
   });
+
+  it('MCP rti_upscale_take dispatches SeedVR2 .safetensors jobs and rejects non-safetensors weights', async () => {
+    // 1. Ensure rti_upscale_take is advertised in tools/list
+    const listRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 901, method: 'tools/list', params: {} })
+    });
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    assert.ok(listJson.result.tools.some((t) => t.name === 'rti_upscale_take'));
+
+    // 2. Reject forbidden .pth weight format
+    const badRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 902,
+        method: 'tools/call',
+        params: {
+          name: 'rti_upscale_take',
+          arguments: {
+            source_asset_id: 'sample_clip.mp4',
+            model_id: 'seedvr2_ema_3b.pth'
+          }
+        }
+      })
+    });
+    const badJson = (await badRes.json()) as { error?: { message: string }; result?: { isError?: boolean } };
+    assert.ok(badJson.error || badJson.result?.isError, 'Expected non-.safetensors SeedVR2 weight to be rejected');
+
+    // 3. Valid SeedVR2 .safetensors dispatch with 16:9 4K tiling parameters
+    const okRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 903,
+        method: 'tools/call',
+        params: {
+          name: 'rti_upscale_take',
+          arguments: {
+            source_asset_id: 'sample_clip.mp4',
+            model_id: 'seedvr2-3b-int8-convrot.safetensors',
+            upscale_factor: 2.0,
+            target_resolution: 2160,
+            aspect_ratio: '16:9',
+            tile_size: 768,
+            tile_overlap: 64,
+            color_fix: 'wavelet',
+            batch_size: 5,
+            steps: 1
+          }
+        }
+      })
+    });
+    assert.equal(okRes.status, 200);
+    const okJson = (await okRes.json()) as {
+      result?: { structuredContent?: { take?: { id: string }; job?: { payload?: Record<string, unknown> } } };
+    };
+    const payload = okJson.result?.structuredContent?.job?.payload;
+    assert.ok(okJson.result?.structuredContent?.take?.id);
+    assert.equal(payload?.source_asset_id, 'sample_clip.mp4');
+    assert.equal(payload?.upscale_factor, 2.0);
+    assert.equal(payload?.target_resolution, 2160);
+    assert.equal(payload?.aspect_ratio, '16:9');
+    assert.equal(payload?.tile_size, 768);
+    assert.equal(payload?.tile_overlap, 64);
+    assert.equal(payload?.color_fix, 'wavelet');
+    assert.equal(payload?.batch_size, 5);
+    assert.equal(payload?.steps, 1);
+  });
+
+  it('MCP rti_generate_image and rti_edit_image dispatch SenseNova-U1.6 .safetensors jobs and reject non-safetensors weights', async () => {
+    // 1. Verify rti_generate_image & rti_edit_image appear in tools/list and catalog lists SenseNova-U1.6
+    const listRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 910, method: 'tools/list', params: {} })
+    });
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    assert.ok(listJson.result.tools.some((t) => t.name === 'rti_generate_image'));
+    assert.ok(listJson.result.tools.some((t) => t.name === 'rti_edit_image'));
+
+    const catRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 911, method: 'tools/call', params: { name: 'rti_get_model_catalog', arguments: {} } })
+    });
+    assert.equal(catRes.status, 200);
+    const catJson = (await catRes.json()) as {
+      result: { structuredContent: { models: Array<{ model_id: string }> } };
+    };
+    assert.ok(
+      catJson.result.structuredContent.models.some((m) => m.model_id === 'sensenova-u1.6-int8-convrot.safetensors')
+    );
+
+    // 2. Reject forbidden .pt weight format
+    const badRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 912,
+        method: 'tools/call',
+        params: {
+          name: 'rti_generate_image',
+          arguments: {
+            prompt: 'A red apple on a table',
+            model_id: 'sensenova_u16.pt'
+          }
+        }
+      })
+    });
+    const badJson = (await badRes.json()) as { error?: { message: string }; result?: { isError?: boolean } };
+    assert.ok(badJson.error || badJson.result?.isError, 'Expected non-.safetensors SenseNova weight to be rejected');
+
+    // 3. Valid rti_generate_image with 4-step LoRA and 16:9 2K pixel budget
+    const genRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 913,
+        method: 'tools/call',
+        params: {
+          name: 'rti_generate_image',
+          arguments: {
+            prompt: 'Photorealistic astronaut helmet reflecting a golden black hole',
+            label: 'KF01 Orbital Helmet',
+            fast_lora: '4step',
+            aspect_ratio: '16:9',
+            pixel_budget: 2048 * 2048,
+            cfg_scale: 1.0,
+            timestep_shift: 3.0,
+            seed: 42
+          }
+        }
+      })
+    });
+    assert.equal(genRes.status, 200);
+    const genJson = (await genRes.json()) as {
+      result?: { structuredContent?: { take?: { id: string }; job?: { payload?: Record<string, unknown> } } };
+    };
+    const gp = genJson.result?.structuredContent?.job?.payload;
+    assert.ok(genJson.result?.structuredContent?.take?.id);
+    assert.equal(gp?.model_id, 'sensenova-u1.6-int8-convrot.safetensors');
+    assert.equal(gp?.fast_lora, '4step');
+    assert.equal(gp?.steps, 4);
+    assert.equal(gp?.aspect_ratio, '16:9');
+    assert.equal(gp?.pixel_budget, 2048 * 2048);
+    assert.equal(gp?.cfg_scale, 1.0);
+    assert.equal(gp?.enable_video, false);
+
+    // 4. Valid rti_edit_image with source_take_id + second reference image + 8-step LoRA
+    const completedImg = db.createCompletedTake({
+      tenant_id: 'default-tenant',
+      label: 'Base Portrait',
+      prompt: 'Portrait',
+      action: 'Generate Image',
+      image: 'sensenova_base_portrait.png'
+    });
+    const editRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 914,
+        method: 'tools/call',
+        params: {
+          name: 'rti_edit_image',
+          arguments: {
+            prompt: 'Place the astronaut from Image-1 inside the control room from Image-2',
+            source_take_id: completedImg.id,
+            reference_image_paths: ['control_room_ref.png'],
+            fast_lora: '8step',
+            img_cfg_scale: 1.5,
+            cfg_norm: 'channel'
+          }
+        }
+      })
+    });
+    assert.equal(editRes.status, 200);
+    const editJson = (await editRes.json()) as {
+      result?: { structuredContent?: { take?: { id: string }; job?: { payload?: Record<string, unknown> } } };
+    };
+    const ep = editJson.result?.structuredContent?.job?.payload;
+    assert.equal(ep?.source_asset_id, 'sensenova_base_portrait.png');
+    assert.deepEqual(ep?.reference_image_paths, ['sensenova_base_portrait.png', 'control_room_ref.png']);
+    assert.equal(ep?.fast_lora, '8step');
+    assert.equal(ep?.steps, 8);
+    assert.equal(ep?.img_cfg_scale, 1.5);
+    assert.equal(ep?.cfg_norm, 'channel');
+    assert.equal(ep?.enable_video, false);
+
+    // 5. Reject rti_edit_image when no input image is provided
+    const noRefRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 915,
+        method: 'tools/call',
+        params: {
+          name: 'rti_edit_image',
+          arguments: { prompt: 'Make the sky purple' }
+        }
+      })
+    });
+    const noRefJson = (await noRefRes.json()) as { error?: { message: string }; result?: { isError?: boolean } };
+    assert.ok(noRefJson.error || noRefJson.result?.isError, 'Expected rti_edit_image without reference image to fail');
+  });
 });

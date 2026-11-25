@@ -50,7 +50,12 @@ Query live capabilities via `rti_get_model_catalog` or resource `rti://catalog`.
 | `minimax-h3-fastvideo-8step.safetensors` | FastVideo FastH3 8-Step Distilled | INT8 Distilled | `fast-text-to-video-audio`, `rapid-prototyping` |
 | `wan-2.1-t2v-14b-fp8.safetensors` | Wan 2.1 14B Cinema | FP8 Scaled | `high-resolution-video`, `complex-motion` |
 | `ace-step-1.5-turbo.safetensors` *(default music)* | ACE-Step 1.5 Turbo Music Generator | BF16 Turbo DiT + Qwen3-0.6B + FP32 Oobleck VAE | `text-to-music` (10s–600s, 48 kHz stereo), `instrumental-score`, `vocal-song-synthesis`, `reference-timbre-conditioning` |
+| `seedvr2-3b-int8-convrot.safetensors` *(default upscaler)* | SeedVR2 3B Video & Image Super-Resolution (`Comfy-Org/SeedVR2`) | INT8 ConvRot 3B NaDiT + FP16 3D Causal EMA VAE | `video-super-resolution`, `image-super-resolution`, `1-step-diffusion-restoration`, `wavelet-color-fix` (pure Rust Candle, zero Python) |
+| `seedvr2-7b-int8-convrot.safetensors` / `seedvr2-7b-sharp-int8-convrot.safetensors` | SeedVR2 7B / 7B-Sharp Studio Super-Resolution | INT8 ConvRot 7B NaDiT + FP16 3D Causal EMA VAE | `high-fidelity-video-upscaling`, `crisp-detail-restoration`, `1-step-diffusion-restoration` |
 | `ming-3.0-tts-0.5b.safetensors` | Ming 3.0 TTS Voice Synth | FP16 | `zero-shot-voice-cloning`, `44.1khz-speech-synthesis` |
+| `sensenova-u1.6-int8-convrot.safetensors` *(default image gen/edit)* | SenseNova-U1.6 8B MoT (`NEO-unify`, Apache 2.0) | INT8 ConvRot W8A8 (18.9 GB) + 4-step / 8-step LoRAs | `text-to-image` (up to 4K), `image-editing`, `multi-reference-editing`, `4-step-turbo-lora`, `8-step-fast-lora`, `vae-free-mot` (pure Rust Candle, zero Python) |
+| `sensenova-u1.6-fp8-e4m3fn.safetensors` / `sensenova-u1.6-bf16.safetensors` | SenseNova-U1.6 8B MoT FP8 / Full BF16 | FP8 E4M3FN (18.9 GB) / BF16 (35.1 GB) | `text-to-image` (up to 4K), `image-editing`, `multi-reference-editing` |
+| `sensenova-u1.5-8b-mot-tailsteer.safetensors` | SenseNova-U1.5 8B MoT TailSteer | BF16 sharded | `multi-turn-editing` (20-turn consistency), `multi-reference-editing` |
 | `sdxl-base-1.0.safetensors` | Stable Diffusion XL 1.0 | FP16 | `text-to-image`, `keyframe-generation` |
 
 ---
@@ -158,6 +163,31 @@ Read state directly via `resources/list` and `resources/read`:
   - Optional:
     - `label`: Track title (e.g., `"Main Trailer Score"`)
     - `lyrics`: `string` (omit or pass `"[Instrumental]"` for film scores/instrumentals; provide structured `[Verse]`/`[Chorus]` lyrics for vocal tracks)
+- **`rti_generate_image`** — **Default local image generator (up to 4K).** Runs pure-Rust Candle **SenseNova-U1.6-8B-MoT** (`NEO-unify` VAE-free Mixture-of-Transformers, Apache 2.0, zero Python, strictly `.safetensors`-only) with optional 4-step or 8-step distilled `.safetensors` LoRAs.
+  - Required: `prompt` (`string` — English or Chinese description; wrap desired rendered text in quotes)
+  - Optional:
+    - `model_id`: `.safetensors` variant (default `"sensenova-u1.6-int8-convrot.safetensors"`; options: `"sensenova-u1.6-fp8-e4m3fn.safetensors"`, `"sensenova-u1.6-bf16.safetensors"`)
+    - `fast_lora`: `"4step"` (`4` steps, CFG `1.0`) | `"8step"` (`8` steps, CFG `1.0`) | `"none"` (`50` steps, CFG `4.0`)
+    - `lora_strength`: `number` (`0.0`–`2.0`, default `1.0`)
+    - `aspect_ratio`: `"1:1"`, `"16:9"`, `"9:16"`, `"3:2"`, `"4:3"`, `"21:9"`, `"2.39:1"`, etc.
+    - `width`, `height`: explicit 32px-aligned pixel dimensions (`256`–`4096`), or `pixel_budget` (default `1048576` = `1024×1024`, up to `16777216` = `4096×4096`)
+    - `steps`, `cfg_scale`, `cfg_norm` (`"none"` | `"global"` | `"channel"` | `"cfg_zero_star"`), `timestep_shift` (default `3.0`), `seed`, `label`, `runner_id`
+- **`rti_edit_image`** — **Pure-Rust Candle SenseNova-U1.6-8B-MoT single & multi-reference image editor** (relighting, object replacement, wardrobe/style edits, subject transfer across `Image-1`, `Image-2`, ...).
+  - Required: `prompt` (`string` — editing instruction referencing `Image-1`, `Image-2`, ... when passing multiple images) **plus** at least one of `source_take_id`, `source_asset_id`, or `reference_image_paths` (`string[]`)
+  - Optional: `model_id` (default `"sensenova-u1.6-int8-convrot.safetensors"`; also supports `"sensenova-u1.5-8b-mot-tailsteer.safetensors"` for long multi-turn chains), `fast_lora` (`"4step"` | `"8step"` | `"none"`), `lora_strength`, `aspect_ratio`, `width`, `height`, `pixel_budget`, `steps`, `cfg_scale`, `img_cfg_scale` (default `1.0`; `> 1.0` enables dual image+text CFG), `cfg_norm`, `timestep_shift`, `seed`, `label`, `runner_id`
+- **`rti_upscale_take`** — **Pure-Rust Candle SeedVR2 1-step video & image super-resolution / restoration** (`Comfy-Org/SeedVR2`, strictly `.safetensors`-only, zero Python). Preserves original audio tracks on video takes and applies Wavelet/AdaIN color fix.
+  - Required: `source_take_id` (existing completed take ID) **or** `source_asset_id` (direct `.mp4`/`.png`/`.jpg` asset filename)
+  - Optional:
+    - `model_id`: `.safetensors` variant (default `"seedvr2-3b-int8-convrot.safetensors"`; also supports `seedvr2-3b-fp8-e4m3fn.safetensors`, `seedvr2-3b-fp16.safetensors`, `seedvr2-7b-int8-convrot.safetensors`, `seedvr2-7b-sharp-int8-convrot.safetensors`, `seedvr2-7b-fp16.safetensors`)
+    - `upscale_factor`: `number` (`1.0`–`4.0`, default `2.0`)
+    - `target_resolution`: `integer` (optional short-side target in pixels, e.g., `1080`, `1440`, or `2160` for 4K)
+    - `aspect_ratio`: `string` (optional target aspect ratio, e.g. `"16:9"` to center-crop & conform to exact `3840×2160` 4K or `1920×1080` 1080p)
+    - `tile_size`: `integer` (spatial tile size in pixels for constant-VRAM 4K tiled restoration, default `768`)
+    - `tile_overlap`: `integer` (feathered overlap between adjacent spatial tiles in pixels, default `64`)
+    - `color_fix`: `"wavelet"` (default) | `"adain"` | `"none"`
+    - `batch_size`: `integer` (temporal frames per chunk, `4k+1` aligned, default `5`)
+    - `steps`: `integer` (default `1` for SeedVR2 1-step distillation)
+    - `seed`, `label`, `runner_id`
     - `duration_sec`: `number` (`10.0` to `600.0`, default `60.0`)
     - `bpm`: `integer` (`30`–`300`)
     - `keyscale`: `string` (e.g., `"D minor"`, `"C major"`, `"F# minor"`)
@@ -191,6 +221,8 @@ Read state directly via `resources/list` and `resources/read`:
     - `score_volume_db`: `number` (gain in dB for the score bed, default `-10`)
     - `ducking`: `boolean` (sidechain-duck score bed under diegetic dialogue/SFX, default `true`)
     - `score_mute_ranges`: Array of `{ start_sec: number, end_sec: number }` for dramatic smash-cuts to complete silence
+    - `upscale_4k_16_9`: `boolean` — When `true`, automatically queues a pure-Rust Candle SeedVR2 `16:9` 4K (`3840×2160`) tiled restoration job on the stitched master video and returns `upscale_take` & `upscale_job`
+    - `upscale_with_seedvr2` / `upscale_model_id` / `upscale_target_resolution` / `upscale_aspect_ratio` / `upscale_tile_size` / `upscale_color_fix` / `upscale_runner_id`: Fine-grained post-stitch SeedVR2 upscaling options
 
 ### Inline Chat Generative UI
 

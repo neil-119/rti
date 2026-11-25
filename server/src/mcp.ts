@@ -143,12 +143,105 @@ export const SAFETENSORS_MODEL_CATALOG = [
     ]
   },
   {
+    model_id: 'seedvr2-3b-int8-convrot.safetensors',
+    family: 'SeedVR2 3B Video & Image Super-Resolution (Comfy-Org/SeedVR2)',
+    weights_format: 'safetensors',
+    quantization: 'INT8 ConvRot 3B NaDiT + FP16 3D Causal EMA VAE safetensors bundle',
+    files: [
+      'seedvr2_3b_int8_convrot.safetensors',
+      'seedvr2_ema_vae_fp16.safetensors'
+    ],
+    capabilities: [
+      'video-super-resolution',
+      'image-super-resolution',
+      '1-step-diffusion-restoration',
+      'wavelet-color-fix'
+    ]
+  },
+  {
+    model_id: 'seedvr2-7b-int8-convrot.safetensors',
+    family: 'SeedVR2 7B Studio Video & Image Super-Resolution (Comfy-Org/SeedVR2)',
+    weights_format: 'safetensors',
+    quantization: 'INT8 ConvRot 7B NaDiT + FP16 3D Causal EMA VAE safetensors bundle',
+    files: [
+      'seedvr2_7b_int8_convrot.safetensors',
+      'seedvr2_ema_vae_fp16.safetensors'
+    ],
+    capabilities: [
+      'video-super-resolution',
+      'image-super-resolution',
+      '1-step-diffusion-restoration',
+      'wavelet-color-fix'
+    ]
+  },
+  {
+    model_id: 'seedvr2-7b-sharp-int8-convrot.safetensors',
+    family: 'SeedVR2 7B Sharp Video & Image Super-Resolution (Comfy-Org/SeedVR2)',
+    weights_format: 'safetensors',
+    quantization: 'INT8 ConvRot 7B Sharp NaDiT + FP16 3D Causal EMA VAE safetensors bundle',
+    files: [
+      'seedvr2_7b_sharp_int8_convrot.safetensors',
+      'seedvr2_ema_vae_fp16.safetensors'
+    ],
+    capabilities: [
+      'video-super-resolution',
+      'image-super-resolution',
+      'crisp-detail-restoration',
+      '1-step-diffusion-restoration',
+      'wavelet-color-fix'
+    ]
+  },
+  {
     model_id: 'ming-3.0-tts-0.5b.safetensors',
     family: 'Ming 3.0 TTS Voice Synth',
     weights_format: 'safetensors',
     quantization: 'FP16 safetensors',
     files: ['ming3.0_tts_0.5b.safetensors', 'campplus.safetensors'],
     capabilities: ['zero-shot-voice-cloning', '44.1khz-speech-synthesis']
+  },
+  {
+    model_id: 'sensenova-u1.6-int8-convrot.safetensors',
+    family: 'SenseNova-U1.6 8B MoT Unified Image Gen & Editing (Apache 2.0)',
+    weights_format: 'safetensors',
+    quantization: 'INT8 ConvRot W8A8 (18.9 GB) + optional 4-step / 8-step distilled LoRA safetensors',
+    files: [
+      'SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors',
+      'SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors',
+      'SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors'
+    ],
+    capabilities: [
+      'text-to-image',
+      'image-editing',
+      'multi-reference-editing',
+      '4k-native-resolution',
+      '4-step-turbo-lora',
+      '8-step-fast-lora',
+      'vae-free-mot'
+    ]
+  },
+  {
+    model_id: 'sensenova-u1.6-fp8-e4m3fn.safetensors',
+    family: 'SenseNova-U1.6 8B MoT FP8 W8A8 Image Gen & Editing (Apache 2.0)',
+    weights_format: 'safetensors',
+    quantization: 'FP8 E4M3FN W8A8 (18.9 GB) safetensors',
+    files: ['SenseNova-U1.6-FP8-E4M3FN-W8A8.safetensors'],
+    capabilities: ['text-to-image', 'image-editing', 'multi-reference-editing', '4k-native-resolution', 'vae-free-mot']
+  },
+  {
+    model_id: 'sensenova-u1.6-bf16.safetensors',
+    family: 'SenseNova-U1.6 8B MoT Full BF16 Image Gen & Editing (Apache 2.0)',
+    weights_format: 'safetensors',
+    quantization: 'BF16 Consolidated (35.1 GB) or 8-shard HF safetensors',
+    files: ['SenseNova-U1.6-BF16.safetensors'],
+    capabilities: ['text-to-image', 'image-editing', 'multi-reference-editing', '4k-native-resolution', 'vae-free-mot']
+  },
+  {
+    model_id: 'sensenova-u1.5-8b-mot-tailsteer.safetensors',
+    family: 'SenseNova-U1.5 8B MoT TailSteer Multi-Turn Image Editing (Apache 2.0)',
+    weights_format: 'safetensors',
+    quantization: 'BF16 sharded safetensors',
+    files: ['SenseNova-U1.5-8B-MoT-TailSteer'],
+    capabilities: ['image-editing', 'multi-turn-editing', 'multi-reference-editing', 'vae-free-mot']
   },
   {
     model_id: 'sdxl-base-1.0.safetensors',
@@ -483,6 +576,242 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     }
   },
   {
+    name: 'rti_upscale_take',
+    description:
+      'Upscale and restore a generated video or image take using the pure-Rust Candle SeedVR2 1-step diffusion super-resolution model (`Comfy-Org/SeedVR2`, strictly `.safetensors`-only, zero Python). Accepts either `source_take_id` or `source_asset_id` and preserves the original audio track for video takes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source_take_id: {
+          type: 'string',
+          description: 'ID of an existing completed RTI take whose video or image asset should be upscaled'
+        },
+        source_asset_id: {
+          type: 'string',
+          description: 'Direct asset filename (e.g., "minimax_h3_...mp4" or "frame_...png") to upscale'
+        },
+        label: {
+          type: 'string',
+          description: 'Human-readable label for the upscaled output take'
+        },
+        model_id: {
+          type: 'string',
+          description:
+            'SeedVR2 .safetensors variant (default: "seedvr2-3b-int8-convrot.safetensors"; options: "seedvr2-3b-int8-convrot.safetensors", "seedvr2-3b-fp8-e4m3fn.safetensors", "seedvr2-3b-fp16.safetensors", "seedvr2-7b-int8-convrot.safetensors", "seedvr2-7b-sharp-int8-convrot.safetensors", "seedvr2-7b-fp16.safetensors")'
+        },
+        upscale_factor: {
+          type: 'number',
+          description: 'Spatial upscale multiplier (1.0 to 4.0; default: 2.0)'
+        },
+        target_resolution: {
+          type: 'integer',
+          description: 'Optional target short-side resolution in pixels (e.g., 1080, 1440, or 2160 for 4K; overrides upscale_factor)'
+        },
+        aspect_ratio: {
+          type: 'string',
+          description:
+            'Optional target output aspect ratio (e.g., "16:9" to center-crop & conform to exact 16:9 widescreen such as 3840x2160 4K or 1920x1080 1080p)'
+        },
+        tile_size: {
+          type: 'integer',
+          description: 'Spatial tile size in pixels for constant-VRAM 4K/8K tiled restoration (default: 768)'
+        },
+        tile_overlap: {
+          type: 'integer',
+          description: 'Feathered overlap between adjacent spatial tiles in pixels (default: 64)'
+        },
+        color_fix: {
+          type: 'string',
+          enum: ['wavelet', 'adain', 'none'],
+          description: 'Color preservation method applied after VAE decode (default: "wavelet")'
+        },
+        batch_size: {
+          type: 'integer',
+          description: 'Temporal frames per chunk (4k+1 aligned, e.g., 5, 9, 13; default: 5)'
+        },
+        steps: {
+          type: 'integer',
+          description: 'Diffusion steps (default: 1 for SeedVR2 1-step distillation)'
+        },
+        seed: {
+          type: 'integer',
+          description: 'Optional deterministic seed'
+        },
+        runner_id: {
+          type: 'string',
+          description: 'Optional specific runner ID with SeedVR2 weights installed'
+        }
+      }
+    }
+  },
+  {
+    name: 'rti_generate_image',
+    description:
+      'Generate a still image (up to native 4K 4096x4096) using the pure-Rust Candle SenseNova-U1.6-8B-MoT unified Mixture-of-Transformers (NEO-unify, VAE-free, Apache 2.0, zero Python, strictly .safetensors-only). Supports 4-step and 8-step distilled .safetensors LoRAs for ultra-fast keyframe & concept-art synthesis.',
+    inputSchema: {
+      type: 'object',
+      required: ['prompt'],
+      properties: {
+        prompt: {
+          type: 'string',
+          description: 'Detailed image generation prompt (English or Chinese; supports explicit rendered text in quotes)'
+        },
+        label: {
+          type: 'string',
+          description: 'Human-readable image title (e.g., "KF01 - Orbital Pod Awakening")'
+        },
+        model_id: {
+          type: 'string',
+          description:
+            'SenseNova .safetensors variant (default: "sensenova-u1.6-int8-convrot.safetensors"; options: "sensenova-u1.6-int8-convrot.safetensors", "sensenova-u1.6-fp8-e4m3fn.safetensors", "sensenova-u1.6-bf16.safetensors")'
+        },
+        fast_lora: {
+          type: 'string',
+          enum: ['4step', '8step', 'none'],
+          description:
+            'Optional distilled .safetensors LoRA preset ("4step" = 4 steps CFG 1.0, "8step" = 8 steps CFG 1.0, "none" = 50-step base CFG 4.0)'
+        },
+        lora_strength: {
+          type: 'number',
+          description: 'Optional LoRA merge strength multiplier (0.0 to 2.0; default: 1.0)'
+        },
+        aspect_ratio: {
+          type: 'string',
+          description: 'Target aspect ratio when width/height are omitted (e.g., "16:9", "1:1", "9:16", "3:2", "4:3", "21:9", "2.39:1")'
+        },
+        width: {
+          type: 'integer',
+          description: 'Explicit output width in pixels (snapped to 32px cell grid, 256 to 4096)'
+        },
+        height: {
+          type: 'integer',
+          description: 'Explicit output height in pixels (snapped to 32px cell grid, 256 to 4096)'
+        },
+        pixel_budget: {
+          type: 'integer',
+          description: 'Target pixel budget when using aspect_ratio (default: 1048576 = 1024x1024; supports up to 16777216 = 4096x4096)'
+        },
+        steps: {
+          type: 'integer',
+          description: 'Flow-matching Euler denoising steps (auto: 4 for 4step LoRA, 8 for 8step LoRA, 50 for base)'
+        },
+        cfg_scale: {
+          type: 'number',
+          description: 'Text classifier-free guidance scale (auto: 1.0 with distilled LoRA, 4.0 for base)'
+        },
+        cfg_norm: {
+          type: 'string',
+          enum: ['none', 'global', 'channel', 'cfg_zero_star'],
+          description: 'Optional CFG norm rescaling mode (default: "none")'
+        },
+        timestep_shift: {
+          type: 'number',
+          description: 'Flow-matching timestep shift factor (default: 3.0)'
+        },
+        seed: {
+          type: 'integer',
+          description: 'Optional deterministic seed'
+        },
+        runner_id: {
+          type: 'string',
+          description: 'Optional specific runner ID with SenseNova-U1.6 weights installed'
+        }
+      }
+    }
+  },
+  {
+    name: 'rti_edit_image',
+    description:
+      'Edit an existing image or synthesize a new composition conditioned on 1 or more reference images (Image-1, Image-2, ...) using pure-Rust Candle SenseNova-U1.6-8B-MoT (zero Python, strictly .safetensors-only). Supports instruction-following edits, relighting, wardrobe/object changes, subject transfer, and multi-turn TailSteer editing.',
+    inputSchema: {
+      type: 'object',
+      required: ['prompt'],
+      properties: {
+        prompt: {
+          type: 'string',
+          description:
+            'Editing instruction describing what to change and what to preserve (for multiple references, refer to Image-1, Image-2, etc.)'
+        },
+        source_take_id: {
+          type: 'string',
+          description: 'ID of an existing completed RTI image take to edit as primary input (Image-1)'
+        },
+        source_asset_id: {
+          type: 'string',
+          description: 'Direct asset filename (e.g., "sensenova_...png" or "frame_...png") to edit as primary input (Image-1)'
+        },
+        reference_image_paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Ordered array of 1+ reference image asset filenames/paths (Image-1, Image-2, ...) for single or multi-reference editing'
+        },
+        label: {
+          type: 'string',
+          description: 'Human-readable title for the edited image take'
+        },
+        model_id: {
+          type: 'string',
+          description:
+            'SenseNova .safetensors variant (default: "sensenova-u1.6-int8-convrot.safetensors"; also supports "sensenova-u1.6-fp8-e4m3fn.safetensors", "sensenova-u1.6-bf16.safetensors", "sensenova-u1.5-8b-mot-tailsteer.safetensors")'
+        },
+        fast_lora: {
+          type: 'string',
+          enum: ['4step', '8step', 'none'],
+          description: 'Optional distilled .safetensors LoRA preset ("4step", "8step", or "none")'
+        },
+        lora_strength: {
+          type: 'number',
+          description: 'Optional LoRA strength multiplier (0.0 to 2.0; default: 1.0)'
+        },
+        aspect_ratio: {
+          type: 'string',
+          description: 'Optional output aspect ratio (omit to preserve source image aspect ratio)'
+        },
+        width: {
+          type: 'integer',
+          description: 'Optional explicit output width (snapped to 32px cell grid)'
+        },
+        height: {
+          type: 'integer',
+          description: 'Optional explicit output height (snapped to 32px cell grid)'
+        },
+        pixel_budget: {
+          type: 'integer',
+          description: 'Target pixel budget (default: 1048576 = 1024x1024; supports up to 4096x4096)'
+        },
+        steps: {
+          type: 'integer',
+          description: 'Flow-matching Euler denoising steps (auto: 4 for 4step LoRA, 8 for 8step LoRA, 50 for base)'
+        },
+        cfg_scale: {
+          type: 'number',
+          description: 'Text guidance scale (auto: 1.0 with distilled LoRA, 4.0 for base)'
+        },
+        img_cfg_scale: {
+          type: 'number',
+          description: 'Optional image CFG scale (default: 1.0; values > 1.0 enable dual image+text CFG)'
+        },
+        cfg_norm: {
+          type: 'string',
+          enum: ['none', 'global', 'channel', 'cfg_zero_star'],
+          description: 'Optional CFG norm rescaling mode (default: "none")'
+        },
+        timestep_shift: {
+          type: 'number',
+          description: 'Flow-matching timestep shift factor (default: 3.0)'
+        },
+        seed: {
+          type: 'integer',
+          description: 'Optional deterministic seed'
+        },
+        runner_id: {
+          type: 'string',
+          description: 'Optional specific runner ID with SenseNova-U1.6 weights installed'
+        }
+      }
+    }
+  },
+  {
     name: 'rti_upsert_profile',
     description:
       'Create or update a persistent Continuity Profile (character/set bible, forbidden terms guardrail, diegetic-only audio policy, reference images, voice ref, default seed) to prevent character, set, and audio drift across multi-take projects.',
@@ -665,6 +994,41 @@ export const MCP_TOOLS: McpToolDefinition[] = [
             }
           },
           description: 'Optional timeline intervals where the master score drops to complete silence (e.g. dramatic smash-cut to cold room silence)'
+        },
+        upscale_4k_16_9: {
+          type: 'boolean',
+          description:
+            'When true, automatically queues a pure-Rust Candle SeedVR2 16:9 4K (3840x2160) super-resolution & widescreen conversion job on the stitched master video.'
+        },
+        upscale_with_seedvr2: {
+          type: 'boolean',
+          description:
+            'When true, automatically queues a SeedVR2 upscale job on the stitched master video using upscale_target_resolution / upscale_aspect_ratio / upscale_model_id.'
+        },
+        upscale_model_id: {
+          type: 'string',
+          description: 'SeedVR2 .safetensors variant for post-stitch upscaling (default: "seedvr2-3b-int8-convrot.safetensors")'
+        },
+        upscale_target_resolution: {
+          type: 'integer',
+          description: 'Target short-side resolution for post-stitch SeedVR2 upscale (e.g. 2160 for 4K, 1080 for 1080p)'
+        },
+        upscale_aspect_ratio: {
+          type: 'string',
+          description: 'Target aspect ratio for post-stitch SeedVR2 upscale (e.g. "16:9" for 3840x2160 4K)'
+        },
+        upscale_tile_size: {
+          type: 'integer',
+          description: 'Spatial tile size in pixels for 4K tiled SeedVR2 restoration (default: 768)'
+        },
+        upscale_color_fix: {
+          type: 'string',
+          enum: ['wavelet', 'adain', 'none'],
+          description: 'Color preservation method for post-stitch SeedVR2 upscale (default: "wavelet")'
+        },
+        upscale_runner_id: {
+          type: 'string',
+          description: 'Optional specific runner ID for the post-stitch SeedVR2 upscale job'
         }
       }
     }
@@ -839,6 +1203,148 @@ export async function executeMcpTool(
       return executeMcpTool(db, baseUrl, 'rti_generate_take', musicArgs, tenantId);
     }
 
+    case 'rti_upscale_take': {
+      let sourceAssetId =
+        typeof args.source_asset_id === 'string' && args.source_asset_id.trim()
+          ? args.source_asset_id.trim()
+          : '';
+      const sourceTakeId =
+        typeof args.source_take_id === 'string' && args.source_take_id.trim()
+          ? args.source_take_id.trim()
+          : '';
+      if (!sourceAssetId && sourceTakeId) {
+        const srcTake = db.getTake(sourceTakeId);
+        if (!srcTake) {
+          throw new Error(`Source take '${sourceTakeId}' not found`);
+        }
+        if (srcTake.status !== 'completed' || !srcTake.image) {
+          throw new Error(`Source take '${sourceTakeId}' is not completed or has no asset`);
+        }
+        sourceAssetId = srcTake.image;
+      }
+      if (!sourceAssetId) {
+        throw new Error('Either source_take_id or source_asset_id is required for rti_upscale_take');
+      }
+
+      const modelId =
+        typeof args.model_id === 'string' && args.model_id.trim()
+          ? args.model_id.trim()
+          : 'seedvr2-3b-int8-convrot.safetensors';
+      if (!modelId.toLowerCase().includes('seedvr2')) {
+        throw new Error(`rti_upscale_take requires a SeedVR2 .safetensors model_id (got '${modelId}')`);
+      }
+
+      const upscaleArgs: Record<string, unknown> = {
+        ...args,
+        source_asset_id: sourceAssetId,
+        model_id: modelId,
+        action: 'Upscale',
+        label:
+          typeof args.label === 'string' && args.label.trim()
+            ? args.label.trim()
+            : `SeedVR2 Upscale (${sourceTakeId || sourceAssetId})`,
+        prompt:
+          typeof args.prompt === 'string' && args.prompt.trim()
+            ? args.prompt.trim()
+            : `SeedVR2 super-resolution upscale of ${sourceAssetId}`,
+        steps: typeof args.steps === 'number' ? args.steps : 1
+      };
+      return executeMcpTool(db, baseUrl, 'rti_generate_take', upscaleArgs, tenantId);
+    }
+
+    case 'rti_generate_image': {
+      const prompt = String(args.prompt || '').trim();
+      if (!prompt) {
+        throw new Error('prompt is required for rti_generate_image');
+      }
+      const modelId =
+        typeof args.model_id === 'string' && args.model_id.trim()
+          ? args.model_id.trim()
+          : 'sensenova-u1.6-int8-convrot.safetensors';
+      if (!modelId.toLowerCase().includes('sensenova')) {
+        throw new Error(`rti_generate_image requires a SenseNova .safetensors model_id (got '${modelId}')`);
+      }
+
+      const imageArgs: Record<string, unknown> = {
+        ...args,
+        prompt,
+        model_id: modelId,
+        action: 'Generate Image',
+        label:
+          typeof args.label === 'string' && args.label.trim()
+            ? args.label.trim()
+            : 'SenseNova-U1.6 Image',
+        enable_video: false
+      };
+      return executeMcpTool(db, baseUrl, 'rti_generate_take', imageArgs, tenantId);
+    }
+
+    case 'rti_edit_image': {
+      const prompt = String(args.prompt || '').trim();
+      if (!prompt) {
+        throw new Error('prompt is required for rti_edit_image');
+      }
+      let primaryAsset =
+        typeof args.source_asset_id === 'string' && args.source_asset_id.trim()
+          ? args.source_asset_id.trim()
+          : '';
+      const sourceTakeId =
+        typeof args.source_take_id === 'string' && args.source_take_id.trim()
+          ? args.source_take_id.trim()
+          : '';
+      if (!primaryAsset && sourceTakeId) {
+        const srcTake = db.getTake(sourceTakeId);
+        if (!srcTake) {
+          throw new Error(`Source take '${sourceTakeId}' not found`);
+        }
+        if (srcTake.status !== 'completed' || !srcTake.image) {
+          throw new Error(`Source take '${sourceTakeId}' is not completed or has no image asset`);
+        }
+        primaryAsset = srcTake.image;
+      }
+
+      const refs: string[] = [];
+      if (primaryAsset) {
+        refs.push(primaryAsset);
+      }
+      if (Array.isArray(args.reference_image_paths)) {
+        for (const item of args.reference_image_paths) {
+          const s = String(item || '').trim();
+          if (s && !refs.includes(s)) {
+            refs.push(s);
+          }
+        }
+      }
+      if (refs.length === 0) {
+        throw new Error(
+          'At least one input image is required for rti_edit_image (provide source_take_id, source_asset_id, or reference_image_paths)'
+        );
+      }
+
+      const modelId =
+        typeof args.model_id === 'string' && args.model_id.trim()
+          ? args.model_id.trim()
+          : 'sensenova-u1.6-int8-convrot.safetensors';
+      if (!modelId.toLowerCase().includes('sensenova')) {
+        throw new Error(`rti_edit_image requires a SenseNova .safetensors model_id (got '${modelId}')`);
+      }
+
+      const editArgs: Record<string, unknown> = {
+        ...args,
+        prompt,
+        source_asset_id: refs[0],
+        reference_image_paths: refs,
+        model_id: modelId,
+        action: 'Edit Image',
+        label:
+          typeof args.label === 'string' && args.label.trim()
+            ? args.label.trim()
+            : `SenseNova-U1.6 Edit (${sourceTakeId || refs[0]})`,
+        enable_video: false
+      };
+      return executeMcpTool(db, baseUrl, 'rti_generate_take', editArgs, tenantId);
+    }
+
     case 'rti_generate_take': {
       let prompt = String(args.prompt || '').trim();
       if (!prompt) {
@@ -848,7 +1354,9 @@ export async function executeMcpTool(
       const modelId = String(args.model_id || 'minimax-h3-fl2va-int8.safetensors');
       const modelLower = modelId.toLowerCase();
       const isAceStep = modelLower.includes('ace-step') || modelLower.includes('acestep');
+      const isSenseNova = modelLower.includes('sensenova');
       const isAudioOnlyModel = isAceStep || modelLower.includes('ming');
+      const isNonVideoModel = isAudioOnlyModel || isSenseNova;
 
       const profileId = typeof args.profile_id === 'string' && args.profile_id.trim() ? args.profile_id.trim() : null;
       const profile = profileId ? db.getProfile(profileId) : null;
@@ -860,7 +1368,7 @@ export async function executeMcpTool(
         if (!promptCheck.valid) {
           throw new Error(promptCheck.reason);
         }
-        if (!isAudioOnlyModel) {
+        if (!isNonVideoModel) {
           prompt = applyProfileAudioPolicy(prompt, profile);
         }
       }
@@ -949,18 +1457,74 @@ export async function executeMcpTool(
         const minSteps =
           modelLower.includes('pi-2step-dwd') ||
           modelLower.includes('pi-4step-dwd') ||
-          modelLower.includes('pi-h3')
+          modelLower.includes('pi-h3') ||
+          modelLower.includes('seedvr2') ||
+          isSenseNova
             ? 1
             : 2;
-        payload.steps = Math.min(50, Math.max(minSteps, Math.floor(args.steps)));
+        const maxSteps = isSenseNova ? 100 : 50;
+        payload.steps = Math.min(maxSteps, Math.max(minSteps, Math.floor(args.steps)));
+      } else if (modelLower.includes('seedvr2')) {
+        payload.steps = 1;
       } else if (modelLower.includes('pi-4step-dwd')) {
         payload.steps = 4;
       } else if (modelLower.includes('pi-2step-dwd')) {
         payload.steps = 2;
+      } else if (isSenseNova) {
+        const fl = typeof args.fast_lora === 'string' ? args.fast_lora.trim().toLowerCase() : '';
+        payload.steps = fl === '4step' ? 4 : fl === '8step' ? 8 : 50;
+      }
+      if (typeof args.width === 'number' && Number.isFinite(args.width)) {
+        payload.width = Math.min(4096, Math.max(256, Math.round(args.width)));
+      }
+      if (typeof args.height === 'number' && Number.isFinite(args.height)) {
+        payload.height = Math.min(4096, Math.max(256, Math.round(args.height)));
+      }
+      if (typeof args.pixel_budget === 'number' && Number.isFinite(args.pixel_budget)) {
+        payload.pixel_budget = Math.min(4096 * 4096, Math.max(256 * 256, Math.round(args.pixel_budget)));
+      }
+      if (typeof args.cfg_scale === 'number' && Number.isFinite(args.cfg_scale)) {
+        payload.cfg_scale = Math.min(20.0, Math.max(0.0, args.cfg_scale));
+      }
+      if (typeof args.img_cfg_scale === 'number' && Number.isFinite(args.img_cfg_scale)) {
+        payload.img_cfg_scale = Math.min(20.0, Math.max(0.0, args.img_cfg_scale));
+      }
+      if (typeof args.cfg_norm === 'string' && args.cfg_norm.trim()) {
+        payload.cfg_norm = args.cfg_norm.trim().toLowerCase();
+      }
+      if (typeof args.timestep_shift === 'number' && Number.isFinite(args.timestep_shift)) {
+        payload.timestep_shift = Math.min(10.0, Math.max(0.1, args.timestep_shift));
+      }
+      if (typeof args.fast_lora === 'string' && args.fast_lora.trim()) {
+        payload.fast_lora = args.fast_lora.trim().toLowerCase();
+      }
+      if (typeof args.lora_strength === 'number' && Number.isFinite(args.lora_strength)) {
+        payload.lora_strength = Math.min(2.0, Math.max(0.0, args.lora_strength));
+      }
+      if (typeof args.source_asset_id === 'string' && args.source_asset_id.trim()) {
+        payload.source_asset_id = args.source_asset_id.trim();
+      }
+      if (typeof args.upscale_factor === 'number' && Number.isFinite(args.upscale_factor)) {
+        payload.upscale_factor = Math.min(4.0, Math.max(1.0, args.upscale_factor));
+      }
+      if (typeof args.target_resolution === 'number' && Number.isFinite(args.target_resolution)) {
+        payload.target_resolution = Math.min(4320, Math.max(256, Math.round(args.target_resolution)));
+      }
+      if (typeof args.color_fix === 'string' && args.color_fix.trim()) {
+        payload.color_fix = args.color_fix.trim().toLowerCase();
+      }
+      if (typeof args.batch_size === 'number' && Number.isFinite(args.batch_size)) {
+        payload.batch_size = Math.min(33, Math.max(1, Math.round(args.batch_size)));
+      }
+      if (typeof args.tile_size === 'number' && Number.isFinite(args.tile_size)) {
+        payload.tile_size = Math.min(2048, Math.max(256, Math.round(args.tile_size)));
+      }
+      if (typeof args.tile_overlap === 'number' && Number.isFinite(args.tile_overlap)) {
+        payload.tile_overlap = Math.min(256, Math.max(0, Math.round(args.tile_overlap)));
       }
       if (typeof args.enable_video === 'boolean') {
         payload.enable_video = args.enable_video;
-      } else if (isAceStep) {
+      } else if (isAceStep || isSenseNova) {
         payload.enable_video = false;
       }
       if (typeof args.lyrics === 'string') {
@@ -1225,6 +1789,58 @@ export async function executeMcpTool(
         action: 'Stitch',
         image: assetId
       });
+
+      const want4k169 = Boolean(args.upscale_4k_16_9 ?? args.upscale4k169);
+      const wantSeedvr2 = want4k169 || Boolean(args.upscale_with_seedvr2 ?? args.upscaleWithSeedvr2);
+      if (wantSeedvr2) {
+        const upscaleRes = (await executeMcpTool(
+          db,
+          baseUrl,
+          'rti_upscale_take',
+          {
+            source_asset_id: assetId,
+            label: `${label} (SeedVR2 ${want4k169 ? '16:9 4K' : 'Upscaled'})`,
+            model_id:
+              typeof args.upscale_model_id === 'string' && args.upscale_model_id.trim()
+                ? args.upscale_model_id.trim()
+                : 'seedvr2-3b-int8-convrot.safetensors',
+            target_resolution:
+              typeof args.upscale_target_resolution === 'number' && Number.isFinite(args.upscale_target_resolution)
+                ? Math.round(args.upscale_target_resolution)
+                : want4k169
+                  ? 2160
+                  : 1080,
+            aspect_ratio:
+              typeof args.upscale_aspect_ratio === 'string' && args.upscale_aspect_ratio.trim()
+                ? args.upscale_aspect_ratio.trim()
+                : want4k169
+                  ? '16:9'
+                  : undefined,
+            tile_size:
+              typeof args.upscale_tile_size === 'number' && Number.isFinite(args.upscale_tile_size)
+                ? Math.round(args.upscale_tile_size)
+                : 768,
+            color_fix:
+              typeof args.upscale_color_fix === 'string' && args.upscale_color_fix.trim()
+                ? args.upscale_color_fix.trim()
+                : 'wavelet',
+            runner_id:
+              typeof args.upscale_runner_id === 'string' && args.upscale_runner_id.trim()
+                ? args.upscale_runner_id.trim()
+                : undefined
+          },
+          tenantId
+        )) as { take: unknown; job: unknown };
+
+        return {
+          take: stitchedTake,
+          asset_id: assetId,
+          asset_url: `${baseUrl}/assets/${encodeURIComponent(assetId)}`,
+          local_path: outputPath,
+          upscale_take: upscaleRes.take,
+          upscale_job: upscaleRes.job
+        };
+      }
 
       return {
         take: stitchedTake,
