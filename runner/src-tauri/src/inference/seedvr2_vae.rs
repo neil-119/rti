@@ -69,11 +69,13 @@ impl CausalSliceCache {
     }
 }
 
-/// Extracts the last `mem_len` frames along `t_dim`, head-replicating frame 0 if `t < mem_len`.
+/// Extracts the last `mem_len` frames along `t_dim` into a fresh minimal allocation
+/// (using `.copy()` so Candle never retains a view into the full multi-frame `x_ext` storage),
+/// head-replicating frame 0 if `t < mem_len`.
 fn extract_causal_tail(x: &Tensor, t_dim: usize, mem_len: usize) -> CandleResult<Tensor> {
     let t = x.dim(t_dim)?;
     if t >= mem_len {
-        x.narrow(t_dim, t - mem_len, mem_len)?.contiguous()
+        x.narrow(t_dim, t - mem_len, mem_len)?.copy()
     } else {
         let head = x.narrow(t_dim, 0, 1)?;
         let mut parts = Vec::with_capacity(mem_len - t + 1);
@@ -81,7 +83,7 @@ fn extract_causal_tail(x: &Tensor, t_dim: usize, mem_len: usize) -> CandleResult
             parts.push(head.clone());
         }
         parts.push(x.clone());
-        Tensor::cat(&parts, t_dim)?.contiguous()
+        Tensor::cat(&parts, t_dim)?.copy()
     }
 }
 
@@ -1053,12 +1055,12 @@ impl SeedVR2Vae {
             let num_slices = (t - 1) / SLICING_SAMPLE_MIN_SIZE;
             let mut out_slices = Vec::with_capacity(num_slices);
             // Slice 0: frames 0..5 (MemoryState::Initializing)
-            let s0 = x.narrow(2, 0, 1 + SLICING_SAMPLE_MIN_SIZE)?.contiguous()?;
+            let s0 = x.narrow(2, 0, 1 + SLICING_SAMPLE_MIN_SIZE)?.copy()?;
             out_slices.push(self.encode_slice(&s0, MemoryState::Initializing, &mut cache)?);
             // Subsequent slices: 4 frames each (MemoryState::Active)
             for idx in 1..num_slices {
                 let start = 1 + idx * SLICING_SAMPLE_MIN_SIZE;
-                let si = x.narrow(2, start, SLICING_SAMPLE_MIN_SIZE)?.contiguous()?;
+                let si = x.narrow(2, start, SLICING_SAMPLE_MIN_SIZE)?.copy()?;
                 out_slices.push(self.encode_slice(&si, MemoryState::Active, &mut cache)?);
             }
             Tensor::cat(&out_slices, 2)
@@ -1127,14 +1129,20 @@ impl SeedVR2Vae {
             let num_slices = (t_lat - 1 + SLICING_LATENT_MIN_SIZE - 1) / SLICING_LATENT_MIN_SIZE;
             let mut out_slices = Vec::with_capacity(num_slices);
             // Slice 0: latents 0..2 -> 5 pixel frames (MemoryState::Initializing)
-            let s0 = unscaled.narrow(2, 0, 1 + SLICING_LATENT_MIN_SIZE)?.contiguous()?;
-            out_slices.push(self.decode_slice(&s0, MemoryState::Initializing, &mut cache)?);
+            let s0 = unscaled.narrow(2, 0, 1 + SLICING_LATENT_MIN_SIZE)?.copy()?;
+            out_slices.push(
+                self.decode_slice(&s0, MemoryState::Initializing, &mut cache)?
+                    .to_device(&Device::Cpu)?,
+            );
             // Subsequent slices: 1 latent -> 4 pixel frames each (MemoryState::Active)
             let mut cursor = 1 + SLICING_LATENT_MIN_SIZE;
             while cursor < t_lat {
                 let len = (t_lat - cursor).min(SLICING_LATENT_MIN_SIZE);
-                let si = unscaled.narrow(2, cursor, len)?.contiguous()?;
-                out_slices.push(self.decode_slice(&si, MemoryState::Active, &mut cache)?);
+                let si = unscaled.narrow(2, cursor, len)?.copy()?;
+                out_slices.push(
+                    self.decode_slice(&si, MemoryState::Active, &mut cache)?
+                        .to_device(&Device::Cpu)?,
+                );
                 cursor += len;
             }
             Tensor::cat(&out_slices, 2)

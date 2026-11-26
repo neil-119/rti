@@ -656,6 +656,7 @@ impl SeedVR2Pipeline {
                     // 1. VAE Encode
                     let t_enc = Instant::now();
                     let cond_latents = resident.vae.encode(&cond_video)?;
+                    drop(cond_video);
                     let enc_s = t_enc.elapsed().as_secs_f64();
 
                     // 2. SeedVR2 1-step (or multi-step) Flow-Matching Sampling with temporally consistent noise
@@ -680,6 +681,7 @@ impl SeedVR2Pipeline {
                         let step_delta = v_pred.to_dtype(DType::F32)?.affine(dt, 0.0)?;
                         x = (x.to_dtype(DType::F32)? - step_delta)?.to_dtype(resident.dtype)?;
                     }
+                    drop(cond_latents);
                     let dit_s = t_dit.elapsed().as_secs_f64();
 
                     // 3. VAE Decode -> feathered blend into full-frame accumulator
