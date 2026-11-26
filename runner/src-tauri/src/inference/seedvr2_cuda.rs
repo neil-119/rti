@@ -371,6 +371,7 @@ pub fn wino_causal_conv3d_nthwc(
     residual: Option<&Tensor>,
     kt: usize,
     c_out: usize,
+    causal_pad_head: bool,
     ws: &Mutex<SeedVR2CudaWorkspace>,
 ) -> CandleResult<Tensor> {
     let x = ensure_contig_cuda_bf16(x)?;
@@ -387,6 +388,9 @@ pub fn wino_causal_conv3d_nthwc(
         )));
     }
 
+    let pad_t = if causal_pad_head { kt.saturating_sub(1) } else { 0 };
+    let t_out = if causal_pad_head { t } else { t + 1 - kt };
+
     let h_tiles = (h + 1) / 2;
     let w_tiles = (w + 1) / 2;
     let total_tiles = h_tiles * w_tiles;
@@ -397,7 +401,7 @@ pub fn wino_causal_conv3d_nthwc(
         .min(total_tiles.max(1));
 
     let x_batch_elems = t * h * w * c_in;
-    let y_batch_elems = t * h * w * c_out;
+    let y_batch_elems = t_out * h * w * c_out;
 
     let (x_st, x_l) = x.storage_and_layout();
     let (u3_st, u3_l) = u_3d.storage_and_layout();
@@ -436,13 +440,13 @@ pub fn wino_causal_conv3d_nthwc(
     let m_buf = ws_ref.m_buf.as_mut().unwrap();
 
     let stream = dev.cuda_stream();
-    let (ti, hi, wi, ci_i, co_i, kt_orig_i, w_tiles_i) = (
+    let (ti, hi, wi, ci_i, co_i, pad_t_i, w_tiles_i) = (
         t as i32,
         h as i32,
         w as i32,
         c_in as i32,
         c_out as i32,
-        kt as i32,
+        pad_t as i32,
         w_tiles as i32,
     );
     let thr_in = ((c_in / 4).min(128).max(1)) as u32;
@@ -457,8 +461,8 @@ pub fn wino_causal_conv3d_nthwc(
             None => out.slice(bi * y_batch_elems..(bi + 1) * y_batch_elems),
         };
 
-        for to in 0..t {
-            let use_sum = to == 0 && usum_v.is_some();
+        for to in 0..t_out {
+            let use_sum = causal_pad_head && to == 0 && usum_v.is_some();
             let kt_eff = if use_sum { 1 } else { kt };
             let kt_eff_i = kt_eff as i32;
             let k_dim = kt_eff * c_in;
@@ -485,7 +489,7 @@ pub fn wino_causal_conv3d_nthwc(
                     b_in.arg(&hi);
                     b_in.arg(&wi);
                     b_in.arg(&ci_i);
-                    b_in.arg(&kt_orig_i);
+                    b_in.arg(&pad_t_i);
                     b_in.arg(&kt_eff_i);
                     b_in.arg(&to_i);
                     b_in.arg(&tile_start_i);
@@ -545,7 +549,7 @@ pub fn wino_causal_conv3d_nthwc(
         }
     }
 
-    Ok(wrap_bf16_tensor(out, dev, (b, t, h, w, c_out)))
+    Ok(wrap_bf16_tensor(out, dev, (b, t_out, h, w, c_out)))
 }
 
 // ---------------------------------------------------------------------------
@@ -667,6 +671,7 @@ pub fn im2col_causal_conv3d_nthwc(
     kw: usize,
     stride: (usize, usize, usize),
     asymmetric_spatial_pad: bool,
+    causal_pad_head: bool,
     ws: &Mutex<SeedVR2CudaWorkspace>,
 ) -> CandleResult<Tensor> {
     let x = ensure_contig_cuda_bf16(x)?;
@@ -688,9 +693,9 @@ pub fn im2col_causal_conv3d_nthwc(
     }
 
     let (stride_t, stride_h, stride_w) = stride;
-    let pad_t = kt.saturating_sub(1);
+    let pad_t = if causal_pad_head { kt.saturating_sub(1) } else { 0 };
     let t_out = if stride_t == 1 {
-        t
+        if causal_pad_head { t } else { t + 1 - kt }
     } else {
         (t + pad_t - kt) / stride_t + 1
     };
@@ -747,7 +752,7 @@ pub fn im2col_causal_conv3d_nthwc(
 
     let stream = dev.cuda_stream();
     let (ti, hi, wi, ci_i) = (t as i32, h as i32, w as i32, c_in as i32);
-    let (kt_orig_i, kh_i, kw_i) = (kt as i32, kh as i32, kw as i32);
+    let (pad_t_i, kh_i, kw_i) = (pad_t as i32, kh as i32, kw as i32);
     let (st_i, sh_i, sw_i) = (stride_t as i32, stride_h as i32, stride_w as i32);
     let (pht_i, pwl_i, w_out_i) = (pad_h_top as i32, pad_w_left as i32, w_out as i32);
 
@@ -755,7 +760,7 @@ pub fn im2col_causal_conv3d_nthwc(
         let x_b = x_v.slice(bi * x_batch_elems..(bi + 1) * x_batch_elems);
         for to in 0..t_out {
             let t_start = to * stride_t;
-            let use_sum = t_start == 0 && wsum_v.is_some();
+            let use_sum = causal_pad_head && t_start == 0 && wsum_v.is_some();
             let kt_eff = if use_sum { 1 } else { kt };
             let kt_eff_i = kt_eff as i32;
             let k_dim = kt_eff * kh * kw * c_in;
@@ -784,7 +789,7 @@ pub fn im2col_causal_conv3d_nthwc(
                     bld.arg(&hi);
                     bld.arg(&wi);
                     bld.arg(&ci_i);
-                    bld.arg(&kt_orig_i);
+                    bld.arg(&pad_t_i);
                     bld.arg(&kt_eff_i);
                     bld.arg(&kh_i);
                     bld.arg(&kw_i);
@@ -872,6 +877,7 @@ pub fn pixel_shuffle_3d_nthwc(
     bias: &Tensor,
     c_out: usize,
     temporal_upsample: bool,
+    remove_head: bool,
 ) -> CandleResult<Tensor> {
     let x = ensure_contig_cuda_bf16(x)?;
     let bias = ensure_contig_cuda_bf16(bias)?;
@@ -884,10 +890,14 @@ pub fn pixel_shuffle_3d_nthwc(
         )));
     }
     let t_out = if temporal_upsample {
-        if t_in * 2 > 2 {
-            t_in * 2 - 1
+        if remove_head {
+            if t_in * 2 > 2 {
+                t_in * 2 - 1
+            } else {
+                1
+            }
         } else {
-            1
+            t_in * 2
         }
     } else {
         t_in
@@ -916,12 +926,13 @@ pub fn pixel_shuffle_3d_nthwc(
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
-    let (ti_i, hi_i, wi_i, co_i, temp_i) = (
+    let (ti_i, hi_i, wi_i, co_i, temp_i, rem_i) = (
         t_in as i32,
         h_in as i32,
         w_in as i32,
         c_out as i32,
         if temporal_upsample { 1 } else { 0 },
+        if remove_head { 1 } else { 0 },
     );
 
     for bi in 0..b {
@@ -936,6 +947,7 @@ pub fn pixel_shuffle_3d_nthwc(
         bld.arg(&wi_i);
         bld.arg(&co_i);
         bld.arg(&temp_i);
+        bld.arg(&rem_i);
         unsafe { bld.launch(cfg) }.w()?;
     }
 

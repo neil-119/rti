@@ -27,6 +27,63 @@ pub const SEEDVR2_VAE_SCALING_FACTOR: f64 = 0.9152;
 const GROUP_NORM_GROUPS: usize = 32;
 const GROUP_NORM_EPS: f64 = 1e-6;
 const MID_ATTN_Q_CHUNK: usize = 2048;
+/// Matches ComfyUI-SeedVR2 `slicing.split_size: 4` (4 pixel frames = 1 latent frame per causal slice).
+const SLICING_SAMPLE_MIN_SIZE: usize = 4;
+const SLICING_LATENT_MIN_SIZE: usize = 1;
+
+/// Temporal causal-slicing state matching SeedVR2's `MemoryState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryState {
+    Disabled,
+    Initializing,
+    Active,
+}
+
+/// Ephemeral per-call temporal cache storing the last `(kt - stride_t)` input frames of each
+/// `CausalConv3d` across temporal slices so sliced encode/decode is mathematically identical
+/// to full-sequence causal conv3d while bounding peak VAE VRAM to ~5 frames regardless of batch size.
+struct CausalSliceCache {
+    slots: Vec<Option<Tensor>>,
+    cursor: usize,
+}
+
+impl CausalSliceCache {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    fn reset_cursor(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn next_slot(&mut self) -> &mut Option<Tensor> {
+        let idx = self.cursor;
+        self.cursor += 1;
+        if idx >= self.slots.len() {
+            self.slots.resize(idx + 1, None);
+        }
+        &mut self.slots[idx]
+    }
+}
+
+/// Extracts the last `mem_len` frames along `t_dim`, head-replicating frame 0 if `t < mem_len`.
+fn extract_causal_tail(x: &Tensor, t_dim: usize, mem_len: usize) -> CandleResult<Tensor> {
+    let t = x.dim(t_dim)?;
+    if t >= mem_len {
+        x.narrow(t_dim, t - mem_len, mem_len)?.contiguous()
+    } else {
+        let head = x.narrow(t_dim, 0, 1)?;
+        let mut parts = Vec::with_capacity(mem_len - t + 1);
+        for _ in 0..(mem_len - t) {
+            parts.push(head.clone());
+        }
+        parts.push(x.clone());
+        Tensor::cat(&parts, t_dim)?.contiguous()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Core 3D Primitives (GroupNorm, SiLU, CausalConv3d, Spatial Self-Attention)
@@ -263,21 +320,42 @@ impl CausalConv3d {
         &self,
         x: &Tensor,
         residual: Option<&Tensor>,
+        state: MemoryState,
+        cache: &mut CausalSliceCache,
         ws: &Mutex<SeedVR2CudaWorkspace>,
     ) -> CandleResult<Tensor> {
+        let mem_len = self.kt.saturating_sub(self.stride_t);
+        let (x_eff, causal_pad_head) = if state == MemoryState::Disabled || mem_len == 0 {
+            (x.clone(), true)
+        } else if state == MemoryState::Initializing {
+            let slot = cache.next_slot();
+            *slot = Some(extract_causal_tail(x, 1, mem_len)?);
+            (x.clone(), true)
+        } else {
+            // MemoryState::Active: prepend cached frames from previous slice (dim 1 = T in NTHWC)
+            let slot = cache.next_slot();
+            let prev = slot.take().ok_or_else(|| {
+                candle_core::Error::Msg("CausalConv3d Active state missing cached temporal tail".into())
+            })?;
+            let x_ext = Tensor::cat(&[&prev, x], 1)?.contiguous()?;
+            *slot = Some(extract_causal_tail(&x_ext, 1, mem_len)?);
+            (x_ext, false)
+        };
+
         match self.cuda_kernel.as_ref() {
             Some(CudaConvKernel::Pointwise1x1 { w_t }) => {
-                seedvr2_cuda::pointwise_1x1x1_nthwc(x, w_t, Some(&self.bias_1d), residual)
+                seedvr2_cuda::pointwise_1x1x1_nthwc(&x_eff, w_t, Some(&self.bias_1d), residual)
             }
             Some(CudaConvKernel::Winograd3x3 { u_3d, u_sum }) => {
                 seedvr2_cuda::wino_causal_conv3d_nthwc(
-                    x,
+                    &x_eff,
                     u_3d,
                     u_sum.as_ref(),
                     &self.bias_1d,
                     residual,
                     self.kt,
                     self.out_c,
+                    causal_pad_head,
                     ws,
                 )
             }
@@ -285,7 +363,7 @@ impl CausalConv3d {
                 w_im2col,
                 w_im2col_sum,
             }) => seedvr2_cuda::im2col_causal_conv3d_nthwc(
-                x,
+                &x_eff,
                 w_im2col,
                 w_im2col_sum.as_ref(),
                 &self.bias_1d,
@@ -295,6 +373,7 @@ impl CausalConv3d {
                 self.kw,
                 (self.stride_t, self.stride_h, self.stride_w),
                 self.asymmetric_spatial_pad,
+                causal_pad_head,
                 ws,
             ),
             None => Err(candle_core::Error::Msg(
@@ -316,17 +395,39 @@ impl CausalConv3d {
         }
     }
 
-    fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
-        let (_b, _in_c, t, _h, _w) = x.dims5()?;
+    fn forward_with_state(
+        &self,
+        x: &Tensor,
+        state: MemoryState,
+        cache: &mut CausalSliceCache,
+    ) -> CandleResult<Tensor> {
+        let mem_len = self.kt.saturating_sub(self.stride_t);
+        let (x_eff, causal_pad_head) = if state == MemoryState::Disabled || mem_len == 0 {
+            (x.clone(), true)
+        } else if state == MemoryState::Initializing {
+            let slot = cache.next_slot();
+            *slot = Some(extract_causal_tail(x, 2, mem_len)?);
+            (x.clone(), true)
+        } else {
+            let slot = cache.next_slot();
+            let prev = slot.take().ok_or_else(|| {
+                candle_core::Error::Msg("CausalConv3d Active state missing cached temporal tail".into())
+            })?;
+            let x_ext = Tensor::cat(&[&prev, x], 2)?.contiguous()?;
+            *slot = Some(extract_causal_tail(&x_ext, 2, mem_len)?);
+            (x_ext, false)
+        };
+
+        let (_b, _in_c, t, _h, _w) = x_eff.dims5()?;
         let kt = self.kt;
-        let pad_t = kt.saturating_sub(1);
+        let pad_t = if causal_pad_head { kt.saturating_sub(1) } else { 0 };
 
         let mut raw_frames = Vec::with_capacity(t);
         for ti in 0..t {
             let mut f = if t == 1 {
-                x.squeeze(2)?.contiguous()?
+                x_eff.squeeze(2)?.contiguous()?
             } else {
-                x.i((.., .., ti, .., ..))?.contiguous()?
+                x_eff.i((.., .., ti, .., ..))?.contiguous()?
             };
             if self.asymmetric_spatial_pad {
                 f = f.pad_with_zeros(2, 0, 1)?.pad_with_zeros(3, 0, 1)?;
@@ -336,7 +437,7 @@ impl CausalConv3d {
 
         let t_pad = t + pad_t;
         let t_out = if self.stride_t == 1 {
-            t
+            if causal_pad_head { t } else { t + 1 - kt }
         } else {
             (t_pad - kt) / self.stride_t + 1
         };
@@ -345,7 +446,7 @@ impl CausalConv3d {
         let mut out_frames = Vec::with_capacity(t_out);
         for ti in 0..t_out {
             let t_start = ti * self.stride_t;
-            let y_sum = if t_start == 0 {
+            let y_sum = if causal_pad_head && t_start == 0 {
                 if let Some(k_all) = &self.kernel_sum_all {
                     raw_frames[0].conv2d(k_all, self.pad_h, self.stride_h, 1, 1)?
                 } else {
@@ -378,6 +479,12 @@ impl CausalConv3d {
         } else {
             Tensor::cat(&out_frames, 2)
         }
+    }
+
+    #[cfg(test)]
+    fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
+        let mut cache = CausalSliceCache::new();
+        self.forward_with_state(x, MemoryState::Disabled, &mut cache)
     }
 }
 
@@ -444,26 +551,33 @@ impl ResnetBlock3D {
     fn forward_nthwc_cuda(
         &self,
         x: &Tensor,
+        state: MemoryState,
+        cache: &mut CausalSliceCache,
         ws: &Mutex<SeedVR2CudaWorkspace>,
     ) -> CandleResult<Tensor> {
         let h = self.norm1.forward_nthwc_cuda(x, true)?;
-        let h = self.conv1.forward_nthwc_cuda(&h, None, ws)?;
+        let h = self.conv1.forward_nthwc_cuda(&h, None, state, cache, ws)?;
         let h = self.norm2.forward_nthwc_cuda(&h, true)?;
         let residual = match &self.conv_shortcut {
-            Some(sc) => sc.forward_nthwc_cuda(x, None, ws)?,
+            Some(sc) => sc.forward_nthwc_cuda(x, None, state, cache, ws)?,
             None => x.clone(),
         };
         // Fused Winograd/conv2 + bias + residual addition in a single pass!
-        self.conv2.forward_nthwc_cuda(&h, Some(&residual), ws)
+        self.conv2.forward_nthwc_cuda(&h, Some(&residual), state, cache, ws)
     }
 
-    fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
+    fn forward(
+        &self,
+        x: &Tensor,
+        state: MemoryState,
+        cache: &mut CausalSliceCache,
+    ) -> CandleResult<Tensor> {
         let h = silu(&self.norm1.forward(x)?)?;
-        let h = self.conv1.forward(&h)?;
+        let h = self.conv1.forward_with_state(&h, state, cache)?;
         let h = silu(&self.norm2.forward(&h)?)?;
-        let h = self.conv2.forward(&h)?;
+        let h = self.conv2.forward_with_state(&h, state, cache)?;
         let residual = match &self.conv_shortcut {
-            Some(sc) => sc.forward(x)?,
+            Some(sc) => sc.forward_with_state(x, state, cache)?,
             None => x.clone(),
         };
         residual + h
@@ -615,35 +729,48 @@ impl Upsample3D {
     fn forward_nthwc_cuda(
         &self,
         x: &Tensor,
+        state: MemoryState,
+        cache: &mut CausalSliceCache,
         ws: &Mutex<SeedVR2CudaWorkspace>,
     ) -> CandleResult<Tensor> {
         let (_b, _t, _h, _w, c) = x.dims5()?;
         // Fuse upscale_conv bias directly into pixel_shuffle_3d (saves 12 GB DRAM roundtrip per tile!)
         let up = self.upscale_conv.forward_pointwise_no_bias_cuda(x)?;
+        let remove_head = state != MemoryState::Active;
         let shuffled = seedvr2_cuda::pixel_shuffle_3d_nthwc(
             &up,
             &self.upscale_conv.bias_1d,
             c,
             self.temporal_upsample,
+            remove_head,
         )?;
-        self.conv.forward_nthwc_cuda(&shuffled, None, ws)
+        self.conv.forward_nthwc_cuda(&shuffled, None, state, cache, ws)
     }
 
-    fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
+    fn forward(
+        &self,
+        x: &Tensor,
+        state: MemoryState,
+        cache: &mut CausalSliceCache,
+    ) -> CandleResult<Tensor> {
         let (b, c, t, h, w) = x.dims5()?;
-        let up = self.upscale_conv.forward(x)?;
+        let up = self.upscale_conv.forward_with_state(x, state, cache)?;
         let shuffled = if self.temporal_upsample {
             let y = up
                 .reshape(&[b, 2, 2, 2, c, t, h, w][..])?
                 .permute(&[0, 4, 5, 3, 6, 1, 7, 2][..])?
                 .contiguous()?
                 .reshape((b, c, t * 2, h * 2, w * 2))?;
-            if t * 2 > 2 {
-                let head = y.narrow(2, 0, 1)?;
-                let tail = y.narrow(2, 2, t * 2 - 2)?;
-                Tensor::cat(&[head, tail], 2)?
+            if state != MemoryState::Active {
+                if t * 2 > 2 {
+                    let head = y.narrow(2, 0, 1)?;
+                    let tail = y.narrow(2, 2, t * 2 - 2)?;
+                    Tensor::cat(&[head, tail], 2)?
+                } else {
+                    y.narrow(2, 0, 1)?.contiguous()?
+                }
             } else {
-                y.narrow(2, 0, 1)?.contiguous()?
+                y
             }
         } else {
             up.reshape(&[b, 2, 2, c, t, h, w][..])?
@@ -651,7 +778,7 @@ impl Upsample3D {
                 .contiguous()?
                 .reshape((b, c, t, h * 2, w * 2))?
         };
-        self.conv.forward(&shuffled)
+        self.conv.forward_with_state(&shuffled, state, cache)
     }
 }
 
@@ -863,25 +990,31 @@ impl SeedVR2Vae {
         })
     }
 
-    /// Encode video/image tensor `[B, 3, T, H, W]` in `[-1, 1]` to scaled latents `[B, 16, T_lat, H/8, W/8]`.
-    pub fn encode(&self, x: &Tensor) -> CandleResult<Tensor> {
+    fn encode_slice(
+        &self,
+        x: &Tensor,
+        state: MemoryState,
+        cache: &mut CausalSliceCache,
+    ) -> CandleResult<Tensor> {
+        cache.reset_cursor();
         #[cfg(feature = "cuda")]
         if self.use_cuda_nthwc && x.device().is_cuda() {
             let mut h = seedvr2_cuda::ncthw_to_nthwc(&x.to_dtype(self.dtype)?)?;
-            h = self.enc_conv_in.forward_nthwc_cuda(&h, None, &self.cuda_ws)?;
+            h = self.enc_conv_in.forward_nthwc_cuda(&h, None, state, cache, &self.cuda_ws)?;
             for blk in &self.enc_down_blocks {
                 for res in &blk.resnets {
-                    h = res.forward_nthwc_cuda(&h, &self.cuda_ws)?;
+                    h = res.forward_nthwc_cuda(&h, state, cache, &self.cuda_ws)?;
                 }
                 if let Some(ds) = &blk.downsampler {
-                    h = ds.forward_nthwc_cuda(&h, None, &self.cuda_ws)?;
+                    h = ds.forward_nthwc_cuda(&h, None, state, cache, &self.cuda_ws)?;
                 }
             }
-            h = self.enc_mid_res0.forward_nthwc_cuda(&h, &self.cuda_ws)?;
+            h = self.enc_mid_res0.forward_nthwc_cuda(&h, state, cache, &self.cuda_ws)?;
             h = self.enc_mid_attn.forward_nthwc_cuda(&h)?;
-            h = self.enc_mid_res1.forward_nthwc_cuda(&h, &self.cuda_ws)?;
+            h = self.enc_mid_res1.forward_nthwc_cuda(&h, state, cache, &self.cuda_ws)?;
             h = self.enc_norm_out.forward_nthwc_cuda(&h, true)?;
-            let moments_nthwc = self.enc_conv_out.forward_nthwc_cuda(&h, None, &self.cuda_ws)?;
+            let moments_nthwc =
+                self.enc_conv_out.forward_nthwc_cuda(&h, None, state, cache, &self.cuda_ws)?;
             let moments = seedvr2_cuda::nthwc_to_ncthw(&moments_nthwc)?;
             let mean = moments.narrow(1, 0, 16)?.contiguous()?;
             return mean
@@ -890,69 +1023,124 @@ impl SeedVR2Vae {
                 .to_dtype(self.dtype);
         }
 
-        let mut h = self.enc_conv_in.forward(&x.to_dtype(self.dtype)?)?;
+        let mut h = self.enc_conv_in.forward_with_state(&x.to_dtype(self.dtype)?, state, cache)?;
         for blk in &self.enc_down_blocks {
             for res in &blk.resnets {
-                h = res.forward(&h)?;
+                h = res.forward(&h, state, cache)?;
             }
             if let Some(ds) = &blk.downsampler {
-                h = ds.forward(&h)?;
+                h = ds.forward_with_state(&h, state, cache)?;
             }
         }
-        h = self.enc_mid_res0.forward(&h)?;
+        h = self.enc_mid_res0.forward(&h, state, cache)?;
         h = self.enc_mid_attn.forward(&h)?;
-        h = self.enc_mid_res1.forward(&h)?;
+        h = self.enc_mid_res1.forward(&h, state, cache)?;
         h = silu(&self.enc_norm_out.forward(&h)?)?;
-        let moments = self.enc_conv_out.forward(&h)?;
+        let moments = self.enc_conv_out.forward_with_state(&h, state, cache)?;
         let mean = moments.narrow(1, 0, 16)?.contiguous()?;
         mean.to_dtype(DType::F32)?
             .affine(self.scaling_factor, 0.0)?
             .to_dtype(self.dtype)
     }
 
+    /// Encode video/image tensor `[B, 3, T, H, W]` in `[-1, 1]` to scaled latents `[B, 16, T_lat, H/8, W/8]`.
+    /// Automatically applies exact causal temporal slicing (`split_size = 4`, matching ComfyUI-SeedVR2)
+    /// when `T > 5` so peak VAE activation VRAM stays constant even for `batch_size = 49..97` at 1080p/4K.
+    pub fn encode(&self, x: &Tensor) -> CandleResult<Tensor> {
+        let t = x.dim(2)?;
+        let mut cache = CausalSliceCache::new();
+        if t > 1 + SLICING_SAMPLE_MIN_SIZE && (t - 1) % SLICING_SAMPLE_MIN_SIZE == 0 {
+            let num_slices = (t - 1) / SLICING_SAMPLE_MIN_SIZE;
+            let mut out_slices = Vec::with_capacity(num_slices);
+            // Slice 0: frames 0..5 (MemoryState::Initializing)
+            let s0 = x.narrow(2, 0, 1 + SLICING_SAMPLE_MIN_SIZE)?.contiguous()?;
+            out_slices.push(self.encode_slice(&s0, MemoryState::Initializing, &mut cache)?);
+            // Subsequent slices: 4 frames each (MemoryState::Active)
+            for idx in 1..num_slices {
+                let start = 1 + idx * SLICING_SAMPLE_MIN_SIZE;
+                let si = x.narrow(2, start, SLICING_SAMPLE_MIN_SIZE)?.contiguous()?;
+                out_slices.push(self.encode_slice(&si, MemoryState::Active, &mut cache)?);
+            }
+            Tensor::cat(&out_slices, 2)
+        } else {
+            self.encode_slice(x, MemoryState::Disabled, &mut cache)
+        }
+    }
+
+    fn decode_slice(
+        &self,
+        unscaled: &Tensor,
+        state: MemoryState,
+        cache: &mut CausalSliceCache,
+    ) -> CandleResult<Tensor> {
+        cache.reset_cursor();
+        #[cfg(feature = "cuda")]
+        if self.use_cuda_nthwc && unscaled.device().is_cuda() {
+            let mut h = seedvr2_cuda::ncthw_to_nthwc(unscaled)?;
+            h = self.dec_conv_in.forward_nthwc_cuda(&h, None, state, cache, &self.cuda_ws)?;
+            h = self.dec_mid_res0.forward_nthwc_cuda(&h, state, cache, &self.cuda_ws)?;
+            h = self.dec_mid_attn.forward_nthwc_cuda(&h)?;
+            h = self.dec_mid_res1.forward_nthwc_cuda(&h, state, cache, &self.cuda_ws)?;
+            for blk in &self.dec_up_blocks {
+                for res in &blk.resnets {
+                    h = res.forward_nthwc_cuda(&h, state, cache, &self.cuda_ws)?;
+                }
+                if let Some(up) = &blk.upsampler {
+                    h = up.forward_nthwc_cuda(&h, state, cache, &self.cuda_ws)?;
+                }
+            }
+            h = self.dec_norm_out.forward_nthwc_cuda(&h, true)?;
+            let rgb_nthwc =
+                self.dec_conv_out.forward_nthwc_cuda(&h, None, state, cache, &self.cuda_ws)?;
+            let rgb = seedvr2_cuda::nthwc_to_ncthw(&rgb_nthwc)?;
+            return rgb.to_dtype(DType::F32)?.clamp(-1.0, 1.0);
+        }
+
+        let mut h = self.dec_conv_in.forward_with_state(unscaled, state, cache)?;
+        h = self.dec_mid_res0.forward(&h, state, cache)?;
+        h = self.dec_mid_attn.forward(&h)?;
+        h = self.dec_mid_res1.forward(&h, state, cache)?;
+        for blk in &self.dec_up_blocks {
+            for res in &blk.resnets {
+                h = res.forward(&h, state, cache)?;
+            }
+            if let Some(up) = &blk.upsampler {
+                h = up.forward(&h, state, cache)?;
+            }
+        }
+        h = silu(&self.dec_norm_out.forward(&h)?)?;
+        let rgb = self.dec_conv_out.forward_with_state(&h, state, cache)?;
+        rgb.to_dtype(DType::F32)?.clamp(-1.0, 1.0)
+    }
+
     /// Decode scaled latents `[B, 16, T_lat, H/8, W/8]` back to `[B, 3, T, H, W]` in `[-1, 1]`.
+    /// Automatically applies exact causal temporal slicing (`latent_min_size = 1`, matching ComfyUI-SeedVR2)
+    /// when `T_lat > 2` so peak VAE activation VRAM stays constant even for `batch_size = 49..97` at 1080p/4K.
     pub fn decode(&self, latents: &Tensor) -> CandleResult<Tensor> {
         let unscaled = latents
             .to_dtype(DType::F32)?
             .affine(1.0 / self.scaling_factor, 0.0)?
             .to_dtype(self.dtype)?;
-
-        #[cfg(feature = "cuda")]
-        if self.use_cuda_nthwc && unscaled.device().is_cuda() {
-            let mut h = seedvr2_cuda::ncthw_to_nthwc(&unscaled)?;
-            h = self.dec_conv_in.forward_nthwc_cuda(&h, None, &self.cuda_ws)?;
-            h = self.dec_mid_res0.forward_nthwc_cuda(&h, &self.cuda_ws)?;
-            h = self.dec_mid_attn.forward_nthwc_cuda(&h)?;
-            h = self.dec_mid_res1.forward_nthwc_cuda(&h, &self.cuda_ws)?;
-            for blk in &self.dec_up_blocks {
-                for res in &blk.resnets {
-                    h = res.forward_nthwc_cuda(&h, &self.cuda_ws)?;
-                }
-                if let Some(up) = &blk.upsampler {
-                    h = up.forward_nthwc_cuda(&h, &self.cuda_ws)?;
-                }
+        let t_lat = unscaled.dim(2)?;
+        let mut cache = CausalSliceCache::new();
+        if t_lat > 1 + SLICING_LATENT_MIN_SIZE {
+            let num_slices = (t_lat - 1 + SLICING_LATENT_MIN_SIZE - 1) / SLICING_LATENT_MIN_SIZE;
+            let mut out_slices = Vec::with_capacity(num_slices);
+            // Slice 0: latents 0..2 -> 5 pixel frames (MemoryState::Initializing)
+            let s0 = unscaled.narrow(2, 0, 1 + SLICING_LATENT_MIN_SIZE)?.contiguous()?;
+            out_slices.push(self.decode_slice(&s0, MemoryState::Initializing, &mut cache)?);
+            // Subsequent slices: 1 latent -> 4 pixel frames each (MemoryState::Active)
+            let mut cursor = 1 + SLICING_LATENT_MIN_SIZE;
+            while cursor < t_lat {
+                let len = (t_lat - cursor).min(SLICING_LATENT_MIN_SIZE);
+                let si = unscaled.narrow(2, cursor, len)?.contiguous()?;
+                out_slices.push(self.decode_slice(&si, MemoryState::Active, &mut cache)?);
+                cursor += len;
             }
-            h = self.dec_norm_out.forward_nthwc_cuda(&h, true)?;
-            let rgb_nthwc = self.dec_conv_out.forward_nthwc_cuda(&h, None, &self.cuda_ws)?;
-            let rgb = seedvr2_cuda::nthwc_to_ncthw(&rgb_nthwc)?;
-            return rgb.to_dtype(DType::F32)?.clamp(-1.0, 1.0);
+            Tensor::cat(&out_slices, 2)
+        } else {
+            self.decode_slice(&unscaled, MemoryState::Disabled, &mut cache)
         }
-
-        let mut h = self.dec_conv_in.forward(&unscaled)?;
-        h = self.dec_mid_res0.forward(&h)?;
-        h = self.dec_mid_attn.forward(&h)?;
-        h = self.dec_mid_res1.forward(&h)?;
-        for blk in &self.dec_up_blocks {
-            for res in &blk.resnets {
-                h = res.forward(&h)?;
-            }
-            if let Some(up) = &blk.upsampler {
-                h = up.forward(&h)?;
-            }
-        }
-        h = silu(&self.dec_norm_out.forward(&h)?)?;
-        let rgb = self.dec_conv_out.forward(&h)?;
-        rgb.to_dtype(DType::F32)?.clamp(-1.0, 1.0)
     }
 }
 
@@ -1008,8 +1196,90 @@ mod tests {
             temporal_upsample: true,
         };
         let x = Tensor::zeros((1, 4, 2, 8, 8), DType::F32, &dev)?;
-        let y = up_t.forward(&x)?;
+        let mut cache = CausalSliceCache::new();
+        let y = up_t.forward(&x, MemoryState::Disabled, &mut cache)?;
         assert_eq!(y.dims5()?, (1, 4, 3, 16, 16));
+        Ok(())
+    }
+
+    #[test]
+    fn test_causal_temporal_slicing_matches_unsliced_exact() -> CandleResult<()> {
+        let dev = Device::Cpu;
+        // Deterministic non-zero weights and inputs to prove exact mathematical equivalence
+        let make_tensor = |shape: &[usize], seed: usize| -> CandleResult<Tensor> {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n)
+                .map(|i| (((i.wrapping_mul(31).wrapping_add(seed * 17)) % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            Tensor::from_vec(v, shape, &dev)
+        };
+
+        // 1. CausalConv3d stride_t=1 (T=9 -> sliced [5, 4])
+        let c1 = CausalConv3d::from_tensors(
+            make_tensor(&[4, 4, 3, 3, 3], 1)?,
+            make_tensor(&[4], 2)?,
+            (1, 1, 1),
+            false,
+            false,
+        )?;
+        let x9 = make_tensor(&[1, 4, 9, 8, 8], 3)?;
+        let y_full = c1.forward(&x9)?;
+        let mut cache = CausalSliceCache::new();
+        cache.reset_cursor();
+        let y_s0 = c1.forward_with_state(&x9.narrow(2, 0, 5)?, MemoryState::Initializing, &mut cache)?;
+        cache.reset_cursor();
+        let y_s1 = c1.forward_with_state(&x9.narrow(2, 5, 4)?, MemoryState::Active, &mut cache)?;
+        let y_sliced = Tensor::cat(&[&y_s0, &y_s1], 2)?;
+        let diff1 = (&y_full - &y_sliced)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+        assert!(diff1 < 1e-5, "stride_t=1 causal slice mismatch: max_diff={}", diff1);
+
+        // 2. CausalConv3d stride_t=2 (Downsample3D, T=9 -> sliced [5, 4])
+        let ds = CausalConv3d::from_tensors(
+            make_tensor(&[4, 4, 3, 3, 3], 4)?,
+            make_tensor(&[4], 5)?,
+            (2, 2, 2),
+            true,
+            false,
+        )?;
+        let d_full = ds.forward(&x9)?;
+        let mut d_cache = CausalSliceCache::new();
+        d_cache.reset_cursor();
+        let d_s0 = ds.forward_with_state(&x9.narrow(2, 0, 5)?, MemoryState::Initializing, &mut d_cache)?;
+        d_cache.reset_cursor();
+        let d_s1 = ds.forward_with_state(&x9.narrow(2, 5, 4)?, MemoryState::Active, &mut d_cache)?;
+        let d_sliced = Tensor::cat(&[&d_s0, &d_s1], 2)?;
+        let diff2 = (&d_full - &d_sliced)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+        assert!(diff2 < 1e-5, "stride_t=2 causal slice mismatch: max_diff={}", diff2);
+
+        // 3. Upsample3D temporal_upsample=true (T_lat=3 -> T_out=5, sliced [2, 1])
+        let up = Upsample3D {
+            upscale_conv: CausalConv3d::from_tensors(
+                make_tensor(&[32, 4, 1, 1, 1], 6)?,
+                make_tensor(&[32], 7)?,
+                (1, 1, 1),
+                false,
+                false,
+            )?,
+            conv: CausalConv3d::from_tensors(
+                make_tensor(&[4, 4, 3, 3, 3], 8)?,
+                make_tensor(&[4], 9)?,
+                (1, 1, 1),
+                false,
+                false,
+            )?,
+            temporal_upsample: true,
+        };
+        let z3 = make_tensor(&[1, 4, 3, 4, 4], 10)?;
+        let mut u_full_cache = CausalSliceCache::new();
+        let u_full = up.forward(&z3, MemoryState::Disabled, &mut u_full_cache)?;
+        let mut u_cache = CausalSliceCache::new();
+        u_cache.reset_cursor();
+        let u_s0 = up.forward(&z3.narrow(2, 0, 2)?, MemoryState::Initializing, &mut u_cache)?;
+        u_cache.reset_cursor();
+        let u_s1 = up.forward(&z3.narrow(2, 2, 1)?, MemoryState::Active, &mut u_cache)?;
+        let u_sliced = Tensor::cat(&[&u_s0, &u_s1], 2)?;
+        let diff3 = (&u_full - &u_sliced)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+        assert!(diff3 < 1e-5, "Upsample3D causal slice mismatch: max_diff={}", diff3);
         Ok(())
     }
 }

@@ -333,7 +333,7 @@ extern "C" __global__ void wino_input_3d_vec4_bf16(
     const __nv_bfloat16* __restrict__ X, // [T, H, W, C_in]
     __nv_bfloat16* __restrict__ V,       // [16, strip_tiles, kt_eff * C_in]
     int T, int H, int W, int C_in,
-    int kt_orig, int kt_eff, int t_out_idx,
+    int pad_t, int kt_eff, int t_out_idx,
     int tile_start, int strip_tiles, int W_tiles
 ) {
     int tile_local = blockIdx.x;
@@ -346,12 +346,12 @@ extern "C" __global__ void wino_input_3d_vec4_bf16(
 
     int src_t;
     if (kt_eff > 1) {
-        int pad_t = kt_orig - 1;
         src_t = t_out_idx + k - pad_t;
         if (src_t < 0) src_t = 0;
         if (src_t >= T) src_t = T - 1;
     } else {
         src_t = t_out_idx;
+        if (src_t >= T) src_t = T - 1;
     }
 
     int h0 = ty * 2 - 1;
@@ -535,7 +535,7 @@ extern "C" __global__ void im2col_causal3d_nthwc_bf16(
     const __nv_bfloat16* __restrict__ X, // [T, H, W, C_in]
     __nv_bfloat16* __restrict__ col,     // [strip_h * W_out, kt_eff * kh * kw * C_in]
     int T, int H, int W, int C_in,
-    int kt_orig, int kt_eff, int kh, int kw,
+    int pad_t, int kt_eff, int kh, int kw,
     int stride_t, int stride_h, int stride_w,
     int pad_h_top, int pad_w_left,
     int t_out_idx,
@@ -545,7 +545,6 @@ extern "C" __global__ void im2col_causal3d_nthwc_bf16(
     size_t total = (size_t)strip_h * W_out * k_dim;
     size_t stride = (size_t)gridDim.x * blockDim.x;
     int t_start = t_out_idx * stride_t;
-    int pad_t = kt_orig - 1;
 
     for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
         int col_k = (int)(idx % k_dim);
@@ -645,9 +644,12 @@ extern "C" __global__ void pixel_shuffle_3d_nthwc_bf16(
     const __nv_bfloat16* __restrict__ bias, // [C_in] fused from upscale_conv!
     __nv_bfloat16* __restrict__ dst,
     int T_in, int H_in, int W_in, int C_out,
-    int temporal_upsample
+    int temporal_upsample,
+    int remove_head
 ) {
-    int T_out = temporal_upsample ? ((T_in * 2 > 2) ? (T_in * 2 - 1) : 1) : T_in;
+    int T_out = temporal_upsample
+        ? (remove_head ? ((T_in * 2 > 2) ? (T_in * 2 - 1) : 1) : (T_in * 2))
+        : T_in;
     int H_out = H_in * 2;
     int W_out = W_in * 2;
     int C_in = temporal_upsample ? (8 * C_out) : (4 * C_out);
@@ -667,7 +669,7 @@ extern "C" __global__ void pixel_shuffle_3d_nthwc_bf16(
             int wi = wo >> 1; int dy = wo & 1;
             int ti, in_ch;
             if (temporal_upsample) {
-                int t_full = (to == 0) ? 0 : (to + 1);
+                int t_full = remove_head ? ((to == 0) ? 0 : (to + 1)) : to;
                 ti = t_full >> 1;
                 int dz = t_full & 1;
                 in_ch = (((dx * 2 + dy) * 2 + dz) * C_out) + (c4 << 2);
@@ -702,7 +704,7 @@ extern "C" __global__ void pixel_shuffle_3d_nthwc_bf16(
             int wi = wo >> 1; int dy = wo & 1;
             int ti, in_ch;
             if (temporal_upsample) {
-                int t_full = (to == 0) ? 0 : (to + 1);
+                int t_full = remove_head ? ((to == 0) ? 0 : (to + 1)) : to;
                 ti = t_full >> 1;
                 int dz = t_full & 1;
                 in_ch = (((dx * 2 + dy) * 2 + dz) * C_out) + c;

@@ -354,7 +354,10 @@ fn make_720p_windows(t: usize, h: usize, w: usize, shifted: bool) -> Vec<Window3
     let resized_w = ((w as f64) * scale).round().max(1.0) as usize;
     let wh = ((resized_h + resized_nh - 1) / resized_nh).max(1);
     let ww = ((resized_w + resized_nw - 1) / resized_nw).max(1);
-    let wt = ((t.min(30) + resized_nt - 1) / resized_nt).max(1);
+    // Guarantee full temporal attention across chunked batches (t <= 8, i.e., batch_size <= 29)
+    // while matching official SeedVR2's wt = ceil(30 / 4) = 8 for long videos. Without this,
+    // batch_size <= 13 (t <= 4) collapses to wt = 1 (zero temporal attention across all 32 layers!).
+    let wt = ((t.min(30) + resized_nt - 1) / resized_nt).max(t.min(8)).max(1);
 
     let mut out = Vec::new();
     if !shifted {

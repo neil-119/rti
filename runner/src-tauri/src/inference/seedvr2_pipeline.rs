@@ -61,9 +61,16 @@ pub struct SeedVR2Config {
     /// Spatial overlap in pixels between adjacent tiles for feathered blending (default: 64).
     pub tile_overlap: usize,
     pub batch_size: usize,
+    /// Temporal overlap in frames between adjacent video chunks for raised-cosine cross-fading (default: 4; 5 aligns 4k+1 chunks on exact 4-frame latent strides).
+    #[serde(default = "default_temporal_overlap")]
+    pub temporal_overlap: usize,
     pub steps: usize,
     pub color_fix: SeedVR2ColorFix,
     pub seed: u64,
+}
+
+fn default_temporal_overlap() -> usize {
+    4
 }
 
 impl Default for SeedVR2Config {
@@ -76,8 +83,9 @@ impl Default for SeedVR2Config {
             aspect_ratio: None,
             tile_size: 768,
             tile_overlap: 64,
-            batch_size: 5, // 4k + 1 causal VAE alignment
-            steps: 1,      // SeedVR2 is 1-step distilled by default
+            batch_size: 5,       // 4k + 1 causal VAE alignment
+            temporal_overlap: 4, // smooth raised-cosine cross-fade across chunk seams
+            steps: 1,            // SeedVR2 is 1-step distilled by default
             color_fix: SeedVR2ColorFix::Wavelet,
             seed: 42,
         }
@@ -245,6 +253,68 @@ fn seeded_randn(shape: &[usize], seed: u64, device: &Device, dtype: DType) -> Re
         }
     }
     Ok(Tensor::from_vec(data, shape, device)?.to_dtype(dtype)?)
+}
+
+/// Builds overlapping temporal `(start, end)` chunk ranges covering `0..num_frames`.
+pub fn build_temporal_chunks(num_frames: usize, chunk_size: usize, temporal_overlap: usize) -> Vec<(usize, usize)> {
+    if num_frames == 0 {
+        return Vec::new();
+    }
+    let cs = chunk_size.max(1);
+    if num_frames <= cs {
+        return vec![(0, num_frames)];
+    }
+    let ov = temporal_overlap.min(cs.saturating_sub(1));
+    let stride = (cs - ov).max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < num_frames {
+        let end = (start + cs).min(num_frames);
+        chunks.push((start, end));
+        if end >= num_frames {
+            break;
+        }
+        start += stride;
+    }
+    chunks
+}
+
+/// Generates temporally-consistent initial latent noise `[1, C, T_lat, H_lat, W_lat]` where each
+/// latent frame `lt` is seeded by its global latent index `global_lat_start + lt`, so overlapping
+/// frames across adjacent chunks share correlated diffusion priors instead of popping textures.
+fn seeded_randn_temporal(
+    shape: &[usize],
+    base_seed: u64,
+    global_lat_start: usize,
+    tile_counter: usize,
+    device: &Device,
+    dtype: DType,
+) -> Result<Tensor, InferenceError> {
+    if shape.len() != 5 {
+        return seeded_randn(shape, base_seed.wrapping_add(tile_counter as u64), device, dtype);
+    }
+    let (b, c, t_lat, h_lat, w_lat) = (shape[0], shape[1], shape[2], shape[3], shape[4]);
+    let mut slices = Vec::with_capacity(t_lat);
+    for lt in 0..t_lat {
+        let global_t = (global_lat_start + lt) as u64;
+        let slice_seed = base_seed
+            ^ global_t.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (tile_counter as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        slices.push(seeded_randn(&[b, c, 1, h_lat, w_lat], slice_seed, device, dtype)?);
+    }
+    if slices.len() == 1 {
+        Ok(slices.pop().unwrap())
+    } else {
+        Ok(Tensor::cat(&slices, 2)?)
+    }
+}
+
+/// Smooth raised-cosine cross-fade weight in `(0, 1)` for overlap index `i` of `overlap_len`.
+fn raised_cosine_alpha(i: usize, overlap_len: usize) -> f32 {
+    if overlap_len == 0 {
+        return 1.0;
+    }
+    (0.5 * (1.0 - (std::f64::consts::PI * (i as f64 + 1.0) / (overlap_len as f64 + 1.0)).cos())) as f32
 }
 
 /// Pure-Rust separable 5-tap Gaussian blur (`[1, 4, 6, 4, 1] / 16`) for Wavelet color correction.
@@ -506,21 +576,26 @@ impl SeedVR2Pipeline {
         let tiles_y = build_tile_ranges(tgt_h, tile_sz, overlap);
         let total_tiles = tiles_x.len() * tiles_y.len();
 
-        // Temporal chunking (4k + 1 frames per chunk, default 5)
+        // Temporal chunking (4k + 1 frames per chunk) with raised-cosine temporal overlap blending
         let chunk_size = if is_video {
             let raw_bs = self.config.batch_size.max(1);
             if raw_bs == 1 { 1 } else { ((raw_bs - 1) / 4).max(1) * 4 + 1 }
         } else {
             1
         };
+        let t_overlap = if is_video && chunk_size > 1 {
+            self.config.temporal_overlap.min(chunk_size.saturating_sub(1))
+        } else {
+            0
+        };
+        let temporal_chunks = build_temporal_chunks(num_frames, chunk_size, t_overlap);
+        let total_chunks = temporal_chunks.len();
 
         let mut out_frames_u8: Vec<Vec<u8>> = Vec::with_capacity(num_frames);
-        let mut frame_cursor = 0usize;
-        let total_chunks = (num_frames + chunk_size - 1) / chunk_size;
-        let mut chunk_idx = 0usize;
+        let mut prev_tail_f32: Vec<Vec<f32>> = Vec::new();
+        let mut prev_end: usize = 0;
 
-        while frame_cursor < num_frames {
-            let end = (frame_cursor + chunk_size).min(num_frames);
+        for (chunk_idx, &(frame_cursor, end)) in temporal_chunks.iter().enumerate() {
             let slice = &cond_frames_f32[frame_cursor..end];
             let t_actual = slice.len();
 
@@ -583,12 +658,15 @@ impl SeedVR2Pipeline {
                     let cond_latents = resident.vae.encode(&cond_video)?;
                     let enc_s = t_enc.elapsed().as_secs_f64();
 
-                    // 2. SeedVR2 1-step (or multi-step) Flow-Matching Sampling
+                    // 2. SeedVR2 1-step (or multi-step) Flow-Matching Sampling with temporally consistent noise
                     let t_dit = Instant::now();
                     let steps = self.config.steps.max(1);
-                    let mut x = seeded_randn(
+                    let global_lat_start = frame_cursor / 4;
+                    let mut x = seeded_randn_temporal(
                         cond_latents.dims(),
-                        self.config.seed.wrapping_add((chunk_idx * 1024 + tile_counter) as u64),
+                        self.config.seed,
+                        global_lat_start,
+                        tile_counter,
                         &resident.device,
                         resident.dtype,
                     )?;
@@ -609,8 +687,8 @@ impl SeedVR2Pipeline {
                     let decoded = resident.vae.decode(&x)?;
                     let dec_s = t_dec.elapsed().as_secs_f64();
                     println!(
-                        "[SeedVR2 Timing] chunk {}/{} tile {}/{} ({}x{}x{}): vae_enc={:.2}s dit={:.2}s vae_dec={:.2}s",
-                        chunk_idx + 1, total_chunks, tile_counter, total_tiles, pad_tw, pad_th, t_aligned, enc_s, dit_s, dec_s
+                        "[SeedVR2 Timing] chunk {}/{} tile {}/{} ({}x{}x{}, overlap={}): vae_enc={:.2}s dit={:.2}s vae_dec={:.2}s",
+                        chunk_idx + 1, total_chunks, tile_counter, total_tiles, pad_tw, pad_th, t_aligned, t_overlap, enc_s, dit_s, dec_s
                     );
                     let dec_vec = decoded.flatten_all()?.to_vec1::<f32>()?;
                     let dec_t = decoded.dim(2)?;
@@ -640,7 +718,7 @@ impl SeedVR2Pipeline {
             // Normalize feathered tile weights & apply pure-Rust Wavelet/AdaIN color fix IN PARALLEL across frames!
             let t_post = Instant::now();
             let color_fix = self.config.color_fix;
-            let chunk_u8: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let mut chunk_f32: Vec<Vec<f32>> = std::thread::scope(|s| {
                 let handles: Vec<_> = (0..t_actual)
                     .map(|ti| {
                         let acc_ref = &accum_frames[ti];
@@ -657,7 +735,7 @@ impl SeedVR2Pipeline {
                                 rgb_f32[o + 2] = (acc_ref[o + 2] * inv_w).clamp(0.0, 1.0);
                             }
                             apply_color_fix_rgb(&mut rgb_f32, src_ref, tgt_w, tgt_h, color_fix);
-                            rgb_f32.into_iter().map(|v| (v * 255.0).round() as u8).collect::<Vec<u8>>()
+                            rgb_f32
                         })
                     })
                     .collect();
@@ -667,10 +745,37 @@ impl SeedVR2Pipeline {
                 "[SeedVR2 Timing] chunk {}/{} parallel post+colorfix ({} frames): {:.2}s",
                 chunk_idx + 1, total_chunks, t_actual, t_post.elapsed().as_secs_f64()
             );
-            out_frames_u8.extend(chunk_u8);
 
-            frame_cursor = end;
-            chunk_idx += 1;
+            // Smooth raised-cosine temporal cross-fade over the overlap with the previous chunk
+            let overlap_with_prev = prev_end.saturating_sub(frame_cursor).min(prev_tail_f32.len()).min(t_actual);
+            for i in 0..overlap_with_prev {
+                let alpha = raised_cosine_alpha(i, overlap_with_prev);
+                let one_minus = 1.0 - alpha;
+                let prev_f = &prev_tail_f32[i];
+                let curr_f = &chunk_f32[i];
+                let mut blended = Vec::with_capacity(curr_f.len());
+                for (a, b) in prev_f.iter().zip(curr_f.iter()) {
+                    blended.push(((a * one_minus + b * alpha).clamp(0.0, 1.0) * 255.0).round() as u8);
+                }
+                out_frames_u8.push(blended);
+            }
+            prev_tail_f32.clear();
+
+            // Hold back trailing overlap frames for the next chunk (if any)
+            let next_overlap = if let Some(&(next_start, _)) = temporal_chunks.get(chunk_idx + 1) {
+                end.saturating_sub(next_start).min(t_actual.saturating_sub(overlap_with_prev))
+            } else {
+                0
+            };
+            let emit_end = t_actual - next_overlap;
+            for f in chunk_f32.drain(overlap_with_prev..emit_end) {
+                out_frames_u8.push(f.into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect());
+            }
+            if next_overlap > 0 {
+                // Remaining tail frames in chunk_f32 (after draining overlap_with_prev..emit_end)
+                prev_tail_f32 = chunk_f32.drain(overlap_with_prev..).collect();
+            }
+            prev_end = end;
         }
 
         // Write final output (video via ffmpeg preserving original audio, or PNG image)
@@ -988,5 +1093,38 @@ mod tests {
         for v in &tgt_a {
             assert!((*v - 0.4).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn test_temporal_chunks_and_raised_cosine_overlap_exact_count() {
+        for &nf in &[1usize, 5, 9, 21, 50, 240] {
+            let chunks = build_temporal_chunks(nf, 21, 5);
+            assert!(!chunks.is_empty());
+            assert_eq!(chunks.first().unwrap().0, 0);
+            assert_eq!(chunks.last().unwrap().1, nf);
+            // Simulate exact frame emission count
+            let mut emitted = 0usize;
+            let mut prev_end = 0usize;
+            let mut prev_tail = 0usize;
+            for (ci, &(start, end)) in chunks.iter().enumerate() {
+                let t_actual = end - start;
+                let ov_prev = prev_end.saturating_sub(start).min(prev_tail).min(t_actual);
+                emitted += ov_prev;
+                let next_ov = chunks
+                    .get(ci + 1)
+                    .map(|&(ns, _)| end.saturating_sub(ns).min(t_actual.saturating_sub(ov_prev)))
+                    .unwrap_or(0);
+                emitted += (t_actual - next_ov) - ov_prev;
+                prev_tail = next_ov;
+                prev_end = end;
+            }
+            assert_eq!(emitted, nf, "Frame count mismatch for num_frames={}", nf);
+        }
+        let a0 = raised_cosine_alpha(0, 5);
+        let a2 = raised_cosine_alpha(2, 5);
+        let a4 = raised_cosine_alpha(4, 5);
+        assert!(a0 > 0.0 && a0 < 0.2);
+        assert!((a2 - 0.5).abs() < 1e-5);
+        assert!(a4 > 0.8 && a4 < 1.0);
     }
 }

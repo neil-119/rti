@@ -627,7 +627,11 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         },
         batch_size: {
           type: 'integer',
-          description: 'Temporal frames per chunk (4k+1 aligned, e.g., 5, 9, 13; default: 5)'
+          description: 'Temporal frames per chunk (4k+1 aligned, up to 97 with causal VAE slicing, e.g., 13, 21, 33, 41, 49, 65, 97; default: 5)'
+        },
+        temporal_overlap: {
+          type: 'integer',
+          description: 'Overlapping frames blended with raised-cosine cross-fade between adjacent chunks to eliminate temporal pops (default: 4; 5 or 9 aligns 4k+1 chunks on exact 4-frame latent strides)'
         },
         steps: {
           type: 'integer',
@@ -1514,7 +1518,10 @@ export async function executeMcpTool(
         payload.color_fix = args.color_fix.trim().toLowerCase();
       }
       if (typeof args.batch_size === 'number' && Number.isFinite(args.batch_size)) {
-        payload.batch_size = Math.min(33, Math.max(1, Math.round(args.batch_size)));
+        payload.batch_size = Math.min(97, Math.max(1, Math.round(args.batch_size)));
+      }
+      if (typeof args.temporal_overlap === 'number' && Number.isFinite(args.temporal_overlap)) {
+        payload.temporal_overlap = Math.min(32, Math.max(0, Math.round(args.temporal_overlap)));
       }
       if (typeof args.tile_size === 'number' && Number.isFinite(args.tile_size)) {
         payload.tile_size = Math.min(2048, Math.max(256, Math.round(args.tile_size)));

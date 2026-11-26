@@ -482,6 +482,12 @@ pub async fn process_job(
             .and_then(|v| v.as_u64())
             .map(|v| v as usize)
             .unwrap_or(5);
+        let seedvr2_temporal_overlap = job
+            .payload
+            .get("temporal_overlap")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(4);
         let seedvr2_aspect_ratio = job
             .payload
             .get("aspect_ratio")
@@ -1055,6 +1061,7 @@ pub async fn process_job(
                                 tile_size: seedvr2_tile_size,
                                 tile_overlap: seedvr2_tile_overlap,
                                 batch_size: seedvr2_batch_size,
+                                temporal_overlap: seedvr2_temporal_overlap,
                                 steps: req_clone.steps.unwrap_or(1).max(1),
                                 color_fix: crate::inference::seedvr2_pipeline::SeedVR2ColorFix::from_str_opt(
                                     seedvr2_color_fix.as_deref(),
