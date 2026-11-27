@@ -163,6 +163,16 @@ Read state directly via `resources/list` and `resources/read`:
   - Optional:
     - `label`: Track title (e.g., `"Main Trailer Score"`)
     - `lyrics`: `string` (omit or pass `"[Instrumental]"` for film scores/instrumentals; provide structured `[Verse]`/`[Chorus]` lyrics for vocal tracks)
+    - `duration_sec`: `number` (`10.0` to `600.0`, default `60.0`)
+    - `bpm`: `integer` (`30`–`300`)
+    - `keyscale`: `string` (e.g., `"D minor"`, `"C major"`, `"F# minor"`)
+    - `timesignature`: `string` (`"2"`, `"3"`, `"4"`, `"6"`)
+    - `vocal_language`: `string` (defaults to `"unknown"` for instrumental, `"en"` for vocal lyrics)
+    - `shift`: `number` (`1.0`, `2.0`, or `3.0`; default `3.0`)
+    - `infer_method`: `"ode"` (default) | `"sde"`
+    - `seed`: `integer` (deterministic seed)
+    - `reference_audio_path`: `string` (optional reference WAV for timbre conditioning)
+    - `runner_id`: `string` (specific runner ID with `ace-step-1.5` installed)
 - **`rti_generate_image`** — **Default local image generator (up to 4K).** Runs pure-Rust Candle **SenseNova-U1.6-8B-MoT** (`NEO-unify` VAE-free Mixture-of-Transformers, Apache 2.0, zero Python, strictly `.safetensors`-only) with optional 4-step or 8-step distilled `.safetensors` LoRAs.
   - Required: `prompt` (`string` — English or Chinese description; wrap desired rendered text in quotes)
   - Optional:
@@ -175,29 +185,25 @@ Read state directly via `resources/list` and `resources/read`:
 - **`rti_edit_image`** — **Pure-Rust Candle SenseNova-U1.6-8B-MoT single & multi-reference image editor** (relighting, object replacement, wardrobe/style edits, subject transfer across `Image-1`, `Image-2`, ...).
   - Required: `prompt` (`string` — editing instruction referencing `Image-1`, `Image-2`, ... when passing multiple images) **plus** at least one of `source_take_id`, `source_asset_id`, or `reference_image_paths` (`string[]`)
   - Optional: `model_id` (default `"sensenova-u1.6-int8-convrot.safetensors"`; also supports `"sensenova-u1.5-8b-mot-tailsteer.safetensors"` for long multi-turn chains), `fast_lora` (`"4step"` | `"8step"` | `"none"`), `lora_strength`, `aspect_ratio`, `width`, `height`, `pixel_budget`, `steps`, `cfg_scale`, `img_cfg_scale` (default `1.0`; `> 1.0` enables dual image+text CFG), `cfg_norm`, `timestep_shift`, `seed`, `label`, `runner_id`
-- **`rti_upscale_take`** — **Pure-Rust Candle SeedVR2 1-step video & image super-resolution / restoration** (`Comfy-Org/SeedVR2`, strictly `.safetensors`-only, zero Python). Preserves original audio tracks on video takes and applies Wavelet/AdaIN color fix.
+- **`rti_upscale_take`** — **Pure-Rust Candle + Custom CUDA SeedVR2 1-step video & image super-resolution / restoration** (`Comfy-Org/SeedVR2`, strictly `.safetensors`-only, zero Python). Preserves original audio tracks on video takes and applies Wavelet/AdaIN color fix.
+  - **Automatic engine optimizations (always on — no flags needed):** ComfyUI-exact **causal temporal VAE slicing** (`split_size = 4` pixel frames / `1` latent frame, keeping VAE VRAM constant regardless of `batch_size`), custom CUDA NTHWC Winograd `F(2×2, 3×3)` + GroupNorm + 3D Pixel-Shuffle kernels, full temporal window attention (`wt = t.min(8)`), and raised-cosine temporal chunk blending.
   - Required: `source_take_id` (existing completed take ID) **or** `source_asset_id` (direct `.mp4`/`.png`/`.jpg` asset filename)
   - Optional:
     - `model_id`: `.safetensors` variant (default `"seedvr2-3b-int8-convrot.safetensors"`; also supports `seedvr2-3b-fp8-e4m3fn.safetensors`, `seedvr2-3b-fp16.safetensors`, `seedvr2-7b-int8-convrot.safetensors`, `seedvr2-7b-sharp-int8-convrot.safetensors`, `seedvr2-7b-fp16.safetensors`)
     - `upscale_factor`: `number` (`1.0`–`4.0`, default `2.0`)
     - `target_resolution`: `integer` (optional short-side target in pixels, e.g., `1080`, `1440`, or `2160` for 4K)
     - `aspect_ratio`: `string` (optional target aspect ratio, e.g. `"16:9"` to center-crop & conform to exact `3840×2160` 4K or `1920×1080` 1080p)
-    - `tile_size`: `integer` (spatial tile size in pixels for constant-VRAM 4K tiled restoration, default `768`)
+    - `batch_size`: `integer` (`1`–`97`, `4k+1` aligned; server default `5`, **always pass `49` on video for steady faces/pans** — small `batch_size <= 13` causes frame-to-frame skin shimmer/waviness)
+    - `temporal_overlap`: `integer` (`0`–`32`; default `4`, **pass `9` with `batch_size: 49`** or `5` with `batch_size: 21` to align on exact 4-frame latent strides)
+    - `tile_size`: `integer` (`256`–`2048`, default `768`; **pass `1024`** for 1080p/4K with `batch_size: 49` — avoid combining `tile_size: 2048` with `batch_size >= 49` at `1080p`+ to prevent DiT/cache OOM)
     - `tile_overlap`: `integer` (feathered overlap between adjacent spatial tiles in pixels, default `64`)
     - `color_fix`: `"wavelet"` (default) | `"adain"` | `"none"`
-    - `batch_size`: `integer` (temporal frames per chunk, `4k+1` aligned, default `5`)
     - `steps`: `integer` (default `1` for SeedVR2 1-step distillation)
     - `seed`, `label`, `runner_id`
-    - `duration_sec`: `number` (`10.0` to `600.0`, default `60.0`)
-    - `bpm`: `integer` (`30`–`300`)
-    - `keyscale`: `string` (e.g., `"D minor"`, `"C major"`, `"F# minor"`)
-    - `timesignature`: `string` (`"2"`, `"3"`, `"4"`, `"6"`)
-    - `vocal_language`: `string` (defaults to `"unknown"` for instrumental, `"en"` for vocal lyrics)
-    - `shift`: `number` (`1.0`, `2.0`, or `3.0`; default `3.0`)
-    - `infer_method`: `"ode"` (default) | `"sde"`
-    - `seed`: `integer` (deterministic seed)
-    - `reference_audio_path`: `string` (optional reference WAV for timbre conditioning)
-    - `runner_id`: `string` (specific runner ID with `ace-step-1.5` installed)
+  - **Recommended presets by runner GPU:**
+    - **DGX Spark (128 GB unified) / RTX 5090 (32 GB) — Video 1080p or 4K:** `{ target_resolution: 1080 | 2160, aspect_ratio: "16:9", batch_size: 49, temporal_overlap: 9, tile_size: 1024, color_fix: "wavelet" }`
+    - **Consumer 16 GB GPU (RTX 4080 / 5070 Ti / 5080) — Video:** `{ batch_size: 21 | 33, temporal_overlap: 5 | 9, tile_size: 768 | 1024, color_fix: "wavelet" }`
+    - **Still Images:** `{ batch_size: 1, temporal_overlap: 0, tile_size: 1024, color_fix: "wavelet" }`
 - **`rti_upsert_profile` / `rti_get_profile` / `rti_list_profiles`** — Create and inspect Continuity Profiles (character/set bible, `forbidden_terms`, `audio_policy: "diegetic_only"` enforcing `non_diegetic_music: N/A`, canonical reference images, default seed).
 - **`rti_extract_continuation`** — Extract exact final PNG frame and trailing 0.25s stereo WAV tail from a completed take for seamless shot-to-shot chaining.
 - **`rti_cancel_job`** — Cancel a queued or running job or take.

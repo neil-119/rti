@@ -2232,7 +2232,24 @@ pub fn generate_minimax_h3_video_with_options(
             .permute((1, 2, 3, 0))? // [T, H, W, 3]
             .contiguous()?;
         let bytes_t = ((hw3 * 255.0)?.round()?.clamp(0.0f32, 255.0f32)?).to_dtype(DType::U8)?;
-        let flat = bytes_t.flatten_all()?.to_vec1::<u8>()?;
+        let mut flat = bytes_t.flatten_all()?.to_vec1::<u8>()?;
+        // In I2VA/FL2VA mode, pi-H3 pins conditioning latent 0 (and last latent for FL2VA) at
+        // clean timestep t_emb=0.999 rather than the final denoising sigma, causing SolH3DWDHead
+        // to decode that single pinned boundary frame as a gray checkerboard grid. Replace the
+        // pinned boundary frame with its adjacent clean decoded frame to keep exact A/V sync.
+        let frame_bytes = width * height * 3;
+        if t_dec >= 2 && flat.len() >= 2 * frame_bytes {
+            if opts.first_frame_path.is_some() || opts.latent_tail_path.is_some() {
+                flat.copy_within(frame_bytes..2 * frame_bytes, 0);
+                println!("[RTI Pure Rust DWD] Replaced pinned I2VA Frame-0 checkerboard with clean Frame 1");
+            }
+            if opts.last_frame_path.is_some() {
+                let last_off = (t_dec - 1) * frame_bytes;
+                let prev_off = (t_dec - 2) * frame_bytes;
+                flat.copy_within(prev_off..last_off, last_off);
+                println!("[RTI Pure Rust DWD] Replaced pinned FL2VA final-frame checkerboard with clean Frame {}", t_dec - 2);
+            }
+        }
         println!(
             "[RTI Pure Rust MiniMax-H3] Stage 3A (DWD) complete: decoded {} RGB24 frames ({}x{}) without Video VAE",
             t_dec, width, height

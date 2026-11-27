@@ -1150,14 +1150,14 @@ impl Qwen3MoTBlock {
             let q_c = q.narrow(2, q_start, q_len)?.contiguous()?;
             let mut scores = (q_c.matmul(&kt)?.to_dtype(DType::F32)? * self.scaling)?;
             if let Some(m) = attn_mask {
-                let m_c = m.narrow(2, q_start, q_len)?;
+                let m_c = m.narrow(2, q_start, q_len)?.contiguous()?;
                 scores = scores.broadcast_add(&m_c)?;
             }
             let probs = candle_nn::ops::softmax_last_dim(&scores)?.to_dtype(orig_dtype)?;
             chunks.push(probs.matmul(&v_exp)?);
             q_start += q_len;
         }
-        Tensor::cat(&chunks, 2)
+        Tensor::cat(&chunks, 2)?.contiguous()
     }
 
     #[allow(clippy::too_many_arguments)]
