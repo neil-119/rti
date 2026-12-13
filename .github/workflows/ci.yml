@@ -25,6 +25,11 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: server/pnpm-lock.yaml
+      - name: Install FFmpeg & ensure local models dir
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          mkdir -p models
       - name: Install & Build
         run: |
           pnpm --dir server install --frozen-lockfile || pnpm --dir server install
