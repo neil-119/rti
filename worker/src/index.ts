@@ -54,6 +54,27 @@ function getBaseUrl(req: Request, env: Env): string {
   return `${url.protocol}//${url.host}`;
 }
 
+function toHex(bytes: Uint8Array): string {
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function hashPasswordPbkdf2(password: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations: 100_000, hash: 'SHA-256' },
+    keyMaterial,
+    256
+  );
+  return `pbkdf2_sha256$100000$${toHex(salt)}$${toHex(new Uint8Array(bits))}`;
+}
+
 export async function handleRequest(req: Request, env: Env, storeOverride?: RtiStore): Promise<Response> {
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders() });
@@ -70,8 +91,42 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
       service: 'rti-mcp-worker',
       storage: env.RTI_DB ? 'd1' : 'memory',
       assets: env.RTI_ASSETS ? 'r2' : 'none',
-      endpoints: { mcp: `${baseUrl}/mcp`, health: `${baseUrl}/healthz` }
+      endpoints: { mcp: `${baseUrl}/mcp`, signup: `${baseUrl}/api/signup`, health: `${baseUrl}/healthz` }
     });
+  }
+
+  // Public RTI Cloud account sign-up (salted PBKDF2-SHA256)
+  if (path === '/api/signup' && req.method === 'POST') {
+    const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body) return jsonResponse({ error: 'Invalid JSON payload' }, 400);
+    const name = String(body.name || '').trim();
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    const gpu = typeof body.gpu === 'string' && body.gpu.trim() ? body.gpu.trim().slice(0, 100) : null;
+
+    if (!name || name.length > 80) {
+      return jsonResponse({ error: 'Please provide a valid display name (1–80 chars).' }, 400);
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return jsonResponse({ error: 'Please provide a valid email address.' }, 400);
+    }
+    if (password.length < 10 || password.length > 128) {
+      return jsonResponse({ error: 'Password must be between 10 and 128 characters.' }, 400);
+    }
+
+    const password_hash = await hashPasswordPbkdf2(password);
+    const result = await store.createUser({
+      id: crypto.randomUUID(),
+      email,
+      name,
+      gpu,
+      password_hash,
+      created_at: Math.floor(Date.now() / 1000)
+    });
+    if (!result.created) {
+      return jsonResponse({ error: 'An account with this email already exists.' }, 409);
+    }
+    return jsonResponse({ ok: true, user: result.user }, 201);
   }
 
   // Public byte-range streaming for completed R2 assets

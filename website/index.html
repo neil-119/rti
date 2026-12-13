@@ -1,0 +1,1171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RTI — Real-Time Imagination | Your GPU. Your AI Film Studio. Pure Rust.</title>
+  <meta name="description" content="Turn your own GPU into a private AI film studio, controlled directly from your AI chat app. Generate video, images, music, and voices 100% locally in pure Rust." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #07090e;
+      --bg-elev: rgba(15, 19, 29, 0.72);
+      --bg-card: rgba(18, 23, 35, 0.65);
+      --border: rgba(255, 255, 255, 0.09);
+      --border-bright: rgba(255, 196, 118, 0.35);
+      --text: #f4f6fb;
+      --muted: #98a2b8;
+      --amber: #ffb454;
+      --amber-deep: #ff7a29;
+      --cyan: #5ce1ff;
+      --violet: #8b7bff;
+      --ok: #38e59d;
+      --danger: #ff6b7a;
+      --radius: 18px;
+      --maxw: 1180px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; background: var(--bg); color: var(--text); }
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Ambient full-bleed WebGL/Canvas starfield + black hole horizon */
+    #horizon-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 0;
+      pointer-events: none;
+    }
+
+    .film-grain {
+      position: fixed;
+      inset: 0;
+      z-index: 1;
+      pointer-events: none;
+      opacity: 0.035;
+      background-image: radial-gradient(rgba(255,255,255,0.6) 0.5px, transparent 0.5px);
+      background-size: 3px 3px;
+    }
+
+    .page-shell {
+      position: relative;
+      z-index: 2;
+    }
+
+    .container {
+      width: min(var(--maxw), calc(100% - 2.5rem));
+      margin: 0 auto;
+    }
+
+    /* Navigation */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      background: rgba(7, 9, 14, 0.72);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 70px;
+      gap: 1.25rem;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.7rem;
+      text-decoration: none;
+      color: var(--text);
+      font-family: 'Space Grotesk', sans-serif;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+
+    .brand-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 180, 84, 0.5);
+      background: linear-gradient(135deg, rgba(255, 180, 84, 0.16), rgba(92, 225, 255, 0.1));
+      font-size: 0.78rem;
+      color: var(--amber);
+      box-shadow: 0 0 22px rgba(255, 180, 84, 0.2);
+    }
+
+    nav {
+      display: flex;
+      align-items: center;
+      gap: 1.5rem;
+    }
+
+    nav a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.92rem;
+      font-weight: 500;
+      transition: color 0.2s ease;
+    }
+
+    nav a:hover { color: var(--text); }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      padding: 0.68rem 1.25rem;
+      border-radius: 12px;
+      font-weight: 600;
+      font-size: 0.92rem;
+      text-decoration: none;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: transform 0.2s ease, box-shadow 0.25s ease, border-color 0.2s ease, background 0.2s ease;
+    }
+
+    .btn:active { transform: translateY(1px); }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #ffb454 0%, #ff7a29 55%, #e85d4a 100%);
+      color: #0b0d12;
+      box-shadow: 0 8px 28px rgba(255, 122, 41, 0.34);
+    }
+
+    .btn-primary:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 12px 36px rgba(255, 152, 66, 0.5);
+    }
+
+    .btn-ghost {
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .btn-ghost:hover {
+      background: rgba(255, 255, 255, 0.09);
+      border-color: rgba(255, 255, 255, 0.22);
+      transform: translateY(-1px);
+    }
+
+    .btn-patreon {
+      background: linear-gradient(135deg, rgba(255, 107, 122, 0.16), rgba(255, 180, 84, 0.16));
+      color: #ffd7c2;
+      border-color: rgba(255, 130, 110, 0.42);
+    }
+
+    .btn-patreon:hover {
+      border-color: rgba(255, 160, 120, 0.8);
+      box-shadow: 0 8px 26px rgba(255, 107, 122, 0.22);
+      transform: translateY(-2px);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 5.5rem 0 4.5rem;
+      position: relative;
+    }
+
+    .viewfinder {
+      position: relative;
+      padding: 3.25rem 2.75rem;
+      border-radius: 26px;
+      border: 1px solid var(--border);
+      background: radial-gradient(120% 100% at 80% 35%, rgba(255, 146, 56, 0.12) 0%, rgba(92, 225, 255, 0.06) 38%, rgba(10, 13, 21, 0.84) 76%);
+      box-shadow: 0 30px 90px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+
+    .vf-corner {
+      position: absolute;
+      width: 22px;
+      height: 22px;
+      border-color: rgba(255, 255, 255, 0.28);
+      border-style: solid;
+      pointer-events: none;
+    }
+    .vf-tl { top: 16px; left: 16px; border-width: 2px 0 0 2px; }
+    .vf-tr { top: 16px; right: 16px; border-width: 2px 2px 0 0; }
+    .vf-bl { bottom: 16px; left: 16px; border-width: 0 0 2px 2px; }
+    .vf-br { bottom: 16px; right: 16px; border-width: 0 2px 2px 0; }
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 2.5rem;
+      align-items: center;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.55rem;
+      padding: 0.35rem 0.85rem;
+      border-radius: 999px;
+      border: 1px solid rgba(92, 225, 255, 0.3);
+      background: rgba(92, 225, 255, 0.08);
+      color: var(--cyan);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.78rem;
+      letter-spacing: 0.04em;
+      margin-bottom: 1.35rem;
+    }
+
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 12px var(--ok);
+      animation: pulse 2.2s infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.45); opacity: 0.55; }
+    }
+
+    h1 {
+      font-family: 'Space Grotesk', sans-serif;
+      font-size: clamp(2.45rem, 5vw, 4.1rem);
+      line-height: 1.04;
+      letter-spacing: -0.03em;
+      margin-bottom: 1.25rem;
+    }
+
+    .grad-text {
+      background: linear-gradient(120deg, #ffffff 10%, #ffd599 55%, #5ce1ff 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .hero-lead {
+      font-size: 1.1rem;
+      color: #c5cede;
+      max-width: 58ch;
+      margin-bottom: 1.85rem;
+    }
+
+    .hero-ctas {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.85rem;
+      margin-bottom: 1.8rem;
+    }
+
+    .platform-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.76rem;
+      color: var(--muted);
+    }
+
+    .platform-badges span {
+      padding: 0.28rem 0.65rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.03);
+    }
+
+    .hero-frame {
+      position: relative;
+      border-radius: 20px;
+      overflow: hidden;
+      border: 1px solid rgba(255, 196, 118, 0.28);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65), 0 0 45px rgba(255, 146, 56, 0.16);
+      transform: perspective(1000px) rotateY(-4deg) rotateX(2deg);
+      transition: transform 0.5s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .hero-frame:hover {
+      transform: perspective(1000px) rotateY(0deg) rotateX(0deg) scale(1.015);
+    }
+
+    .hero-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .hero-frame-caption {
+      position: absolute;
+      left: 0; right: 0; bottom: 0;
+      padding: 0.9rem 1.1rem;
+      background: linear-gradient(180deg, transparent, rgba(7, 9, 14, 0.92));
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.74rem;
+      color: #dbe3f3;
+    }
+
+    /* Section typography */
+    section { padding: 4.5rem 0; }
+
+    .section-head {
+      max-width: 720px;
+      margin-bottom: 2.5rem;
+    }
+
+    .section-kicker {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      color: var(--amber);
+      margin-bottom: 0.6rem;
+    }
+
+    h2 {
+      font-family: 'Space Grotesk', sans-serif;
+      font-size: clamp(1.85rem, 3.2vw, 2.65rem);
+      line-height: 1.12;
+      letter-spacing: -0.02em;
+      margin-bottom: 0.85rem;
+    }
+
+    .section-sub {
+      color: var(--muted);
+      font-size: 1.03rem;
+    }
+
+    /* Cards & Grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.4rem;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1.35rem;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.65rem;
+      backdrop-filter: blur(14px);
+      transition: transform 0.28s ease, border-color 0.28s ease, box-shadow 0.28s ease;
+    }
+
+    .card:hover {
+      transform: translateY(-4px);
+      border-color: var(--border-bright);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+
+    .card-icon {
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: 'JetBrains Mono', monospace;
+      font-weight: 700;
+      font-size: 0.9rem;
+      margin-bottom: 1rem;
+      background: linear-gradient(135deg, rgba(255, 180, 84, 0.16), rgba(92, 225, 255, 0.12));
+      border: 1px solid rgba(255, 180, 84, 0.35);
+      color: var(--amber);
+    }
+
+    .card h3 {
+      font-family: 'Space Grotesk', sans-serif;
+      font-size: 1.22rem;
+      margin-bottom: 0.55rem;
+    }
+
+    .card p { color: var(--muted); font-size: 0.95rem; }
+
+    /* Agent Install Prompt Box */
+    .prompt-box {
+      margin-top: 1.8rem;
+      border-radius: 18px;
+      border: 1px solid rgba(92, 225, 255, 0.3);
+      background: rgba(11, 16, 28, 0.85);
+      padding: 1.35rem 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1.2rem;
+      flex-wrap: wrap;
+    }
+
+    .prompt-box code {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.86rem;
+      color: #dff6ff;
+      flex: 1 1 420px;
+      line-height: 1.55;
+    }
+
+    .note-callout {
+      margin-top: 1.5rem;
+      padding: 1.2rem 1.4rem;
+      border-radius: 14px;
+      border-left: 3px solid var(--cyan);
+      background: rgba(92, 225, 255, 0.06);
+      color: #c8d6ea;
+      font-size: 0.92rem;
+    }
+
+    /* Models Table */
+    .table-wrap {
+      overflow-x: auto;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      backdrop-filter: blur(14px);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 680px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 1rem 1.25rem;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.93rem;
+    }
+
+    th {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--amber);
+      background: rgba(255, 255, 255, 0.025);
+    }
+
+    tr:last-child td { border-bottom: none; }
+    td code {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.8rem;
+      color: var(--cyan);
+      background: rgba(92, 225, 255, 0.08);
+      padding: 0.2rem 0.45rem;
+      border-radius: 6px;
+    }
+
+    /* Interactive Before/After Image Edit Slider */
+    .compare-wrap {
+      position: relative;
+      border-radius: 20px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      aspect-ratio: 16 / 9;
+      background: #05070b;
+      user-select: none;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+
+    .compare-wrap img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      pointer-events: none;
+    }
+
+    .compare-after {
+      clip-path: inset(0 0 0 50%);
+    }
+
+    .compare-handle {
+      position: absolute;
+      top: 0; bottom: 0; left: 50%;
+      width: 2px;
+      background: var(--amber);
+      box-shadow: 0 0 18px var(--amber);
+      pointer-events: none;
+    }
+
+    .compare-knob {
+      position: absolute;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      width: 42px; height: 42px;
+      border-radius: 50%;
+      background: rgba(11, 14, 22, 0.9);
+      border: 2px solid var(--amber);
+      color: var(--amber);
+      display: flex; align-items: center; justify-content: center;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.85rem;
+      box-shadow: 0 0 24px rgba(255, 180, 84, 0.45);
+    }
+
+    .compare-range {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      opacity: 0;
+      cursor: ew-resize;
+      z-index: 4;
+    }
+
+    .compare-badge {
+      position: absolute;
+      top: 14px;
+      padding: 0.3rem 0.7rem;
+      border-radius: 8px;
+      background: rgba(7, 9, 14, 0.78);
+      border: 1px solid var(--border);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.74rem;
+      z-index: 3;
+    }
+    .compare-badge.left { left: 14px; color: var(--amber); }
+    .compare-badge.right { right: 14px; color: var(--cyan); }
+
+    .storyboard-img {
+      width: 100%;
+      border-radius: 18px;
+      border: 1px solid var(--border);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      display: block;
+    }
+
+    /* Signup Panel */
+    .signup-shell {
+      display: grid;
+      grid-template-columns: 1fr 1.05fr;
+      gap: 2.2rem;
+      align-items: center;
+      padding: 2.6rem;
+      border-radius: 26px;
+      border: 1px solid rgba(255, 180, 84, 0.28);
+      background: radial-gradient(90% 100% at 10% 15%, rgba(255, 180, 84, 0.1), rgba(14, 18, 29, 0.9));
+      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
+    }
+
+    .form-group { margin-bottom: 1rem; }
+    label {
+      display: block;
+      font-size: 0.84rem;
+      font-weight: 500;
+      color: #cad4e6;
+      margin-bottom: 0.38rem;
+    }
+
+    input, select {
+      width: 100%;
+      padding: 0.78rem 0.95rem;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: rgba(7, 10, 17, 0.85);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 0.95rem;
+      outline: none;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    input:focus, select:focus {
+      border-color: var(--amber);
+      box-shadow: 0 0 0 3px rgba(255, 180, 84, 0.18);
+    }
+
+    .form-status {
+      margin-top: 0.9rem;
+      padding: 0.85rem 1rem;
+      border-radius: 12px;
+      font-size: 0.88rem;
+      display: none;
+    }
+    .form-status.ok {
+      display: block;
+      background: rgba(56, 229, 157, 0.1);
+      border: 1px solid rgba(56, 229, 157, 0.35);
+      color: #a9f7d2;
+    }
+    .form-status.err {
+      display: block;
+      background: rgba(255, 107, 122, 0.1);
+      border: 1px solid rgba(255, 107, 122, 0.35);
+      color: #ffc2c9;
+    }
+
+    /* Patreon Card */
+    .patreon-banner {
+      padding: 2.25rem;
+      border-radius: 22px;
+      border: 1px solid rgba(255, 130, 110, 0.32);
+      background: linear-gradient(135deg, rgba(255, 107, 122, 0.1), rgba(255, 180, 84, 0.08), rgba(14, 18, 29, 0.88));
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 2rem;
+      flex-wrap: wrap;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 2.5rem 0 3.5rem;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+
+    .footer-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 1rem;
+    }
+
+    .footer-links {
+      display: flex;
+      gap: 1.4rem;
+      flex-wrap: wrap;
+    }
+
+    .footer-links a {
+      color: var(--muted);
+      text-decoration: none;
+    }
+    .footer-links a:hover { color: var(--text); }
+
+    /* Scroll reveal */
+    .reveal {
+      opacity: 0;
+      transform: translateY(22px);
+      transition: opacity 0.7s cubic-bezier(0.22, 1, 0.36, 1), transform 0.7s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .reveal.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    @media (max-width: 920px) {
+      .hero-grid, .grid-2, .grid-3, .signup-shell { grid-template-columns: 1fr; }
+      nav { display: none; }
+      .viewfinder { padding: 2rem 1.35rem; }
+      .signup-shell { padding: 1.65rem; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="horizon-canvas" aria-hidden="true"></canvas>
+  <div class="film-grain" aria-hidden="true"></div>
+
+  <div class="page-shell">
+    <header>
+      <div class="container nav-inner">
+        <a href="#top" class="brand">
+          <span class="brand-pill">RTI</span>
+          <span>REAL-TIME IMAGINATION</span>
+        </a>
+        <nav>
+          <a href="#getting-started">Getting Started</a>
+          <a href="#models">Models</a>
+          <a href="#examples">Examples</a>
+          <a href="#support">Patreon</a>
+        </nav>
+        <div class="nav-actions">
+          <a class="btn btn-ghost" href="https://github.com/neil-119/rti" target="_blank" rel="noopener">GitHub</a>
+          <a class="btn btn-primary" href="#signup">Create Account</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- HERO -->
+      <section class="hero">
+        <div class="container">
+          <div class="viewfinder reveal visible">
+            <span class="vf-corner vf-tl"></span>
+            <span class="vf-corner vf-tr"></span>
+            <span class="vf-corner vf-bl"></span>
+            <span class="vf-corner vf-br"></span>
+
+            <div class="hero-grid">
+              <div>
+                <div class="eyebrow">
+                  <span class="pulse-dot"></span>
+                  100% FREE · OPEN SOURCE · PURE RUST · .SAFETENSORS ONLY
+                </div>
+                <h1>
+                  Your GPU.<br />
+                  <span class="grad-text">Your AI Film Studio.</span>
+                </h1>
+                <p class="hero-lead">
+                  Turn your own GPU into a private AI film studio, controlled directly from your AI chat app.
+                  RTI gives your agents the power to generate <strong>video, images, music, and voices (including voice cloning)</strong> — built in Rust for Windows, Mac, and Linux.
+                </p>
+                <div class="hero-ctas">
+                  <a class="btn btn-primary" href="#signup">Create Free Account</a>
+                  <a class="btn btn-ghost" href="https://github.com/neil-119/rti" target="_blank" rel="noopener">View on GitHub</a>
+                  <a class="btn btn-patreon" href="#support">Support on Patreon</a>
+                </div>
+                <div class="platform-badges">
+                  <span>OpenAI Codex</span>
+                  <span>Anthropic Claude</span>
+                  <span>Google Antigravity</span>
+                  <span>Windows · macOS · Linux</span>
+                </div>
+              </div>
+
+              <div class="hero-frame">
+                <img src="assets/hero_black_hole.jpg" alt="THE LAST ORBIT — 4K still rendered locally with RTI" />
+                <div class="hero-frame-caption">
+                  <span>THE LAST ORBIT · 26-SHOT 4K SHORT</span>
+                  <span style="color: var(--amber);">100% LOCAL GPU</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- GETTING STARTED -->
+      <section id="getting-started">
+        <div class="container">
+          <div class="section-head reveal">
+            <div class="section-kicker">Getting Started</div>
+            <h2>Two lightweight pieces. Infinite multi-GPU scale.</h2>
+            <p class="section-sub">
+              No Python virtualenvs, no Conda nightmares, and no cloud video bills. Just point your AI agent at the repo and start directing.
+            </p>
+          </div>
+
+          <div class="grid-2 reveal">
+            <div class="card">
+              <div class="card-icon">01</div>
+              <h3>The Runner (Your GPU)</h3>
+              <p>
+                A single compiled Rust binary that runs on your GPU machine(s) and does all the heavy inference locally — video, synced audio, 4K upscaling, images, music, and voice cloning.
+              </p>
+            </div>
+            <div class="card">
+              <div class="card-icon">02</div>
+              <h3>The MCP Server (Control Plane)</h3>
+              <p>
+                Coordinates jobs and parallelizes work across your runners. If you have multiple PCs with GPUs (or DGX Sparks), RTI automatically distributes shots across <strong>all of them</strong> from one chat session.
+              </p>
+            </div>
+          </div>
+
+          <div class="prompt-box reveal">
+            <code id="agent-prompt">Clone https://github.com/neil-119/rti and install RTI for me (skills, runner, and MCP server).</code>
+            <button class="btn btn-ghost" id="copy-prompt-btn" type="button">Copy Agent Prompt</button>
+          </div>
+
+          <div class="grid-2 reveal" style="margin-top: 1.4rem;">
+            <div class="card">
+              <div class="card-icon" style="color: var(--ok); border-color: rgba(56,229,157,0.35);">A</div>
+              <h3>Option 1 — RTI Cloud MCP Server</h3>
+              <p>
+                Fastest way to start. Free and community-funded through Patreon (responsible use applies). Install the RTI Runner from GitHub Releases, create an RTI account below, and sign in on both your runner and your AI chat agent.
+              </p>
+            </div>
+            <div class="card">
+              <div class="card-icon" style="color: var(--cyan); border-color: rgba(92,225,255,0.35);">B</div>
+              <h3>Option 2 — Self-Host Control Plane</h3>
+              <p>
+                Ideal for air-gapped environments or full control. Host both the Rust runner and the MCP server yourself via <strong>Cloudflare Workers (D1 + R2)</strong> or local <strong>Docker Compose</strong>.
+              </p>
+            </div>
+          </div>
+
+          <div class="note-callout reveal">
+            <strong>A note on networking:</strong> The MCP server is strictly a signaling and control plane — your media content is <em>never</em> streamed through it. That means your chat device needs direct network line of sight (LAN or VPN) to your runners. Automatic on one PC; if your runners live on other machines and you chat from a phone or laptop, make sure they can reach each other on your local network.
+          </div>
+        </div>
+      </section>
+
+      <!-- CAPABILITIES & MODELS -->
+      <section id="models">
+        <div class="container">
+          <div class="section-head reveal">
+            <div class="section-kicker">Capabilities &amp; Models</div>
+            <h2>Every cinema modality. Strictly <code>.safetensors</code> only.</h2>
+            <p class="section-sub">
+              Unsafe executable formats (<code>.ckpt</code>, <code>.pt</code>, <code>.bin</code>, <code>.pickle</code>) are blocked everywhere. Custom CUDA Winograd kernels, causal temporal VAE slicing, and load-time LoRA fusion come baked in.
+            </p>
+          </div>
+
+          <div class="table-wrap reveal">
+            <table>
+              <thead>
+                <tr>
+                  <th>Modality</th>
+                  <th>Model</th>
+                  <th>What It Does</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Video + Synced Audio</strong></td>
+                  <td><code>minimax-h3-pi-4step-dwd.safetensors</code></td>
+                  <td>4-step Direct Wavelet Decoding 24 fps video + 32 kHz stereo audio, lip-sync, first/last frame, 16–60s continuous MultiDiffusion</td>
+                </tr>
+                <tr>
+                  <td><strong>4K Video Upscaling</strong></td>
+                  <td><code>seedvr2-3b-int8-convrot.safetensors</code></td>
+                  <td>1-step temporal restoration with custom CUDA Winograd + causal temporal VAE slicing (<code>batch_size=49</code>, rock-steady faces)</td>
+                </tr>
+                <tr>
+                  <td><strong>Image Gen &amp; Editing</strong></td>
+                  <td><code>sensenova-u1.6-int8-convrot.safetensors</code></td>
+                  <td>VAE-free unified text-to-image + single/multi-reference instruction editing with 4-step / 8-step <code>.safetensors</code> LoRAs</td>
+                </tr>
+                <tr>
+                  <td><strong>Music &amp; Film Scores</strong></td>
+                  <td><code>acestep-v15-turbo.safetensors</code></td>
+                  <td>48 kHz stereo orchestral scores &amp; vocal tracks (10s to 10 min) with BPM, key, and lyric control</td>
+                </tr>
+                <tr>
+                  <td><strong>Voice Cloning &amp; TTS</strong></td>
+                  <td><code>ming-3.0-tts-0.5b.safetensors</code></td>
+                  <td>Zero-shot 44.1 kHz voice cloning (CAM++ speaker encoder), prosody controls, and inline emotion tags</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- EXAMPLES -->
+      <section id="examples">
+        <div class="container">
+          <div class="section-head reveal">
+            <div class="section-kicker">Made 100% Locally With RTI</div>
+            <h2>Direct full short films — right from chat.</h2>
+            <p class="section-sub">
+              <em>THE LAST ORBIT</em> is a 4-minute, 26-shot sci-fi short directed, generated, scored, upscaled to 4K across two GPUs, and stitched entirely through RTI's MCP tools.
+            </p>
+          </div>
+
+          <div class="grid-2 reveal" style="align-items: start;">
+            <div>
+              <h3 style="font-family: 'Space Grotesk', sans-serif; margin-bottom: 0.75rem;">
+                26-Shot Storyboard — <em>THE LAST ORBIT</em>
+              </h3>
+              <img class="storyboard-img" src="assets/storyboard_grid.jpg" alt="THE LAST ORBIT 9-frame storyboard grid" />
+              <div style="margin-top: 1rem; display: flex; gap: 0.75rem; flex-wrap: wrap;">
+                <a class="btn btn-primary" href="https://github.com/neil-119/rti/blob/main/examples/the-last-orbit/the_last_orbit.mp4" target="_blank" rel="noopener">Watch 4-Min Short on GitHub</a>
+                <a class="btn btn-ghost" href="https://github.com/neil-119/rti/tree/main/examples/the-last-orbit" target="_blank" rel="noopener">Read Full Prompts &amp; Pipeline</a>
+              </div>
+            </div>
+
+            <div>
+              <h3 style="font-family: 'Space Grotesk', sans-serif; margin-bottom: 0.75rem;">
+                Interactive Pure-Rust Image Edit (Drag Slider)
+              </h3>
+              <div class="compare-wrap" id="compare-box">
+                <img src="assets/sensenova_gen.jpg" alt="Original SenseNova-U1.6 generated image" />
+                <img class="compare-after" id="compare-after" src="assets/sensenova_edit.jpg" alt="Edited SenseNova-U1.6 image" />
+                <span class="compare-badge left">Original · 19s T2I</span>
+                <span class="compare-badge right">Edited · 9s (Blue Suit + 409-V)</span>
+                <div class="compare-handle" id="compare-handle">
+                  <div class="compare-knob">&harr;</div>
+                </div>
+                <input class="compare-range" id="compare-range" type="range" min="0" max="100" value="50" aria-label="Compare original and edited image" />
+              </div>
+              <p style="color: var(--muted); font-size: 0.9rem; margin-top: 0.85rem;">
+                Generated and edited with <code>SenseNova-U1.6-8B-MoT</code> via <code>rti_generate_image</code> and <code>rti_edit_image</code> — zero Python, strictly <code>.safetensors</code>.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SIGN UP -->
+      <section id="signup">
+        <div class="container">
+          <div class="signup-shell reveal">
+            <div>
+              <div class="section-kicker">RTI Cloud Account</div>
+              <h2>Create your free RTI account</h2>
+              <p class="section-sub" style="margin-bottom: 1.25rem;">
+                Sign up once to connect your local GPU runners and your AI chat agent to the free community-hosted RTI Cloud MCP Server.
+              </p>
+              <ul style="list-style: none; display: grid; gap: 0.65rem; color: #c7d1e3; font-size: 0.94rem;">
+                <li>&#10003; Coordinate multiple local GPU PCs from one chat session</li>
+                <li>&#10003; Your generated media stays strictly on your own hardware</li>
+                <li>&#10003; Works with Codex, Claude, Antigravity, and any MCP client</li>
+              </ul>
+            </div>
+
+            <form id="signup-form" novalidate>
+              <div class="form-group">
+                <label for="display-name">Display Name</label>
+                <input id="display-name" name="name" type="text" placeholder="Alex Mercer" required autocomplete="name" />
+              </div>
+              <div class="form-group">
+                <label for="email">Email Address</label>
+                <input id="email" name="email" type="email" placeholder="you@domain.com" required autocomplete="email" />
+              </div>
+              <div class="form-group">
+                <label for="password">Password (min 10 characters)</label>
+                <input id="password" name="password" type="password" placeholder="Create a strong password" minlength="10" required autocomplete="new-password" />
+              </div>
+              <div class="form-group">
+                <label for="gpu">Primary GPU Hardware (Optional)</label>
+                <select id="gpu" name="gpu">
+                  <option value="">Select your GPU...</option>
+                  <option value="RTX 5090 / 4090 (24-32 GB)">NVIDIA RTX 5090 / 4090 (24–32 GB)</option>
+                  <option value="RTX 5080 / 4080 / 5070 Ti (16 GB)">NVIDIA RTX 5080 / 4080 / 5070 Ti (16 GB)</option>
+                  <option value="NVIDIA DGX Spark (128 GB Unified)">NVIDIA DGX Spark (128 GB Unified)</option>
+                  <option value="Apple Silicon (Mac)">Apple Silicon (Mac)</option>
+                  <option value="Other / Multi-GPU">Other / Multi-GPU Rig</option>
+                </select>
+              </div>
+              <button class="btn btn-primary" id="signup-submit" type="submit" style="width: 100%; padding: 0.85rem;">
+                Create Free RTI Account
+              </button>
+              <div class="form-status" id="signup-status" role="status" aria-live="polite"></div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- SUPPORT / PATREON -->
+      <section id="support" style="padding-top: 1.5rem;">
+        <div class="container">
+          <div class="patreon-banner reveal">
+            <div style="max-width: 680px;">
+              <div class="section-kicker" style="color: #ff9c8a;">Community Funded</div>
+              <h2 style="margin-bottom: 0.6rem;">Support RTI on Patreon</h2>
+              <p style="color: #d7c7c4; font-size: 0.98rem;">
+                If you find RTI useful, please consider supporting me through Patreon. Get access to <strong>new models and features two weeks before others</strong> and <strong>priority feature requests</strong> (where feasible). This also helps fund the free MCP server for the entire community.
+              </p>
+            </div>
+            <div style="display: flex; gap: 0.8rem; flex-wrap: wrap;">
+              <!-- Replace with your live Patreon URL once launched -->
+              <a class="btn btn-patreon" href="https://www.patreon.com/PLACEHOLDER_RTI" target="_blank" rel="noopener">
+                Become a Patron (Coming Soon)
+              </a>
+              <a class="btn btn-ghost" href="https://github.com/neil-119/rti" target="_blank" rel="noopener">
+                Star on GitHub
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="container footer-row">
+        <div>&copy; <span id="year"></span> Real-Time Imagination (RTI). Open source &amp; built in Rust.</div>
+        <div class="footer-links">
+          <a href="https://github.com/neil-119/rti" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://github.com/neil-119/rti/tree/main/examples/the-last-orbit" target="_blank" rel="noopener">Examples</a>
+          <a href="https://www.patreon.com/PLACEHOLDER_RTI" target="_blank" rel="noopener">Patreon</a>
+          <a href="#signup">Create Account</a>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    // 1. Live animated Black Hole Accretion Horizon + Starfield Canvas
+    (function () {
+      const canvas = document.getElementById('horizon-canvas');
+      const ctx = canvas.getContext('2d');
+      let w = 0, h = 0, dpr = Math.min(window.devicePixelRatio || 1, 2);
+      let mx = 0.5, my = 0.35, t = 0;
+
+      const stars = Array.from({ length: 140 }, () => ({
+        x: Math.random(),
+        y: Math.random(),
+        r: Math.random() * 1.4 + 0.3,
+        a: Math.random() * 0.65 + 0.15,
+        s: Math.random() * 0.00025 + 0.00005,
+        phase: Math.random() * Math.PI * 2
+      }));
+
+      function resize() {
+        w = window.innerWidth;
+        h = window.innerHeight;
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      window.addEventListener('resize', resize, { passive: true });
+      window.addEventListener('pointermove', (e) => {
+        mx = e.clientX / Math.max(w, 1);
+        my = e.clientY / Math.max(h, 1);
+      }, { passive: true });
+      resize();
+
+      function draw() {
+        t += 0.006;
+        ctx.clearRect(0, 0, w, h);
+
+        // Deep space vignette
+        const bg = ctx.createRadialGradient(w * 0.72, h * 0.28, 10, w * 0.5, h * 0.45, Math.max(w, h) * 0.9);
+        bg.addColorStop(0, 'rgba(28, 22, 34, 0.52)');
+        bg.addColorStop(0.45, 'rgba(10, 14, 24, 0.35)');
+        bg.addColorStop(1, 'rgba(7, 9, 14, 0)');
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, w, h);
+
+        // Animated glowing accretion horizon rings
+        const cx = w * (0.76 + (mx - 0.5) * 0.035);
+        const cy = h * (0.28 + (my - 0.5) * 0.035);
+        const baseR = Math.min(w, h) * 0.24;
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(-0.18 + Math.sin(t * 0.5) * 0.02);
+
+        for (let i = 0; i < 4; i++) {
+          const r = baseR + i * 24 + Math.sin(t * 1.4 + i) * 4;
+          const grad = ctx.createLinearGradient(-r, -r * 0.3, r, r * 0.3);
+          grad.addColorStop(0, 'rgba(92, 225, 255, 0.0)');
+          grad.addColorStop(0.28, `rgba(255, 180, 84, ${0.14 - i * 0.025})`);
+          grad.addColorStop(0.55, `rgba(255, 122, 41, ${0.18 - i * 0.03})`);
+          grad.addColorStop(0.82, `rgba(92, 225, 255, ${0.12 - i * 0.02})`);
+          grad.addColorStop(1, 'rgba(92, 225, 255, 0.0)');
+          ctx.strokeStyle = grad;
+          ctx.lineWidth = 2.2 - i * 0.35;
+          ctx.beginPath();
+          ctx.ellipse(0, 0, r * 1.55, r * 0.36, 0, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        // Twinkling starfield
+        for (const s of stars) {
+          s.x = (s.x + s.s) % 1;
+          const twinkle = 0.55 + 0.45 * Math.sin(t * 3 + s.phase);
+          ctx.fillStyle = `rgba(225, 238, 255, ${(s.a * twinkle).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(s.x * w, s.y * h, s.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        requestAnimationFrame(draw);
+      }
+      requestAnimationFrame(draw);
+    })();
+
+    // 2. Scroll Reveal Observer
+    const io = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        if (e.isIntersecting) {
+          e.target.classList.add('visible');
+          io.unobserve(e.target);
+        }
+      }
+    }, { threshold: 0.12 });
+    document.querySelectorAll('.reveal').forEach((el) => io.observe(el));
+
+    // 3. Copy Agent Install Prompt
+    document.getElementById('copy-prompt-btn').addEventListener('click', async (e) => {
+      const text = document.getElementById('agent-prompt').textContent.trim();
+      try {
+        await navigator.clipboard.writeText(text);
+        e.target.textContent = 'Copied!';
+        setTimeout(() => { e.target.textContent = 'Copy Agent Prompt'; }, 1800);
+      } catch {
+        e.target.textContent = 'Select & Copy';
+      }
+    });
+
+    // 4. Interactive Before/After Image Edit Slider
+    const range = document.getElementById('compare-range');
+    const afterImg = document.getElementById('compare-after');
+    const handle = document.getElementById('compare-handle');
+    function updateSlider(val) {
+      afterImg.style.clipPath = `inset(0 0 0 ${val}%)`;
+      handle.style.left = `${val}%`;
+    }
+    range.addEventListener('input', (e) => updateSlider(e.target.value));
+
+    // 5. Account Sign-Up Handler (posts to /api/signup when live on rti.ai Worker)
+    const form = document.getElementById('signup-form');
+    const statusBox = document.getElementById('signup-status');
+    const submitBtn = document.getElementById('signup-submit');
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      statusBox.className = 'form-status';
+      statusBox.textContent = '';
+
+      const name = document.getElementById('display-name').value.trim();
+      const email = document.getElementById('email').value.trim();
+      const password = document.getElementById('password').value;
+      const gpu = document.getElementById('gpu').value;
+
+      if (!name || !email || !email.includes('@')) {
+        statusBox.className = 'form-status err';
+        statusBox.textContent = 'Please enter your name and a valid email address.';
+        return;
+      }
+      if (password.length < 10) {
+        statusBox.className = 'form-status err';
+        statusBox.textContent = 'Password must be at least 10 characters.';
+        return;
+      }
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Creating account...';
+
+      try {
+        const res = await fetch('/api/signup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, email, password, gpu })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `Signup failed (HTTP ${res.status})`);
+        }
+        statusBox.className = 'form-status ok';
+        statusBox.textContent = `Welcome, ${data.user?.name || name}! Your RTI account (${data.user?.email || email}) is registered. Sign in on your runner and MCP agent to start generating.`;
+        form.reset();
+      } catch (err) {
+        statusBox.className = 'form-status err';
+        statusBox.textContent = err.message || 'Unable to reach signup API right now. Try again once deployed to rti.ai.';
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Create Free RTI Account';
+      }
+    });
+
+    document.getElementById('year').textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>

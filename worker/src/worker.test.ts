@@ -97,3 +97,44 @@ test('end-to-end runner registration, MCP queue, poll, and completion', async ()
   assert.equal(stData.take.status, 'completed');
   assert.equal(stData.asset_url, 'https://mcp.rti.example/assets/sensenova_test.png');
 });
+
+test('POST /api/signup validates input, hashes password, and blocks duplicates', async () => {
+  const store = new MemoryRtiStore();
+
+  const badRes = await handleRequest(
+    new Request('https://rti.ai/api/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Ada', email: 'ada@rti.ai', password: 'short' })
+    }),
+    testEnv,
+    store
+  );
+  assert.equal(badRes.status, 400);
+
+  const okRes = await handleRequest(
+    new Request('https://rti.ai/api/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Ada', email: 'Ada@RTI.ai', password: 'correct-horse-battery', gpu: 'RTX 5090' })
+    }),
+    testEnv,
+    store
+  );
+  assert.equal(okRes.status, 201);
+  const okJson = (await okRes.json()) as { ok: boolean; user: { email: string; password_hash?: string } };
+  assert.equal(okJson.ok, true);
+  assert.equal(okJson.user.email, 'ada@rti.ai');
+  assert.equal(okJson.user.password_hash, undefined);
+
+  const dupRes = await handleRequest(
+    new Request('https://rti.ai/api/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Ada', email: 'ada@rti.ai', password: 'another-strong-password' })
+    }),
+    testEnv,
+    store
+  );
+  assert.equal(dupRes.status, 409);
+});
