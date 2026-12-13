@@ -40,7 +40,7 @@ spec:
             - name: RTI_ALLOW_TEST_AUTH
               value: "true"
             - name: RTI_FIREBASE_PROJECT_ID
-              value: "rti-app-f76da"
+              value: "your-firebase-project-id"
             - name: RTI_MAX_BODY_BYTES
               value: "262144"
             - name: RTI_MAX_POLL_TIMEOUT_MS

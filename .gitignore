@@ -9,8 +9,14 @@ models/
 test_models/
 sample_output/
 *.mp4
+!examples/**/*.mp4
 *.safetensors
 rti_models/
+
+# Cloudflare Worker build & local config
+worker/dist/
+worker/.wrangler/
+worker/wrangler.local.toml
 
 # Generated/uploaded runtime, sample, and test assets
 server/static/assets/*

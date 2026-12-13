@@ -50,7 +50,7 @@ function getBaseUrl(req: Request): string {
     return publicBase;
   }
   const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
-  const defaultHost = `${process.env.HOST && process.env.HOST !== '0.0.0.0' ? process.env.HOST : '192.168.90.108'}:${process.env.PORT || 8081}`;
+  const defaultHost = `${process.env.HOST && process.env.HOST !== '0.0.0.0' ? process.env.HOST : 'localhost'}:${process.env.PORT || 8081}`;
   const host = req.headers['x-forwarded-host'] || req.headers.host || defaultHost;
   return `${proto}://${host}`;
 }

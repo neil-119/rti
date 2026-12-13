@@ -1,0 +1,23 @@
+name = "rti-mcp-worker"
+main = "src/index.ts"
+compatibility_date = "2025-02-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+RTI_ALLOW_TEST_AUTH = "false"
+
+# Bind a Cloudflare D1 database (create once with `wrangler d1 create rti-db`):
+# [[d1_databases]]
+# binding = "RTI_DB"
+# database_name = "rti-db"
+# database_id = "<YOUR_D1_DATABASE_ID>"
+
+# Bind a Cloudflare R2 bucket for generated MP4/WAV/PNG assets (`wrangler r2 bucket create rti-assets`):
+# [[r2_buckets]]
+# binding = "RTI_ASSETS"
+# bucket_name = "rti-assets"
+
+# Custom domain route (uncomment and set your RTI domain on Cloudflare):
+# routes = [
+#   { pattern = "mcp.your-rti-domain.com", custom_domain = true }
+# ]

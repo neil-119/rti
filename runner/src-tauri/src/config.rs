@@ -178,7 +178,7 @@ mod tests {
     fn test_loopback_and_lan_http_accepted() {
         assert!(validate_secure_base_url("http://127.0.0.1:8081", "RTI_BACKEND_URL").is_ok());
         assert!(validate_secure_base_url("http://localhost:8080", "RTI_FRONTEND_URL").is_ok());
-        assert!(validate_secure_base_url("http://192.168.90.108:3000", "RTI_FRONTEND_URL").is_ok());
+        assert!(validate_secure_base_url("http://192.168.1.50:3000", "RTI_FRONTEND_URL").is_ok());
         assert!(validate_secure_base_url("http://10.0.0.5:8081", "RTI_BACKEND_URL").is_ok());
     }
 

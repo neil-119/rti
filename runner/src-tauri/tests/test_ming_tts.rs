@@ -9,7 +9,8 @@ use rti_runner::model_store::ModelManifest;
 
 #[test]
 fn test_ming_tts_speech_synthesis_44khz() {
-    let out_dir = PathBuf::from(r"C:\repos\rti\sample_output");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out_dir = repo_root.join("sample_output");
     std::fs::create_dir_all(&out_dir).expect("Create sample_output dir");
 
     let prompt = "Hello from RTI Studio! [laughter] This is pure Rust and Candle at 44.1 kilohertz.".to_string();
@@ -18,13 +19,11 @@ fn test_ming_tts_speech_synthesis_44khz() {
     println!(">>> Testing Ming 3.0 TTS 0.5B: Speech Synthesis @ 44.1 kHz");
     println!("=======================================================");
 
-    // 0. If temporary scratch campplus.onnx is present, convert it in pure Rust to models/ming-3.0-tts-0.5b/campplus.safetensors
-    let scratch_onnx = PathBuf::from(
-        r"C:\Users\neilr\.gemini\antigravity\brain\c136e5b4-52aa-4273-9ada-94436ed5f1f4\scratch\campplus.onnx",
-    );
-    let prod_dir = PathBuf::from(r"C:\repos\rti\models\ming-3.0-tts-0.5b");
+    // 0. If temporary scratch campplus.onnx is present via RTI_TEST_CAMPPLUS_ONNX, convert it in pure Rust
+    let scratch_onnx = std::env::var("RTI_TEST_CAMPPLUS_ONNX").ok().map(PathBuf::from);
+    let prod_dir = repo_root.join("models/ming-3.0-tts-0.5b");
     let campplus_st = prod_dir.join("campplus.safetensors");
-    if scratch_onnx.exists() {
+    if let Some(scratch_onnx) = scratch_onnx.filter(|p| p.exists()) {
         let count = convert_campplus_onnx_to_safetensors(&scratch_onnx, &campplus_st)
             .expect("Pure-Rust ONNX -> SafeTensors conversion of campplus");
         println!(

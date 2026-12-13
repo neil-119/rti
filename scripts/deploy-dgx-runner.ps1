@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   Automates cross-architecture (linux/arm64, NVIDIA GB10 sm_121) Docker builds and SSH deployment
-  onto the DGX Spark head node (192.168.90.174) using the dgx-spark-ops SSH helper (Invoke-DgxSsh.ps1).
+  onto a DGX Spark node using the dgx-spark-ops SSH helper (Invoke-DgxSsh.ps1).
 
   Strict policies enforced:
   - Always connects via Invoke-DgxSsh.ps1 -Node head (strict host-key checking, DPAPI ASKPASS).
@@ -67,7 +67,7 @@ if ([string]::IsNullOrWhiteSpace($RunnerName)) {
     $RunnerName = "spark-$Node"
 }
 
-$DgxHeadIp = '192.168.90.174'
+$DgxHeadIp = if ($env:RTI_DGX_HEAD_IP) { $env:RTI_DGX_HEAD_IP } else { '192.168.1.100' }
 $AllowedConfigExts = @('.json', '.model')
 $BlockedWeightExts = @('.pt', '.pth', '.bin', '.ckpt', '.pickle', '.pkl', '.onnx', '.part')
 
@@ -395,9 +395,6 @@ function Invoke-DeployAction {
         "RTI_BACKEND_URL=$resolvedBackend"
         "RTI_MODEL_MIRROR_URL=$resolvedBackend/models-cache"
         "RTI_TOKEN_URL=$resolvedBackend/auth/token"
-        "RTI_FIREBASE_PROJECT_ID=rti-app-f76da"
-        "RTI_FIREBASE_AUTH_DOMAIN=rti-app-f76da.firebaseapp.com"
-        "RTI_FIREBASE_API_KEY=AIzaSyC2p-g2XzY3Uo6fVWzWKWyMLWjUMJ-kKuk"
         "RTI_RUNNER_NAME=$RunnerName"
         "RTI_RUNNER_UID=$RunnerUid"
         "RTI_RUNNER_REFRESH_TOKEN=$RefreshToken"
@@ -405,6 +402,9 @@ function Invoke-DeployAction {
         "RTI_ENCLAVE_DIR=/data/enclave"
         "RTI_STATE_DIR=/data/state"
     )
+    if ($env:RTI_FIREBASE_PROJECT_ID) { $envLines += "RTI_FIREBASE_PROJECT_ID=$($env:RTI_FIREBASE_PROJECT_ID)" }
+    if ($env:RTI_FIREBASE_AUTH_DOMAIN) { $envLines += "RTI_FIREBASE_AUTH_DOMAIN=$($env:RTI_FIREBASE_AUTH_DOMAIN)" }
+    if ($env:RTI_FIREBASE_API_KEY) { $envLines += "RTI_FIREBASE_API_KEY=$($env:RTI_FIREBASE_API_KEY)" }
     if (-not [string]::IsNullOrWhiteSpace($BootstrapModels)) {
         $envLines += "RTI_BOOTSTRAP_MODELS=$BootstrapModels"
     }

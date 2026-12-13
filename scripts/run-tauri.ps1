@@ -41,11 +41,8 @@ Write-Host "Setting rustup default to stable-x86_64-pc-windows-gnu..." -Foregrou
 rustup default stable-x86_64-pc-windows-gnu
 
 Write-Host "Setting environment variables..." -ForegroundColor Cyan
-$env:RTI_BACKEND_URL = "http://127.0.0.1:8081"
-$env:RTI_TOKEN_URL = "http://127.0.0.1:8081/auth/token"
-$env:RTI_FIREBASE_PROJECT_ID = "rti-app-f76da"
-$env:RTI_FIREBASE_AUTH_DOMAIN = "rti-app-f76da.firebaseapp.com"
-$env:RTI_FIREBASE_API_KEY = "AIzaSyC2p-g2XzY3Uo6fVWzWKWyMLWjUMJ-kKuk"
+$env:RTI_BACKEND_URL = if ($env:RTI_BACKEND_URL) { $env:RTI_BACKEND_URL } else { "http://127.0.0.1:8081" }
+$env:RTI_TOKEN_URL = if ($env:RTI_TOKEN_URL) { $env:RTI_TOKEN_URL } else { "http://127.0.0.1:8081/auth/token" }
 $env:RTI_MODELS_DIR = "$PSScriptRoot\..\models"
 
 if ($AutoUnloadModels) {

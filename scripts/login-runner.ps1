@@ -12,7 +12,7 @@ browser or mobile phone, listening on 0.0.0.0:13337.
 
 [CmdletBinding()]
 param (
-    [string]$LanIp = "192.168.90.108",
+    [string]$LanIp = "127.0.0.1",
     [int]$TimeoutSecs = 3600
 )
 
@@ -21,9 +21,7 @@ $ErrorActionPreference = 'Stop'
 $env:RTI_BACKEND_URL = "http://${LanIp}:8081"
 $env:RTI_FRONTEND_URL = "http://${LanIp}:3000"
 $env:RTI_RUNNER_CALLBACK_URL = "http://${LanIp}:13337/auth/callback"
-$env:RTI_FIREBASE_PROJECT_ID = "rti-app-f76da"
-$env:RTI_FIREBASE_AUTH_DOMAIN = "rti-app-f76da.firebaseapp.com"
-$env:RTI_FIREBASE_API_KEY = "AIzaSyC2p-g2XzY3Uo6fVWzWKWyMLWjUMJ-kKuk"
+# Set RTI_FIREBASE_PROJECT_ID, RTI_FIREBASE_AUTH_DOMAIN, RTI_FIREBASE_API_KEY in your environment if using Firebase auth.
 $env:RTI_MODELS_DIR = "$PSScriptRoot\..\models"
 $env:RTI_LOGIN_TIMEOUT_SECS = "$TimeoutSecs"
 

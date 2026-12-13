@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mcp-server:
+    name: MCP Server (Node.js)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: server/pnpm-lock.yaml
+      - name: Install & Build
+        run: |
+          pnpm --dir server install --frozen-lockfile || pnpm --dir server install
+          pnpm --dir server build
+      - name: Run Tests
+        run: pnpm --dir server test
+
+  mcp-worker:
+    name: MCP Server (Cloudflare Worker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: worker/pnpm-lock.yaml
+      - name: Install, Typecheck, Test & Dry-Run Bundle
+        run: |
+          pnpm --dir worker install --frozen-lockfile || pnpm --dir worker install
+          pnpm --dir worker typecheck
+          pnpm --dir worker test
+          pnpm --dir worker build
+
+  runner:
+    name: Rust Runner (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: rti-runner-linux-x86_64
+            bin: rti-runner
+          - os: windows-latest
+            artifact: rti-runner-windows-x86_64.exe
+            bin: rti-runner.exe
+          - os: macos-latest
+            artifact: rti-runner-macos-arm64
+            bin: rti-runner
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runner/src-tauri
+      - name: Build headless rti-runner (CPU/portable binary)
+        run: cargo build --release --manifest-path runner/src-tauri/Cargo.toml --no-default-features --bin rti-runner
+      - name: Run unit tests (SenseNova & SeedVR2)
+        run: cargo test --manifest-path runner/src-tauri/Cargo.toml --no-default-features --lib -- sensenova seedvr2
+      - name: Upload runner binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: runner/src-tauri/target/release/${{ matrix.bin }}
+          if-no-files-found: error
