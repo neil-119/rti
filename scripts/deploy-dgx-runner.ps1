@@ -50,7 +50,7 @@ param(
     [string]$RemoteModelsDir = '/home/spark-01/models/rti',
     [string]$RemoteStateDir = '/home/spark-01/rti-state',
     [string]$RemoteEnclaveDir = '/home/spark-01/rti-enclave',
-    [string]$SshHelperPath = 'C:\repos\raos-e2e\.agents\skills\dgx-spark-ops\scripts\Invoke-DgxSsh.ps1',
+    [string]$SshHelperPath = $(if ($env:RTI_DGX_SSH_HELPER) { $env:RTI_DGX_SSH_HELPER } else { '' }),
     [int]$LogTail = 80,
     [switch]$ForcePush,
     [switch]$AutoUnloadModels

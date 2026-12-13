@@ -352,7 +352,7 @@ pub fn get_standalone_asset_path(id: &str) -> Option<PathBuf> {
         }
     }
     if let Ok(appdata) = std::env::var("APPDATA") {
-        for prefix in &["ai.rti.runner", "com.raos.rti.runner", "rti-runner", "rti_runner"] {
+        for prefix in &["ai.rti.runner", "rti-runner", "rti_runner"] {
             let p = PathBuf::from(&appdata).join(prefix).join("assets");
             if let Ok(safe_p) = resolve_safe_path(&p, id) {
                 if safe_p.exists() {
@@ -362,7 +362,7 @@ pub fn get_standalone_asset_path(id: &str) -> Option<PathBuf> {
         }
     }
     if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
-        for prefix in &["ai.rti.runner", "com.raos.rti.runner", "rti-runner", "rti_runner"] {
+        for prefix in &["ai.rti.runner", "rti-runner", "rti_runner"] {
             let p = PathBuf::from(&localappdata).join(prefix).join("assets");
             if let Ok(safe_p) = resolve_safe_path(&p, id) {
                 if safe_p.exists() {
