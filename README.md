@@ -69,7 +69,7 @@ All models run locally in pure Rust and strictly enforce our **`.safetensors`-on
 | **Voice Cloning & TTS** | `ming-3.0-tts-0.5b.safetensors` | Zero-shot 44.1 kHz voice cloning (CAM++ speaker encoder), prosody controls, and inline tags (`[Laughter]`, `[Sigh]`, `[Breathing]`) |
 
 <details>
-<summary><strong>What's novel under the hood (beyond Rust ports of ComfyUI workflows)</strong></summary>
+<summary><strong>What's under the hood</strong></summary>
 
 - **Zero Python, Pure Rust + Custom CUDA:** Everything runs in a single compiled Rust binary (Candle + custom CUDA kernels). No Conda, no PyTorch, no broken virtualenvs.
 - **Custom CUDA Winograd `F(2×2, 3×3)` + Causal Temporal VAE Slicing (SeedVR2):** Keeps VAE VRAM flat regardless of `batch_size`, unlocking rock-steady `batch_size = 49` temporal consistency on 16–32 GB consumer GPUs and DGX Sparks alike.
@@ -116,3 +116,23 @@ If you find RTI useful, please consider supporting me through **Patreon**. Suppo
 - [`examples/the-last-orbit/`](examples/the-last-orbit/) — Full black hole short film example, storyboard, and prompts
 - [`skills/`](skills/) — Portable AI agent skills ([`rti-mcp`](skills/rti-mcp/SKILL.md), [`rti-director`](skills/rti-director/SKILL.md))
 - [`docs/`](docs/) — Architecture notes & Rust/CUDA optimization write-ups
+
+---
+
+## Credits & Acknowledgments
+
+RTI stands on the shoulders of an incredible open-source community:
+
+- **Reference Workflows:** Special thanks to [**ComfyUI**](https://github.com/comfyanonymous/ComfyUI) and [**ComfyUI-SeedVR2_VideoUpscaler**](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) — their reference workflows and implementations were immensely helpful when porting these models to run natively in Rust.
+- **Core Libraries & Standards:**
+  - [**Candle**](https://github.com/huggingface/candle) — Pure-Rust ML tensor & CUDA inference framework
+  - [**safetensors**](https://github.com/huggingface/safetensors) — Safe, fast, zero-copy tensor weight format
+  - [**Tauri**](https://github.com/tauri-apps/tauri) — Lightweight cross-platform desktop runner shell
+  - [**FFmpeg**](https://ffmpeg.org/) — Video/audio muxing, color-accurate encoding, and sequence stitching
+  - [**Model Context Protocol (MCP)**](https://modelcontextprotocol.io/) — Open standard connecting AI chat agents to local tools
+- **Model Authors:**
+  - [**MiniMax (`MiniMax-H3` / `pi-H3`)**](https://huggingface.co/MiniMaxAI) — Synchronized video + audio generation & Direct Wavelet Decoding
+  - [**ByteDance Seed (`SeedVR2`)**](https://huggingface.co/ByteDance-Seed) — 1-step diffusion video & image super-resolution
+  - [**OpenSenseNova (`SenseNova-U1.6-8B-MoT`)**](https://github.com/OpenSenseNova/SenseNova-U1) ([HuggingFace](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT)) — Unified VAE-free text-to-image & instruction editing
+  - [**ACE-Step (`ACE-Step 1.5`)**](https://github.com/ace-step/ACE-Step) — 48 kHz stereo music & film score synthesis
+  - [**InclusionAI (`Ming-3.0-TTS`)**](https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5B) — Zero-shot 44.1 kHz voice cloning & speech synthesis
