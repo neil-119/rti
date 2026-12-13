@@ -1,0 +1,11 @@
+# Copy to terraform.tfvars (gitignored) and fill in your Cloudflare values.
+# Never commit terraform.tfvars, *.tfstate, *.tfplan, or API tokens to Git.
+
+cloudflare_account_id        = "YOUR_CLOUDFLARE_ACCOUNT_ID"
+cloudflare_zone_id           = "YOUR_CLOUDFLARE_ZONE_ID"
+custom_domain_hostname       = "mcp.your-rti-domain.com"
+worker_name                  = "rti-mcp-worker"
+d1_database_name             = "rti-db"
+r2_bucket_name               = "rti-assets"
+allow_test_auth              = false
+enable_workers_dev_subdomain = false

@@ -18,6 +18,15 @@ worker/dist/
 worker/.wrangler/
 worker/wrangler.local.toml
 
+# Terraform state, plans, provider cache, and local vars
+.terraform/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+terraform.tfvars
+*.auto.tfvars
+
 # Generated/uploaded runtime, sample, and test assets
 server/static/assets/*
 !server/static/assets/.gitkeep
