@@ -4,6 +4,9 @@ export interface Env {
   RTI_PUBLIC_BASE_URL?: string;
   RTI_ALLOW_TEST_AUTH?: string;
   RTI_API_KEY?: string;
+  RTI_FIREBASE_PROJECT_ID?: string;
+  RTI_FIREBASE_AUTH_DOMAIN?: string;
+  RTI_FIREBASE_API_KEY?: string;
 }
 
 export interface AuthContext {
@@ -65,17 +68,7 @@ export interface ProfileRecord {
   updated_at: number;
 }
 
-export interface UserRecord {
-  id: string;
-  email: string;
-  name: string;
-  gpu: string | null;
-  password_hash: string;
-  created_at: number;
-}
-
 export interface RtiStore {
-  createUser(user: UserRecord): Promise<{ created: boolean; user?: Omit<UserRecord, 'password_hash'> }>;
   listRunners(tenantId: string): Promise<RunnerRecord[]>;
   upsertRunner(runner: RunnerRecord): Promise<RunnerRecord>;
   heartbeatRunner(id: string, tenantId: string, inventory?: Array<Record<string, unknown>>, capabilities?: Record<string, unknown>): Promise<boolean>;

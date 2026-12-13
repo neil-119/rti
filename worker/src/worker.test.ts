@@ -98,43 +98,25 @@ test('end-to-end runner registration, MCP queue, poll, and completion', async ()
   assert.equal(stData.asset_url, 'https://mcp.rti.example/assets/sensenova_test.png');
 });
 
-test('POST /api/signup validates input, hashes password, and blocks duplicates', async () => {
+test('GET /api/auth-config returns Firebase config when env vars are set', async () => {
   const store = new MemoryRtiStore();
+  const unconf = await handleRequest(new Request('https://rti.ai/api/auth-config'), testEnv, store);
+  assert.equal(unconf.status, 200);
+  const unconfJson = (await unconf.json()) as { provider: string; configured: boolean; firebase: unknown };
+  assert.equal(unconfJson.provider, 'firebase');
+  assert.equal(unconfJson.configured, false);
+  assert.equal(unconfJson.firebase, null);
 
-  const badRes = await handleRequest(
-    new Request('https://rti.ai/api/signup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Ada', email: 'ada@rti.ai', password: 'short' })
-    }),
-    testEnv,
-    store
-  );
-  assert.equal(badRes.status, 400);
-
-  const okRes = await handleRequest(
-    new Request('https://rti.ai/api/signup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Ada', email: 'Ada@RTI.ai', password: 'correct-horse-battery', gpu: 'RTX 5090' })
-    }),
-    testEnv,
-    store
-  );
-  assert.equal(okRes.status, 201);
-  const okJson = (await okRes.json()) as { ok: boolean; user: { email: string; password_hash?: string } };
-  assert.equal(okJson.ok, true);
-  assert.equal(okJson.user.email, 'ada@rti.ai');
-  assert.equal(okJson.user.password_hash, undefined);
-
-  const dupRes = await handleRequest(
-    new Request('https://rti.ai/api/signup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Ada', email: 'ada@rti.ai', password: 'another-strong-password' })
-    }),
-    testEnv,
-    store
-  );
-  assert.equal(dupRes.status, 409);
+  const fbEnv: Env = {
+    ...testEnv,
+    RTI_FIREBASE_PROJECT_ID: 'example-rti',
+    RTI_FIREBASE_AUTH_DOMAIN: 'example-rti.firebaseapp.com',
+    RTI_FIREBASE_API_KEY: 'example-public-web-key'
+  };
+  const conf = await handleRequest(new Request('https://rti.ai/api/auth-config'), fbEnv, store);
+  assert.equal(conf.status, 200);
+  const confJson = (await conf.json()) as { configured: boolean; firebase: { projectId: string; authDomain: string; apiKey: string } };
+  assert.equal(confJson.configured, true);
+  assert.equal(confJson.firebase.projectId, 'example-rti');
+  assert.equal(confJson.firebase.authDomain, 'example-rti.firebaseapp.com');
 });

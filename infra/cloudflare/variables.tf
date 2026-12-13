@@ -57,3 +57,22 @@ variable "enable_workers_dev_subdomain" {
   type        = bool
   default     = false
 }
+
+variable "firebase_project_id" {
+  description = "Firebase project ID shared by rti.ai web auth and RTI runners."
+  type        = string
+  default     = ""
+}
+
+variable "firebase_auth_domain" {
+  description = "Firebase auth domain (defaults to <firebase_project_id>.firebaseapp.com if empty)."
+  type        = string
+  default     = ""
+}
+
+variable "firebase_api_key" {
+  description = "Firebase Web API key for rti.ai sign-up/sign-in (supply via terraform.tfvars or TF_VAR_firebase_api_key)."
+  type        = string
+  default     = ""
+  sensitive   = true
+}

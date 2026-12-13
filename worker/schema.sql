@@ -57,13 +57,3 @@ CREATE TABLE IF NOT EXISTS profiles (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_profiles_tenant ON profiles(tenant_id, updated_at DESC);
-
-CREATE TABLE IF NOT EXISTS users (
-  id TEXT PRIMARY KEY,
-  email TEXT NOT NULL UNIQUE,
-  name TEXT NOT NULL,
-  gpu TEXT,
-  password_hash TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);

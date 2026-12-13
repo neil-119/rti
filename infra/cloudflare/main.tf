@@ -35,6 +35,28 @@ locals {
       text = var.rti_api_key
     }
   ] : []
+
+  firebase_bindings = trimspace(var.firebase_project_id) != "" ? concat(
+    [
+      {
+        name = "RTI_FIREBASE_PROJECT_ID"
+        type = "plain_text"
+        text = trimspace(var.firebase_project_id)
+      },
+      {
+        name = "RTI_FIREBASE_AUTH_DOMAIN"
+        type = "plain_text"
+        text = trimspace(var.firebase_auth_domain) != "" ? trimspace(var.firebase_auth_domain) : "${trimspace(var.firebase_project_id)}.firebaseapp.com"
+      }
+    ],
+    trimspace(var.firebase_api_key) != "" ? [
+      {
+        name = "RTI_FIREBASE_API_KEY"
+        type = "plain_text"
+        text = trimspace(var.firebase_api_key)
+      }
+    ] : []
+  ) : []
 }
 
 resource "cloudflare_d1_database" "rti_db" {
@@ -60,6 +82,7 @@ resource "cloudflare_workers_script" "rti_mcp" {
     local.base_bindings,
     local.public_url_binding,
     local.api_key_binding,
+    local.firebase_bindings,
   )
 
   lifecycle {

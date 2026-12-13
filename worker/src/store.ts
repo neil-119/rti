@@ -1,4 +1,4 @@
-import type { JobRecord, ProfileRecord, RtiStore, RunnerRecord, TakeRecord, UserRecord } from './types.ts';
+import type { JobRecord, ProfileRecord, RtiStore, RunnerRecord, TakeRecord } from './types.ts';
 
 const RUNNER_ONLINE_TTL_SEC = 90;
 
@@ -19,20 +19,6 @@ export class D1RtiStore implements RtiStore {
   private readonly db: D1Database;
   constructor(db: D1Database) {
     this.db = db;
-  }
-
-  async createUser(user: UserRecord): Promise<{ created: boolean; user?: Omit<UserRecord, 'password_hash'> }> {
-    const existing = await this.db
-      .prepare('SELECT id FROM users WHERE email = ?')
-      .bind(user.email)
-      .first();
-    if (existing) return { created: false };
-    await this.db
-      .prepare('INSERT INTO users (id, email, name, gpu, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .bind(user.id, user.email, user.name, user.gpu, user.password_hash, user.created_at)
-      .run();
-    const { password_hash: _ignored, ...pub } = user;
-    return { created: true, user: pub };
   }
 
   async listRunners(tenantId: string): Promise<RunnerRecord[]> {
@@ -350,14 +336,6 @@ export class MemoryRtiStore implements RtiStore {
   private takes = new Map<string, TakeRecord>();
   private jobs = new Map<string, JobRecord>();
   private profiles = new Map<string, ProfileRecord>();
-  private users = new Map<string, UserRecord>();
-
-  async createUser(user: UserRecord): Promise<{ created: boolean; user?: Omit<UserRecord, 'password_hash'> }> {
-    if (this.users.has(user.email)) return { created: false };
-    this.users.set(user.email, { ...user });
-    const { password_hash: _ignored, ...pub } = user;
-    return { created: true, user: pub };
-  }
 
   async listRunners(tenantId: string): Promise<RunnerRecord[]> {
     return [...this.runners.values()].filter((r) => r.tenant_id === tenantId);
