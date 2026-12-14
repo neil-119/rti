@@ -10,7 +10,6 @@ use std::path::Path;
 
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Conv1d, Conv1dConfig, Conv2d, Conv2dConfig, ConvTranspose2d, ConvTranspose2dConfig, Module};
-use rustfft::{num_complex::Complex32, FftPlanner};
 
 use super::safetensors_loader::SafeTensorsFile;
 
@@ -483,6 +482,57 @@ impl AceMusicSpecDecoder {
     }
 }
 
+/// In-place radix-2 Cooley-Tukey inverse FFT (power-of-two `n = 4096`), zero external deps.
+fn ifft_radix2_inplace(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    // Cooley-Tukey butterflies (positive angle +2*pi*k/len for inverse FFT)
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let ang = 2.0 * PI / (len as f32);
+        let wlen_re = ang.cos();
+        let wlen_im = ang.sin();
+        for start in (0..n).step_by(len) {
+            let mut w_re = 1.0f32;
+            let mut w_im = 0.0f32;
+            for k in 0..half {
+                let u_idx = start + k;
+                let v_idx = u_idx + half;
+                let vr = re[v_idx];
+                let vi = im[v_idx];
+                let tr = vr * w_re - vi * w_im;
+                let ti = vr * w_im + vi * w_re;
+                re[v_idx] = re[u_idx] - tr;
+                im[v_idx] = im[u_idx] - ti;
+                re[u_idx] += tr;
+                im[u_idx] += ti;
+                let next_w_re = w_re * wlen_re - w_im * wlen_im;
+                let next_w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_w_re;
+                w_im = next_w_im;
+            }
+        }
+        len <<= 1;
+    }
+}
+
 /// Exact pure-Rust `torch.istft(center=True, onesided=True, n_fft=4096, hop=480, hann)`
 /// matching `istft_center_true` in `audio_decoder_model.py`.
 /// Input `spec` has shape `[1, 2, T_spec, 2048]` (real/imag, omitting Nyquist bin 2048).
@@ -490,9 +540,6 @@ fn istft_center_true_mono(spec: &Tensor, original_length: usize) -> Result<Vec<f
     let (_, _, t_spec, f_bins) = spec.dims4()?;
     let data = spec.flatten_all()?.to_vec1::<f32>()?;
     let stride_ch = t_spec * f_bins;
-
-    let mut planner = FftPlanner::<f32>::new();
-    let ifft = planner.plan_fft_inverse(FFT_SIZE);
 
     // Periodic Hann window matching torch.hann_window(4096)
     let mut window = vec![0.0f32; FFT_SIZE];
@@ -505,29 +552,30 @@ fn istft_center_true_mono(spec: &Tensor, original_length: usize) -> Result<Vec<f
     let full_len = (t_spec - 1) * HOP_SIZE + FFT_SIZE;
     let mut out = vec![0.0f32; full_len];
     let mut win_env = vec![0.0f32; full_len];
-    let mut buf = vec![Complex32::new(0.0, 0.0); FFT_SIZE];
+    let mut buf_re = vec![0.0f32; FFT_SIZE];
+    let mut buf_im = vec![0.0f32; FFT_SIZE];
     let inv_n = 1.0f32 / FFT_SIZE as f32;
 
     for frame in 0..t_spec {
         let row_off = frame * f_bins;
-        // Fill positive frequencies 0..2048
         for k in 0..f_bins {
-            let re = data[row_off + k];
-            let im = data[stride_ch + row_off + k];
-            buf[k] = Complex32::new(re, im);
+            buf_re[k] = data[row_off + k];
+            buf_im[k] = data[stride_ch + row_off + k];
         }
         // Nyquist bin = 0 (head omits Nyquist)
-        buf[FFT_SIZE / 2] = Complex32::new(0.0, 0.0);
+        buf_re[FFT_SIZE / 2] = 0.0;
+        buf_im[FFT_SIZE / 2] = 0.0;
         // Hermitian symmetry for real inverse FFT
         for k in 1..(FFT_SIZE / 2) {
-            buf[FFT_SIZE - k] = buf[k].conj();
+            buf_re[FFT_SIZE - k] = buf_re[k];
+            buf_im[FFT_SIZE - k] = -buf_im[k];
         }
 
-        ifft.process(&mut buf);
+        ifft_radix2_inplace(&mut buf_re, &mut buf_im);
 
         let base = frame * HOP_SIZE;
         for i in 0..FFT_SIZE {
-            let sample = buf[i].re * inv_n * window[i];
+            let sample = buf_re[i] * inv_n * window[i];
             out[base + i] += sample;
             win_env[base + i] += window[i] * window[i];
         }

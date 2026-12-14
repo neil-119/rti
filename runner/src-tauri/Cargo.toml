@@ -47,7 +47,6 @@ tokenizers = { version = "0.22", default-features = false, features = ["fancy-re
 safetensors = "0.8"
 memmap2 = "0.9"
 half = "2.7"
-rustfft = "6"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
