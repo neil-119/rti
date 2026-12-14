@@ -39,7 +39,7 @@ Each 5–10 second shot was generated on DGX Spark GPUs using **`pi-H3` (`minima
 | **Act IV: Horizon Plunge & Title** | `#14 – #16` | Fiery exterior plunge into the accretion disk (`#14`), event horizon crossing (`#15`), and *THE LAST ORBIT* title card (`#16`). |
 
 ### 4. Score the Film (`rti_generate_music`)
-We composed the accelerating orchestral/interstellar score locally in 48 kHz stereo using **ACE-Step 1.5** (`acestep-v15-turbo.safetensors`).
+We composed the accelerating orchestral/interstellar score locally in 48 kHz stereo using **[ACE Music V1 Flash](https://acemusic.ai)** (`ace-music-v1-flash.safetensors` — pure-Rust Looped Qwen3.5-2B LM + Bidirectional FlowText2Music DiT + `EAR_VAE2` SpecDecoder + 4096-pt iSTFT; **ACE-Step 1.5** also remains available as an option).
 
 ### 5. Upscale All 16 Clips with Rock-Steady Temporal Consistency (`rti_upscale_take`)
 All 16 clips were restored in parallel across two DGX Sparks using our pure-Rust + custom CUDA **SeedVR2** engine with:
