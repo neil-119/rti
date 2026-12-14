@@ -1,4 +1,5 @@
 export interface Env {
+  ASSETS?: { fetch(request: Request): Promise<Response> };
   RTI_DB?: D1Database;
   RTI_ASSETS?: R2Bucket;
   RTI_PUBLIC_BASE_URL?: string;

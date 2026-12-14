@@ -64,7 +64,7 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
   const store = storeOverride || getStore(env);
   const baseUrl = getBaseUrl(req, env);
 
-  if (path === '/' || path === '/healthz') {
+  if (path === '/healthz' || (path === '/' && !env.ASSETS)) {
     return jsonResponse({
       status: 'ok',
       service: 'rti-mcp-worker',
@@ -73,6 +73,14 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
       auth: env.RTI_FIREBASE_PROJECT_ID ? 'firebase' : 'bearer',
       endpoints: { mcp: `${baseUrl}/mcp`, auth_config: `${baseUrl}/api/auth-config`, health: `${baseUrl}/healthz` }
     });
+  }
+
+  // Serve rti.ai static homepage & website/assets/* when Cloudflare Workers Static Assets is bound
+  if (req.method === 'GET' && env.ASSETS && (path === '/' || path === '/index.html' || path.startsWith('/assets/'))) {
+    const assetRes = await env.ASSETS.fetch(req);
+    if (assetRes.status !== 404) {
+      return assetRes;
+    }
   }
 
   // Public Firebase Web Auth config (served from Worker env vars; matches RTI Runner Firebase project)

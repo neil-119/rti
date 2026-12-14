@@ -17,3 +17,8 @@ output "mcp_endpoint_url" {
   description = "Public MCP endpoint URL when a custom domain is configured."
   value       = local.has_custom_domain ? "https://${trimspace(var.custom_domain_hostname)}/mcp" : null
 }
+
+output "custom_domains" {
+  description = "Bound custom hostnames for the RTI Worker."
+  value       = sort(tolist(local.custom_domain_hostnames))
+}

@@ -1,6 +1,10 @@
 locals {
   has_custom_domain = trimspace(var.custom_domain_hostname) != "" && trimspace(var.cloudflare_zone_id) != ""
   public_base_url   = local.has_custom_domain ? "https://${trimspace(var.custom_domain_hostname)}" : ""
+  custom_domain_hostnames = trimspace(var.cloudflare_zone_id) != "" ? toset(compact(concat(
+    [trimspace(var.custom_domain_hostname)],
+    [for h in var.additional_custom_domain_hostnames : trimspace(h)]
+  ))) : toset([])
 
   base_bindings = [
     {
@@ -78,6 +82,13 @@ resource "cloudflare_workers_script" "rti_mcp" {
   compatibility_date  = "2025-02-01"
   compatibility_flags = ["nodejs_compat"]
 
+  assets = {
+    directory = abspath(var.website_assets_dir)
+    config = {
+      run_worker_first = ["/healthz", "/mcp", "/api/*", "/runners/*", "/jobs/*", "/takes/*"]
+    }
+  }
+
   bindings = concat(
     local.base_bindings,
     local.public_url_binding,
@@ -94,11 +105,11 @@ resource "cloudflare_workers_script" "rti_mcp" {
 }
 
 resource "cloudflare_workers_custom_domain" "rti_mcp" {
-  count = local.has_custom_domain ? 1 : 0
+  for_each = local.custom_domain_hostnames
 
   account_id = var.cloudflare_account_id
   zone_id    = var.cloudflare_zone_id
-  hostname   = trimspace(var.custom_domain_hostname)
+  hostname   = each.value
   service    = cloudflare_workers_script.rti_mcp.script_name
 }
 

@@ -10,9 +10,15 @@ variable "cloudflare_zone_id" {
 }
 
 variable "custom_domain_hostname" {
-  description = "Optional custom hostname for the RTI MCP Worker (e.g. mcp.your-rti-domain.com)."
+  description = "Optional primary custom hostname for the RTI MCP Worker (e.g. mcp.rti.ai)."
   type        = string
   default     = ""
+}
+
+variable "additional_custom_domain_hostnames" {
+  description = "Optional additional custom hostnames to bind to the same Worker (e.g. [\"rti.ai\", \"www.rti.ai\"])."
+  type        = list(string)
+  default     = []
 }
 
 variable "worker_name" {
@@ -37,6 +43,12 @@ variable "worker_bundle_path" {
   description = "Path to the Wrangler dry-run Worker bundle (produced via `wrangler deploy --dry-run --outdir dist/worker`)."
   type        = string
   default     = "../../worker/dist/worker/index.js"
+}
+
+variable "website_assets_dir" {
+  description = "Path to the rti.ai static website directory bundled as Workers Static Assets."
+  type        = string
+  default     = "../../website"
 }
 
 variable "rti_api_key" {
