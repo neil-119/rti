@@ -83,7 +83,7 @@ All models run locally in pure Rust and strictly enforce our **`.safetensors`-on
 
 ## Examples
 
-### *THE LAST ORBIT* — 18-Shot Black Hole Sci-Fi Short Film
+### *THE LAST ORBIT* — 16-Shot Black Hole Sci-Fi Short Film
 Directed, generated (26 shots of `pi-H3` video + synced audio), scored (`ACE-Step 1.5`), upscaled to 4K across two GPUs (`SeedVR2`), and stitched **100% locally via RTI's MCP server**.
 
 - **Watch the film:** [`examples/the-last-orbit/the_last_orbit.mp4`](examples/the-last-orbit/the_last_orbit.mp4)
