@@ -2,7 +2,7 @@
 
 ![THE LAST ORBIT Hero Frame](hero_black_hole.jpg)
 
-This folder contains the complete **4-minute, 26-shot AI short film** (*THE LAST ORBIT*) directed, generated, scored, upscaled to 4K, and stitched **100% locally on GPU hardware through RTI's MCP server** — zero cloud video APIs, zero Python, strictly `.safetensors` weights.
+This folder contains the **18-shot, ~2m48s AI sci-fi short film** (*THE LAST ORBIT*) directed, generated, scored, upscaled to 4K, and stitched **100% locally on GPU hardware through RTI's MCP server** — zero cloud video APIs, zero Python, strictly `.safetensors` weights.
 
 - **Watch the film:** [`the_last_orbit.mp4`](the_last_orbit.mp4) *(720p web preview encoded from the 3840×2160 4K SeedVR2 master)*
 - **Visual overview:** [`storyboard_grid.jpg`](storyboard_grid.jpg)
@@ -28,22 +28,21 @@ We anchored key moments using **SenseNova-U1.6-8B-MoT** (`sensenova-u1.6-int8-co
 | :---: | :---: |
 | ![SenseNova T2I](sensenova_gen.jpg) | ![SenseNova Edit](sensenova_edit.jpg) |
 
-### 3. Generate 26 Synchronized Video + Audio Shots (`rti_generate_take`)
-Each 5–10 second shot was generated on DGX Spark GPUs using **`pi-H3` 4-step DWD (`minimax-h3-pi-4step-dwd.safetensors`)** with synchronized 24 fps video + 32 kHz stereo audio:
+### 3. Generate 18 Synchronized Video + Audio Shots (`rti_generate_take`)
+Each 6–10 second shot was generated on DGX Spark GPUs using **`pi-H3` (`minimax-h3`)** with synchronized 24 fps video + 32 kHz stereo audio:
 
 | Act | Shots | Story Beats & Key Prompts |
 | :--- | :---: | :--- |
 | **Prologue & Act I: Awakening** | `#01 – #04` | Exterior pod release into deep space (`#01`) → Elias wakes strapped to the bench, sees the golden accretion disk through the porthole, and whispers *"What is that?"* (`#02`) → Unbuckles the `409-V` twin-buckle harness in zero-G (`#03`) → Drifts in disbelief against the bare riveted walls (`#04`). |
-| **Act II: Denial & Anger** | `#05 – #10` | Frantic bulkhead pounding, searching for controls, exterior approach showing the pod spiraling inward as the black hole swells across the porthole (`#05–#10`). |
-| **Act III: Bargaining & Uprising** | `#11 – #16` | Direct plea into the pod's overhead CCTV lens, ground-control witness monitors, rising panic and tidal groaning of the hull (`#11–#16`). |
-| **Act IV: Depression & Acceptance** | `#17 – #21` | Weightless tear floating past the porthole, photon-sphere horizon glow filling the cabin, quiet acceptance (`#17–#21`). |
-| **Climax, Epilogue & Stinger** | `#22 – #26` | Horizon plunge, abrupt silence in the witness monitoring room, and final orbital stinger (`#22–#26`). |
+| **Act II: Denial & Drift** | `#05 – #10` | Exterior pod drift in silent vacuum (`#05`), 3/4 floating profile (`#06`), bulkhead pounding (`#07`), calm exterior viewport pullback (`#08`), weightless zero-G tumble (`#09`), and exterior scale against the growing black hole (`#10`). |
+| **Act III: Memory & Acceptance** | `#11 – #14` | Memory of home (`#11`), weightless single tear floating past the porthole (`#12`), curled zero-G drift (`#13`), and quiet acceptance as the photon-sphere glow fills the cabin (`#14`). |
+| **Act IV: Horizon Plunge & Title** | `#15 – #18` | Exterior debris barrage (`#15`), fiery plunge into the accretion disk (`#16`), event horizon crossing (`#17`), and *THE LAST ORBIT* title card (`#18`). |
 
 ### 4. Score the Film (`rti_generate_music`)
 We composed the accelerating orchestral/interstellar score locally in 48 kHz stereo using **ACE-Step 1.5** (`acestep-v15-turbo.safetensors`).
 
-### 5. Upscale All 26 Clips with Rock-Steady Temporal Consistency (`rti_upscale_take`)
-All 26 native `704×480` clips were restored in parallel across two DGX Sparks using our pure-Rust + custom CUDA **SeedVR2** engine with:
+### 5. Upscale All 18 Clips with Rock-Steady Temporal Consistency (`rti_upscale_take`)
+All 18 clips were restored in parallel across two DGX Sparks using our pure-Rust + custom CUDA **SeedVR2** engine with:
 ```json
 {
   "model_id": "seedvr2-3b-int8-convrot.safetensors",
@@ -59,4 +58,4 @@ All 26 native `704×480` clips were restored in parallel across two DGX Sparks u
 Our **causal temporal VAE slicing** keeps VAE VRAM flat even at `batch_size = 49`, eliminating frame-to-frame skin shimmer on faces and keeping hull rivets razor-sharp.
 
 ### 6. Stitch, Duck Audio & Master to 4K (`rti_stitch_takes`)
-Finally, `rti_stitch_takes` assembled all 26 upscaled clips with exact trim points, `cut` / `crossfade` transitions, automatic dialogue ducking (`score_volume_db: -5.5`, `ducking: true`), silent epilogue/stinger score mute ranges, and conformed the master to `3840×2160` 16:9 4K.
+Finally, `rti_stitch_takes` assembled all 18 upscaled clips with exact trim points, `cut` / `crossfade` transitions, automatic dialogue ducking (`score_volume_db: -5.5`, `ducking: true`), and conformed the master to `3840×2160` 16:9 4K.
