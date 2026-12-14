@@ -57,3 +57,9 @@ CREATE TABLE IF NOT EXISTS profiles (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_profiles_tenant ON profiles(tenant_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  key TEXT PRIMARY KEY,
+  count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);

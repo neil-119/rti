@@ -1,6 +1,19 @@
+import { RunnerHubDO } from './hub.ts';
 import { handleMcpJsonRpc } from './mcp.ts';
 import { D1RtiStore, MemoryRtiStore } from './store.ts';
 import type { AuthContext, Env, RtiStore } from './types.ts';
+
+export { RunnerHubDO };
+
+const DEFAULT_DAILY_RATE_LIMIT = 1000;
+const IDLE_POLL_RETRY_AFTER_MS = 15_000;
+const JOB_QUEUE_TOOLS = new Set([
+  'rti_generate_take',
+  'rti_generate_music',
+  'rti_upscale_take',
+  'rti_generate_image',
+  'rti_edit_image'
+]);
 
 const FALLBACK_STORE = new MemoryRtiStore();
 
@@ -13,11 +26,40 @@ function corsHeaders(extra: Record<string, string> = {}): Record<string, string>
   };
 }
 
-function jsonResponse(data: unknown, status = 200): Response {
+function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: corsHeaders({ 'Content-Type': 'application/json; charset=utf-8' })
+    headers: corsHeaders({ 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders })
   });
+}
+
+function resolveDailyLimit(env: Env): number {
+  const parsed = Number(env.RTI_DAILY_RATE_LIMIT);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : DEFAULT_DAILY_RATE_LIMIT;
+}
+
+function utcDayKey(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+async function notifyRunnerHub(
+  env: Env,
+  tenantId: string,
+  runnerId: string | null,
+  takeId?: string
+): Promise<void> {
+  if (!env.RUNNER_HUB) return;
+  try {
+    const id = env.RUNNER_HUB.idFromName(tenantId);
+    const stub = env.RUNNER_HUB.get(id);
+    await stub.fetch('https://hub.internal/notify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runner_id: runnerId, event: 'job_available', take_id: takeId || null })
+    });
+  } catch {
+    // Non-fatal: runner can still fall back to inbox polling
+  }
 }
 
 function resolveAuth(req: Request, env: Env): AuthContext | Response {
@@ -69,7 +111,9 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
       status: 'ok',
       service: 'rti-mcp-worker',
       storage: env.RTI_DB ? 'd1' : 'memory',
-      assets: env.RTI_ASSETS ? 'r2' : 'none',
+      assets: env.RTI_ALLOW_CLOUD_MEDIA_UPLOAD === 'true' && env.RTI_ASSETS ? 'r2' : 'lan-only',
+      signaling: env.RUNNER_HUB ? 'ws-hibernation' : 'http-poll',
+      daily_rate_limit: resolveDailyLimit(env),
       auth: env.RTI_FIREBASE_PROJECT_ID ? 'firebase' : 'bearer',
       endpoints: { mcp: `${baseUrl}/mcp`, auth_config: `${baseUrl}/api/auth-config`, health: `${baseUrl}/healthz` }
     });
@@ -114,11 +158,40 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
   if (authOrErr instanceof Response) return authOrErr;
   const auth = authOrErr;
 
-  // Streamable HTTP MCP JSON-RPC endpoint
+  // Streamable HTTP MCP JSON-RPC endpoint (with per-user daily rate limit)
   if (path === '/mcp' && req.method === 'POST') {
+    const limit = resolveDailyLimit(env);
+    const quotaKey = `${auth.tenantId}:${auth.uid}:${utcDayKey()}`;
+    const quota = await store.incrementDailyQuota(quotaKey, limit);
+    const rateHeaders = {
+      'X-RateLimit-Limit': String(quota.limit),
+      'X-RateLimit-Remaining': String(quota.remaining)
+    };
+    if (!quota.allowed) {
+      return jsonResponse(
+        {
+          error: `Daily MCP rate limit exceeded (${quota.limit} requests/day). Self-host the RTI MCP server or retry tomorrow UTC.`
+        },
+        429,
+        { ...rateHeaders, 'Retry-After': '3600' }
+      );
+    }
+
     const body = (await req.json()) as Record<string, unknown>;
     const rpcRes = await handleMcpJsonRpc(store, auth, baseUrl, body);
-    return jsonResponse(rpcRes, 200);
+
+    // Wake connected runners via hibernating WebSocket when a generation/upscale tool enqueues a job
+    if (body.method === 'tools/call') {
+      const params = (body.params as Record<string, unknown> | undefined) || {};
+      const toolName = String(params.name || '');
+      if (JOB_QUEUE_TOOLS.has(toolName)) {
+        const args = (params.arguments as Record<string, unknown> | undefined) || {};
+        const targetRunner = typeof args.runner_id === 'string' && args.runner_id.trim() ? args.runner_id.trim() : null;
+        await notifyRunnerHub(env, auth.tenantId, targetRunner);
+      }
+    }
+
+    return jsonResponse(rpcRes, 200, rateHeaders);
   }
 
   // Runner Control-Plane endpoints
@@ -156,10 +229,31 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
     return jsonResponse({ ok }, ok ? 200 : 404);
   }
 
+  const wsMatch = path.match(/^\/runners\/([^/]+)\/ws$/);
+  if (wsMatch && req.method === 'GET') {
+    if (!env.RUNNER_HUB) {
+      return jsonResponse({ error: 'WebSocket hub not configured; fall back to /inbox polling' }, 503);
+    }
+    const runnerId = decodeURIComponent(wsMatch[1]);
+    const id = env.RUNNER_HUB.idFromName(auth.tenantId);
+    const stub = env.RUNNER_HUB.get(id);
+    const wsUrl = new URL(req.url);
+    wsUrl.pathname = '/ws';
+    wsUrl.searchParams.set('runner_id', runnerId);
+    return stub.fetch(new Request(wsUrl.toString(), req));
+  }
+
   const inboxMatch = path.match(/^\/runners\/([^/]+)\/inbox$/);
   if (inboxMatch && req.method === 'GET') {
     const job = await store.pollJobForRunner(auth.tenantId, decodeURIComponent(inboxMatch[1]));
-    return jsonResponse({ job });
+    if (!job) {
+      return jsonResponse(
+        { job: null, retry_after_ms: IDLE_POLL_RETRY_AFTER_MS },
+        200,
+        { 'Retry-After': String(Math.ceil(IDLE_POLL_RETRY_AFTER_MS / 1000)) }
+      );
+    }
+    return jsonResponse({ job, retry_after_ms: 0 });
   }
 
   const progMatch = path.match(/^\/jobs\/([^/]+)\/progress$/);
@@ -200,6 +294,15 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
   }
 
   if (req.method === 'PUT' && path.startsWith('/assets/')) {
+    if (env.RTI_ALLOW_CLOUD_MEDIA_UPLOAD !== 'true') {
+      return jsonResponse(
+        {
+          error:
+            'Cloud media uploads are disabled on the community MCP tier. Media stays on your local LAN runner (set RTI_ALLOW_CLOUD_MEDIA_UPLOAD=true on self-hosted Workers to enable R2 uploads).'
+        },
+        403
+      );
+    }
     if (!env.RTI_ASSETS) {
       return jsonResponse({ error: 'R2 asset bucket not bound' }, 503);
     }

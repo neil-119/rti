@@ -18,9 +18,24 @@ locals {
       bucket_name = cloudflare_r2_bucket.rti_assets.name
     },
     {
+      name       = "RUNNER_HUB"
+      type       = "durable_object_namespace"
+      class_name = "RunnerHubDO"
+    },
+    {
       name = "RTI_ALLOW_TEST_AUTH"
       type = "plain_text"
       text = var.allow_test_auth ? "true" : "false"
+    },
+    {
+      name = "RTI_ALLOW_CLOUD_MEDIA_UPLOAD"
+      type = "plain_text"
+      text = var.allow_cloud_media_upload ? "true" : "false"
+    },
+    {
+      name = "RTI_DAILY_RATE_LIMIT"
+      type = "plain_text"
+      text = tostring(var.daily_rate_limit)
     }
   ]
 
@@ -81,6 +96,11 @@ resource "cloudflare_workers_script" "rti_mcp" {
   content_sha256      = filesha256(var.worker_bundle_path)
   compatibility_date  = "2025-02-01"
   compatibility_flags = ["nodejs_compat"]
+
+  migrations = {
+    new_tag            = "v1-runner-hub"
+    new_sqlite_classes = ["RunnerHubDO"]
+  }
 
   assets = {
     directory = abspath(var.website_assets_dir)

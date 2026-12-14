@@ -120,3 +120,58 @@ test('GET /api/auth-config returns Firebase config when env vars are set', async
   assert.equal(confJson.firebase.projectId, 'example-rti');
   assert.equal(confJson.firebase.authDomain, 'example-rti.firebaseapp.com');
 });
+
+test('cost-hardening: enforces per-user daily rate limit, disables public R2 uploads, and backs off idle polls', async () => {
+  const store = new MemoryRtiStore();
+  const limitedEnv: Env = { ...testEnv, RTI_DAILY_RATE_LIMIT: '2' };
+
+  // 1. PUT /assets/* blocked by default (RTI_ALLOW_CLOUD_MEDIA_UPLOAD !== "true")
+  const putRes = await handleRequest(
+    new Request('https://mcp.rti.example/assets/video.mp4', {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer test-token' },
+      body: 'test-bytes'
+    }),
+    limitedEnv,
+    store
+  );
+  assert.equal(putRes.status, 403);
+
+  // 2. Idle runner inbox returns retry_after_ms: 15000 + Retry-After: 15
+  const idleRes = await handleRequest(
+    new Request('https://mcp.rti.example/runners/r-idle/inbox', {
+      headers: { Authorization: 'Bearer test-token' }
+    }),
+    limitedEnv,
+    store
+  );
+  assert.equal(idleRes.status, 200);
+  assert.equal(idleRes.headers.get('Retry-After'), '15');
+  const idleJson = (await idleRes.json()) as { job: unknown; retry_after_ms: number };
+  assert.equal(idleJson.job, null);
+  assert.equal(idleJson.retry_after_ms, 15000);
+
+  // 3. Per-user daily rate limit enforced on POST /mcp (limit = 2)
+  const makeMcp = () =>
+    handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer user-a' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+      }),
+      limitedEnv,
+      store
+    );
+
+  const r1 = await makeMcp();
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get('X-RateLimit-Remaining'), '1');
+
+  const r2 = await makeMcp();
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get('X-RateLimit-Remaining'), '0');
+
+  const r3 = await makeMcp();
+  assert.equal(r3.status, 429);
+  assert.equal(r3.headers.get('Retry-After'), '3600');
+});

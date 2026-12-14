@@ -2,12 +2,22 @@ export interface Env {
   ASSETS?: { fetch(request: Request): Promise<Response> };
   RTI_DB?: D1Database;
   RTI_ASSETS?: R2Bucket;
+  RUNNER_HUB?: DurableObjectNamespace;
   RTI_PUBLIC_BASE_URL?: string;
   RTI_ALLOW_TEST_AUTH?: string;
+  RTI_ALLOW_CLOUD_MEDIA_UPLOAD?: string;
+  RTI_DAILY_RATE_LIMIT?: string;
   RTI_API_KEY?: string;
   RTI_FIREBASE_PROJECT_ID?: string;
   RTI_FIREBASE_AUTH_DOMAIN?: string;
   RTI_FIREBASE_API_KEY?: string;
+}
+
+export interface QuotaResult {
+  allowed: boolean;
+  count: number;
+  limit: number;
+  remaining: number;
 }
 
 export interface AuthContext {
@@ -83,4 +93,5 @@ export interface RtiStore {
   upsertProfile(profile: ProfileRecord): Promise<ProfileRecord>;
   getProfile(id: string, tenantId: string): Promise<ProfileRecord | null>;
   listProfiles(tenantId: string): Promise<ProfileRecord[]>;
+  incrementDailyQuota(key: string, limit: number): Promise<QuotaResult>;
 }

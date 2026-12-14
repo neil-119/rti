@@ -1683,16 +1683,38 @@ pub async fn poll_until_cancelled(
     let mut total = PollOutcome::default();
     let mut backoff_ms = 50;
     let max_backoff_ms = 30_000;
+    let mut idle_sleep_ms: u64 = if cfg!(test) { 50 } else { 1_000 };
+    let max_idle_sleep_ms: u64 = if cfg!(test) {
+        50
+    } else {
+        std::env::var("RTI_IDLE_POLL_MAX_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v >= 500)
+            .unwrap_or(15_000)
+    };
 
     while !cancel.cancelled() {
+        let poll_started = std::time::Instant::now();
         match poll_once(&*plane).await {
             Ok(outcome) => {
                 total.jobs_received += outcome.jobs_received;
                 total.messages_received += outcome.messages_received;
                 if outcome == PollOutcome::default() {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    // If the server returned immediately (serverless/Cloudflare Worker instead of
+                    // a 25s long-poll), back off up to max_idle_sleep_ms (default 15s) to avoid
+                    // spamming idle HTTP requests.
+                    let sleep_ms = if poll_started.elapsed() < Duration::from_millis(500) {
+                        let cur = idle_sleep_ms;
+                        idle_sleep_ms = (idle_sleep_ms * 2).min(max_idle_sleep_ms);
+                        cur
+                    } else {
+                        50
+                    };
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                 } else {
                     backoff_ms = 50; // reset on success
+                    idle_sleep_ms = if cfg!(test) { 50 } else { 1_000 };
                 }
             }
             Err(ControlError::Unauthenticated)

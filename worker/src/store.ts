@@ -1,4 +1,4 @@
-import type { JobRecord, ProfileRecord, RtiStore, RunnerRecord, TakeRecord } from './types.ts';
+import type { JobRecord, ProfileRecord, QuotaResult, RtiStore, RunnerRecord, TakeRecord } from './types.ts';
 
 const RUNNER_ONLINE_TTL_SEC = 90;
 
@@ -310,6 +310,26 @@ export class D1RtiStore implements RtiStore {
     }));
   }
 
+  async incrementDailyQuota(key: string, limit: number): Promise<QuotaResult> {
+    const now = nowSec();
+    const row = await this.db
+      .prepare(
+        `INSERT INTO rate_limits (key, count, updated_at)
+         VALUES (?, 1, ?)
+         ON CONFLICT(key) DO UPDATE SET count = count + 1, updated_at = excluded.updated_at
+         RETURNING count`
+      )
+      .bind(key, now)
+      .first<{ count: number }>();
+    const count = Number(row?.count || 1);
+    return {
+      allowed: count <= limit,
+      count,
+      limit,
+      remaining: Math.max(0, limit - count)
+    };
+  }
+
   private mapTake(row: Record<string, unknown>): TakeRecord {
     return {
       id: String(row.id),
@@ -336,6 +356,7 @@ export class MemoryRtiStore implements RtiStore {
   private takes = new Map<string, TakeRecord>();
   private jobs = new Map<string, JobRecord>();
   private profiles = new Map<string, ProfileRecord>();
+  private quotas = new Map<string, number>();
 
   async listRunners(tenantId: string): Promise<RunnerRecord[]> {
     return [...this.runners.values()].filter((r) => r.tenant_id === tenantId);
@@ -463,5 +484,16 @@ export class MemoryRtiStore implements RtiStore {
 
   async listProfiles(tenantId: string): Promise<ProfileRecord[]> {
     return [...this.profiles.values()].filter((p) => p.tenant_id === tenantId);
+  }
+
+  async incrementDailyQuota(key: string, limit: number): Promise<QuotaResult> {
+    const count = (this.quotas.get(key) || 0) + 1;
+    this.quotas.set(key, count);
+    return {
+      allowed: count <= limit,
+      count,
+      limit,
+      remaining: Math.max(0, limit - count)
+    };
   }
 }

@@ -64,6 +64,18 @@ variable "allow_test_auth" {
   default     = false
 }
 
+variable "allow_cloud_media_upload" {
+  description = "Allow PUT /assets/* uploads to R2 (keep false on community cloud MCP so media stays on LAN and R2 stays $0)."
+  type        = bool
+  default     = false
+}
+
+variable "daily_rate_limit" {
+  description = "Per-user daily MCP request cap (protects against runaway bills on the community cloud tier)."
+  type        = number
+  default     = 1000
+}
+
 variable "enable_workers_dev_subdomain" {
   description = "Expose the Worker on *.workers.dev (recommended false once a custom domain is active)."
   type        = bool

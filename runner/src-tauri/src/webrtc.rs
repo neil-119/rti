@@ -1535,7 +1535,7 @@ pub async fn start_signaling_loop(
                                                         msg_type: "ice".to_string(),
                                                         payload: serde_json::to_value(json).unwrap(),
                                                     };
-                                                    let _ = tx.send(Message::Text(serde_json::to_string(&msg).unwrap())).await;
+                                                    let _ = tx.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await;
                                                 }
                                             }
                                         })
@@ -1783,7 +1783,7 @@ pub async fn start_signaling_loop(
                                                     payload,
                                                 };
                                                 if let Ok(s) = serde_json::to_string(&msg) {
-                                                    let _ = tx.send(Message::Text(s)).await;
+                                                    let _ = tx.send(Message::Text(s.into())).await;
                                                 }
                                             }
                                         }
