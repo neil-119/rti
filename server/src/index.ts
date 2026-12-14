@@ -438,6 +438,8 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
         const isAudioOnlyMusicOrTts =
           targetModelLower.includes('ace-step') ||
           targetModelLower.includes('acestep') ||
+          targetModelLower.includes('ace-music') ||
+          targetModelLower.includes('acemusic') ||
           targetModelLower.includes('ming');
         if (!isAudioOnlyMusicOrTts) {
           prompt = applyProfileAudioPolicy(prompt, profile);

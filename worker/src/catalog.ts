@@ -67,6 +67,15 @@ export const RTI_MODEL_CATALOG: CatalogModel[] = [
     recommended_defaults: { fast_lora: '8step', aspect_ratio: '16:9' }
   },
   {
+    id: 'ace-music-v1-flash.safetensors',
+    family: 'ace-music-v1-flash',
+    modality: 'music',
+    weights_format: 'safetensors',
+    description:
+      'Default 48 kHz stereo music & film score generator (Looped Qwen3.5-2B LM + Bidirectional FlowText2Music DiT + EAR_VAE2 SpecDecoder, 16-NFE AB3, streaming windows up to 10 min).',
+    recommended_defaults: { duration_sec: 60, shift: 1.0 }
+  },
+  {
     id: 'acestep-v15-turbo.safetensors',
     family: 'ace-step-1.5',
     modality: 'music',

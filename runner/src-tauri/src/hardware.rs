@@ -390,6 +390,7 @@ pub fn get_models_directory(enclave_dir: &Path) -> PathBuf {
 pub fn canonical_storage_model_id(model_id: &str) -> &str {
     match model_id {
         "minimax-h3-pi-2step-dwd" | "minimax-h3-pi-4step-dwd" => "minimax-h3",
+        "ace-music-v1-flash" | "ace-music-v1-flash.safetensors" | "acemusic-flash" => "ace-music-v1-flash",
         "ace-step-1.5-turbo" | "ace-step-1.5-turbo.safetensors" | "acestep-v15-turbo" => "ace-step-1.5",
         m if m.starts_with("seedvr2") => "seedvr2",
         other => other,
@@ -1173,6 +1174,62 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         },
     ];
 
+    // ACE Music V1 Flash (Default 48 kHz Stereo Music Generator — ACE-Music/ACE-Music-V1-Flash, strictly .safetensors-only)
+    let acemusic_flash_quants = vec![
+        ModelQuant {
+            quant_id: "acemusic_v1_flash_bf16".to_string(),
+            filename: "dit/weights.safetensors".to_string(),
+            huggingface_repo: "ACE-Music/ACE-Music-V1-Flash".to_string(),
+            huggingface_path: "dit/weights.safetensors".to_string(),
+            download_url: "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/resolve/main/dit/weights.safetensors".to_string(),
+            precision: "BF16 Bidirectional FlowText2Music DiT + Dual Qwen3.5-0.6B Encoders".to_string(),
+            size_gb: 5.88,
+            min_vram_gb: 12.0,
+            is_compatible: specs.gpu_vram_gb >= 12.0 || specs.ram_total_gb >= 16.0,
+            is_downloaded: check_model_downloaded("ace-music-v1-flash", "dit/weights.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("ace-music-v1-flash", "dit/weights.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("music".to_string()),
+        },
+        ModelQuant {
+            quant_id: "acemusic_v1_flash_lm_bf16".to_string(),
+            filename: "lm/model.safetensors".to_string(),
+            huggingface_repo: "ACE-Music/ACE-Music-V1-Flash".to_string(),
+            huggingface_path: "lm/model.safetensors".to_string(),
+            download_url: "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/resolve/main/lm/model.safetensors".to_string(),
+            precision: "BF16 Looped Qwen3.5-2B Music Token LM".to_string(),
+            size_gb: 3.90,
+            min_vram_gb: 12.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("ace-music-v1-flash", "lm/model.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("ace-music-v1-flash", "lm/model.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+        ModelQuant {
+            quant_id: "acemusic_v1_flash_decoder_f32".to_string(),
+            filename: "decoder/weights.safetensors".to_string(),
+            huggingface_repo: "ACE-Music/ACE-Music-V1-Flash".to_string(),
+            huggingface_path: "decoder/weights.safetensors".to_string(),
+            download_url: "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/resolve/main/decoder/weights.safetensors".to_string(),
+            precision: "F32 EAR_VAE2 SpecDecoder + 4096-pt iSTFT (48 kHz Stereo)".to_string(),
+            size_gb: 0.72,
+            min_vram_gb: 8.0,
+            is_compatible: true,
+            is_downloaded: check_model_downloaded("ace-music-v1-flash", "decoder/weights.safetensors", &_models_dir),
+            download_progress: if check_model_downloaded("ace-music-v1-flash", "decoder/weights.safetensors", &_models_dir) { Some(1.0) } else { None },
+            recommended_for: Some("companion".to_string()),
+        },
+    ];
+
+    let acemusic_flash_model = ModelDescriptor {
+        id: "ace-music-v1-flash".to_string(),
+        name: "ACE Music V1 Flash (Audio · Default)".to_string(),
+        modality: "Audio".to_string(),
+        author: "ACE Music (acemusic.ai)".to_string(),
+        description: "Pure-Rust Candle Looped Qwen3.5-2B LM + Bidirectional FlowText2Music DiT (16-NFE AB3) + EAR_VAE2 SpecDecoder (48 kHz stereo, streaming up to 10 min). Strictly .safetensors-only.".to_string(),
+        is_preferred: true,
+        quants: acemusic_flash_quants,
+    };
+
     let acestep_model = ModelDescriptor {
         id: "ace-step-1.5".to_string(),
         name: "ACE-Step 1.5 Turbo Music (Audio)".to_string(),
@@ -1341,7 +1398,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
 
     ModelCatalogResponse {
         specs: specs.clone(),
-        models: vec![pi_h3_model, pi_h3_4step_model, minimax_model, fastvideo_model, seedvr2_model, sensenova_model, wan_model, ltx_model, flux_model, acestep_model, ming_tts_model, whisper_model, llama_model],
+        models: vec![pi_h3_model, pi_h3_4step_model, minimax_model, fastvideo_model, seedvr2_model, sensenova_model, wan_model, ltx_model, flux_model, acemusic_flash_model, acestep_model, ming_tts_model, whisper_model, llama_model],
         peer_runners,
         pool_summary,
     }

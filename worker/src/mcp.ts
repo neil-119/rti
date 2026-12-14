@@ -210,7 +210,7 @@ export async function executeMcpTool(
           : name === 'rti_generate_image' || name === 'rti_edit_image'
             ? 'sensenova-u1.6-int8-convrot.safetensors'
             : name === 'rti_generate_music'
-              ? 'acestep-v15-turbo.safetensors'
+              ? 'ace-music-v1-flash.safetensors'
               : name === 'rti_upscale_take'
                 ? 'seedvr2-3b-int8-convrot.safetensors'
                 : 'minimax-h3-pi-4step-dwd.safetensors';

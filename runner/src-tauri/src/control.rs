@@ -223,6 +223,7 @@ pub async fn process_job(
                 "minimax-h3"
             }
             m if m.starts_with("minimax-h3-fastvideo") || m.contains("fastvideo") => "minimax-h3-fastvideo",
+            m if m.starts_with("ace-music") || m.contains("acemusic") => "ace-music-v1-flash",
             m if m.starts_with("ace-step") || m.contains("acestep") => "ace-step-1.5",
             m if m.starts_with("seedvr2") || m.contains("seedvr2") => "seedvr2",
             m if m.starts_with("sensenova") || m.contains("sensenova") => "sensenova-u1.6-8b-mot",
@@ -240,7 +241,9 @@ pub async fn process_job(
             }
             discovered
         } else {
-            let filename = if store_model_id == "ace-step-1.5" {
+            let filename = if store_model_id == "ace-music-v1-flash" {
+                "dit/weights.safetensors"
+            } else if store_model_id == "ace-step-1.5" {
                 "acestep_v15_turbo.safetensors"
             } else if store_model_id == "seedvr2" {
                 "seedvr2_3b_int8_convrot.safetensors"
@@ -845,8 +848,11 @@ pub async fn process_job(
                 }
             };
 
-            // Case 1: Pure Speech Take (Audio Only, Ming TTS — skip if explicitly targeting ACE-Step music)
-            let is_acestep = model_id_owned.starts_with("ace-step") || model_id_owned.contains("acestep");
+            // Case 1: Pure Speech Take (Audio Only, Ming TTS — skip if explicitly targeting ACE-Step or ACE Music Flash)
+            let is_acestep = model_id_owned.starts_with("ace-step")
+                || model_id_owned.contains("acestep")
+                || model_id_owned.starts_with("ace-music")
+                || model_id_owned.contains("acemusic");
             if !enable_video && enable_speech && !is_acestep {
                 let speech_text = speech_prompt
                     .as_deref()
@@ -1102,6 +1108,49 @@ pub async fn process_job(
                         }
                     }
                 }
+                m if m.starts_with("ace-music") || m.contains("acemusic") => {
+                    let audio_req = crate::inference::AudioGenerationRequest {
+                        prompt: req_clone.prompt.clone(),
+                        duration_seconds: req_clone.duration,
+                        sample_rate: Some(48_000),
+                        seed: tts_seed.or(req_clone.seed),
+                        voice_id: None,
+                        voice_description: None,
+                        reference_audio: reference_audio.clone(),
+                        reference_text: None,
+                        speed: None,
+                        speech_speed: None,
+                        pitch: None,
+                        speech_pitch: None,
+                        volume: None,
+                        style: style.clone(),
+                        emotion: emotion.clone(),
+                        lyrics: music_lyrics.clone(),
+                        bpm: music_bpm,
+                        keyscale: music_keyscale.clone(),
+                        timesignature: music_timesignature.clone(),
+                        vocal_language: music_vocal_language.clone(),
+                        shift: music_shift,
+                        infer_method: music_infer_method.clone(),
+                        progress_callback: req_clone.progress_callback.clone(),
+                    };
+                    let pipeline = crate::inference::acemusic_pipeline::AceMusicFlashPipeline::new(
+                        enclave_clone.clone(),
+                    );
+                    match pipeline.generate_music(&audio_req) {
+                        Ok(res) => Ok(crate::inference::GenerationResult {
+                            model_id: res.model_id,
+                            asset_filename: res.asset_filename,
+                            width: 0,
+                            height: 0,
+                            duration_seconds: res.duration_seconds,
+                            format: res.format,
+                            prompt: req_clone.prompt.clone(),
+                            latent_tail_filename: None,
+                        }),
+                        Err(e) => Err(e),
+                    }
+                }
                 m if m.starts_with("ace-step") || m.contains("acestep") => {
                     let audio_req = crate::inference::AudioGenerationRequest {
                         prompt: req_clone.prompt.clone(),
@@ -1272,6 +1321,8 @@ pub async fn process_job(
                 && !model_id_owned.contains("ming")
                 && !model_id_owned.contains("ace-step")
                 && !model_id_owned.contains("acestep")
+                && !model_id_owned.contains("ace-music")
+                && !model_id_owned.contains("acemusic")
                 && !model_id_owned.contains("seedvr2")
                 && !model_id_owned.contains("sensenova");
             let minimax_native_conditioned = is_minimax_engine
@@ -1471,6 +1522,7 @@ pub async fn process_job(
         if plane.auto_unload_models() {
             crate::inference::minimax_pipeline::clear_resident_minimax_cache();
             crate::inference::acestep_pipeline::clear_resident_acestep_cache();
+            crate::inference::acemusic_pipeline::clear_resident_acemusic_flash_cache();
             crate::inference::seedvr2_pipeline::clear_resident_seedvr2_cache();
             crate::inference::sensenova_pipeline::clear_resident_sensenova_cache();
             println!(

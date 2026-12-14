@@ -125,6 +125,26 @@ export const SAFETENSORS_MODEL_CATALOG = [
     capabilities: ['high-resolution-video', 'complex-motion']
   },
   {
+    model_id: 'ace-music-v1-flash.safetensors',
+    family: 'ACE Music V1 Flash Music Generator (48 kHz Stereo · Default)',
+    weights_format: 'safetensors',
+    quantization: 'BF16 Looped Qwen3.5-2B LM + Bidirectional FlowText2Music DiT + EAR_VAE2 SpecDecoder safetensors bundle',
+    files: [
+      'lm/model.safetensors',
+      'lm/loop/weights.safetensors',
+      'dit/weights.safetensors',
+      'decoder/weights.safetensors'
+    ],
+    capabilities: [
+      'text-to-music',
+      '48khz-stereo-music',
+      'instrumental-score',
+      'vocal-song-synthesis',
+      'abc-musical-score',
+      'streaming-windows'
+    ]
+  },
+  {
     model_id: 'ace-step-1.5-turbo.safetensors',
     family: 'ACE-Step 1.5 Turbo Music Generator (48 kHz Stereo)',
     weights_format: 'safetensors',
@@ -1193,14 +1213,20 @@ export async function executeMcpTool(
     }
 
     case 'rti_generate_music': {
+      const chosenModel =
+        typeof args.model_id === 'string' && args.model_id.trim()
+          ? args.model_id.trim()
+          : 'ace-music-v1-flash.safetensors';
       const musicArgs: Record<string, unknown> = {
         ...args,
-        model_id:
-          typeof args.model_id === 'string' && args.model_id.trim()
-            ? args.model_id.trim()
-            : 'ace-step-1.5-turbo.safetensors',
+        model_id: chosenModel,
         action: 'Music',
-        label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : 'ACE-Step 1.5 Music Track',
+        label:
+          typeof args.label === 'string' && args.label.trim()
+            ? args.label.trim()
+            : chosenModel.toLowerCase().includes('ace-step') || chosenModel.toLowerCase().includes('acestep')
+              ? 'ACE-Step 1.5 Music Track'
+              : 'ACE Music V1 Flash Track',
         enable_video: false,
         duration_sec: typeof args.duration_sec === 'number' ? args.duration_sec : 60.0
       };
@@ -1357,7 +1383,11 @@ export async function executeMcpTool(
       const label = String(args.label || 'Take').trim();
       const modelId = String(args.model_id || 'minimax-h3-fl2va-int8.safetensors');
       const modelLower = modelId.toLowerCase();
-      const isAceStep = modelLower.includes('ace-step') || modelLower.includes('acestep');
+      const isAceStep =
+        modelLower.includes('ace-step') ||
+        modelLower.includes('acestep') ||
+        modelLower.includes('ace-music') ||
+        modelLower.includes('acemusic');
       const isSenseNova = modelLower.includes('sensenova');
       const isAudioOnlyModel = isAceStep || modelLower.includes('ming');
       const isNonVideoModel = isAudioOnlyModel || isSenseNova;

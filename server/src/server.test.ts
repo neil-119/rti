@@ -1314,8 +1314,11 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
     const catBody = (await catRes.json()) as {
       result: { structuredContent: { models: Array<{ model_id: string; files: string[] }> } };
     };
+    const flash = catBody.result.structuredContent.models.find((m) => m.model_id === 'ace-music-v1-flash.safetensors');
+    assert.ok(flash, 'ACE Music V1 Flash must appear in SAFETENSORS_MODEL_CATALOG');
+    assert.ok(flash.files.every((f) => f.endsWith('.safetensors')));
     const ace = catBody.result.structuredContent.models.find((m) => m.model_id === 'ace-step-1.5-turbo.safetensors');
-    assert.ok(ace, 'ACE-Step 1.5 must appear in SAFETENSORS_MODEL_CATALOG');
+    assert.ok(ace, 'ACE-Step 1.5 must remain in SAFETENSORS_MODEL_CATALOG');
     assert.ok(ace.files.every((f) => f.endsWith('.safetensors')));
 
     const musicRes = await fetch(`${baseUrl}/mcp`, {
@@ -1352,7 +1355,7 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
     };
     const payload = musicBody.result.structuredContent.job.payload;
     assert.equal(musicBody.result.structuredContent.take.action, 'Music');
-    assert.equal(payload.model_id, 'ace-step-1.5-turbo.safetensors');
+    assert.equal(payload.model_id, 'ace-music-v1-flash.safetensors');
     assert.equal(payload.enable_video, false);
     assert.equal(payload.duration_sec, 225);
     assert.equal(payload.bpm, 64);

@@ -1,3 +1,8 @@
+pub mod acemusic_decoder;
+pub mod acemusic_dit;
+pub mod acemusic_lm;
+pub mod acemusic_pipeline;
+pub mod acemusic_qwen35;
 pub mod acestep_dit;
 pub mod acestep_oobleck;
 pub mod acestep_pipeline;
