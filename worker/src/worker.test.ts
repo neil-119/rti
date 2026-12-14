@@ -175,3 +175,21 @@ test('cost-hardening: enforces per-user daily rate limit, disables public R2 upl
   assert.equal(r3.status, 429);
   assert.equal(r3.headers.get('Retry-After'), '3600');
 });
+
+test('auth: fails closed on arbitrary Bearer tokens when RTI_ALLOW_TEST_AUTH is false', async () => {
+  const store = new MemoryRtiStore();
+  const prodEnv: Env = {
+    RTI_ALLOW_TEST_AUTH: 'false',
+    RTI_FIREBASE_PROJECT_ID: 'rti-ai-studio'
+  };
+  const forged = await handleRequest(
+    new Request('https://mcp.rti.example/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer forged-arbitrary-token' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+    }),
+    prodEnv,
+    store
+  );
+  assert.equal(forged.status, 401);
+});

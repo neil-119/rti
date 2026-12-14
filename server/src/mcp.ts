@@ -1658,7 +1658,7 @@ export async function executeMcpTool(
 
     case 'rti_list_takes': {
       const status = typeof args.status === 'string' ? args.status : undefined;
-      const takes = db.listTakes(status);
+      const takes = db.listTakes(tenantId, status);
       return { takes, count: takes.length };
     }
 

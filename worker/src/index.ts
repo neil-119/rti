@@ -62,26 +62,114 @@ async function notifyRunnerHub(
   }
 }
 
-function resolveAuth(req: Request, env: Env): AuthContext | Response {
-  const tenantId = (req.headers.get('x-rti-tenant-id') || 'default-tenant').trim() || 'default-tenant';
+const FIREBASE_JWKS_URL =
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+let cachedJwks: { keys: Array<JsonWebKey & { kid?: string }>; expiresAt: number } | null = null;
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  if (ab.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
+  return diff === 0;
+}
+
+function base64UrlToBytes(input: string): Uint8Array {
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
+  const bin = atob(padded);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function getFirebaseJwks(): Promise<Array<JsonWebKey & { kid?: string }>> {
+  const now = Date.now();
+  if (cachedJwks && cachedJwks.expiresAt > now) {
+    return cachedJwks.keys;
+  }
+  const res = await fetch(FIREBASE_JWKS_URL);
+  if (!res.ok) throw new Error(`Failed to fetch Firebase JWKS (${res.status})`);
+  const data = (await res.json()) as { keys?: Array<JsonWebKey & { kid?: string }> };
+  const keys = Array.isArray(data.keys) ? data.keys : [];
+  cachedJwks = { keys, expiresAt: now + 3_600_000 };
+  return keys;
+}
+
+async function verifyFirebaseIdToken(token: string, projectId: string): Promise<{ uid: string } | null> {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const header = JSON.parse(new TextDecoder().decode(base64UrlToBytes(parts[0]))) as { alg?: string; kid?: string };
+    const payload = JSON.parse(new TextDecoder().decode(base64UrlToBytes(parts[1]))) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+    };
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (payload.aud !== projectId) return null;
+    if (payload.iss !== `https://securetoken.google.com/${projectId}`) return null;
+    if (!payload.sub || typeof payload.sub !== 'string' || payload.sub.length > 128) return null;
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+    if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
+
+    const keys = await getFirebaseJwks();
+    const jwk = keys.find((k) => k.kid === header.kid);
+    if (!jwk) return null;
+    const key = await crypto.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const sig = base64UrlToBytes(parts[2]);
+    const signingInput = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+    const valid = await crypto.subtle.verify(
+      'RSASSA-PKCS1-v1_5',
+      key,
+      sig as unknown as BufferSource,
+      signingInput as unknown as BufferSource
+    );
+    return valid ? { uid: payload.sub } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveAuth(req: Request, env: Env): Promise<AuthContext | Response> {
+  const requestedTenant = (req.headers.get('x-rti-tenant-id') || 'default-tenant').trim() || 'default-tenant';
   const authHeader = (req.headers.get('authorization') || '').trim();
   const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
 
-  if (env.RTI_API_KEY && env.RTI_API_KEY.trim().length > 0) {
-    if (bearer !== env.RTI_API_KEY.trim()) {
-      return jsonResponse({ error: 'Unauthorized: invalid bearer token' }, 401);
+  if (env.RTI_API_KEY && env.RTI_API_KEY.trim().length > 0 && bearer) {
+    if (timingSafeEqualStr(bearer, env.RTI_API_KEY.trim())) {
+      return { uid: 'api-key-user', tenantId: requestedTenant };
     }
-    return { uid: 'api-key-user', tenantId };
   }
 
   if (env.RTI_ALLOW_TEST_AUTH === 'true') {
-    return { uid: bearer || 'local-user', tenantId };
+    return { uid: bearer || 'local-user', tenantId: requestedTenant };
   }
 
   if (!bearer) {
     return jsonResponse({ error: 'Unauthorized: Authorization Bearer token required' }, 401);
   }
-  return { uid: bearer.slice(0, 64), tenantId };
+
+  const fbProject = (env.RTI_FIREBASE_PROJECT_ID || '').trim();
+  if (fbProject) {
+    const verified = await verifyFirebaseIdToken(bearer, fbProject);
+    if (verified) {
+      // Scope tenant to verified Firebase UID (prevents cross-tenant spoofing via x-rti-tenant-id)
+      return { uid: verified.uid, tenantId: `user:${verified.uid}` };
+    }
+  }
+
+  return jsonResponse({ error: 'Unauthorized: invalid or expired bearer token' }, 401);
 }
 
 function getStore(env: Env): RtiStore {
@@ -154,7 +242,7 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
     return new Response(obj.body, { headers });
   }
 
-  const authOrErr = resolveAuth(req, env);
+  const authOrErr = await resolveAuth(req, env);
   if (authOrErr instanceof Response) return authOrErr;
   const auth = authOrErr;
 

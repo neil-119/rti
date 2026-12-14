@@ -7,21 +7,28 @@ use candle_core::{DType, Device, Result as CandleResult, Tensor};
 use memmap2::Mmap;
 use safetensors::SafeTensors;
 
+/// Memory-mapped `.safetensors` reader.
+///
+/// Field drop order is critical: `tensors` borrows from `_mmap` via a self-referential
+/// `'static` lifetime and MUST be declared first so Rust drops `tensors` before unmapping `_mmap`.
 pub struct SafeTensorsFile {
-    _mmap: Mmap,
     tensors: SafeTensors<'static>,
+    _mmap: Mmap,
 }
 
 impl SafeTensorsFile {
     pub fn open<P: AsRef<Path>>(path: P) -> CandleResult<Self> {
         let file = File::open(path)?;
+        // SAFETY: Read-only mapping of an immutable model checkpoint file.
         let mmap = unsafe { Mmap::map(&file)? };
+        // SAFETY: `tensors` is declared before `_mmap`, so `tensors` is always dropped
+        // before `_mmap` is unmapped, and `SafeTensorsFile` never moves/replaces `_mmap`.
         let mmap_ref: &'static [u8] = unsafe { std::mem::transmute(&mmap[..]) };
         let tensors = SafeTensors::deserialize(mmap_ref)
             .map_err(|e| candle_core::Error::Msg(format!("SafeTensors deserialization error: {}", e)))?;
         Ok(Self {
-            _mmap: mmap,
             tensors,
+            _mmap: mmap,
         })
     }
 

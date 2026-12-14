@@ -114,8 +114,8 @@ impl WanTokenizer {
 
     /// Tokenizes input prompt into token IDs using exact SentencePiece unigram Viterbi segmentation
     pub fn encode(&self, text: &str, max_length: usize) -> Vec<u32> {
-        // Replace spaces with   (U+2581) and prefix with  
-        let normalized = format!(" {}", text.replace(' ', " "));
+        // Replace spaces with U+2581 ('▁') and prefix with U+2581
+        let normalized = format!("\u{2581}{}", text.replace(' ', "\u{2581}"));
         let chars: Vec<char> = normalized.chars().collect();
         let n = chars.len();
         if n == 0 {

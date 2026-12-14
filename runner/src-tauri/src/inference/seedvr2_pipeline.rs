@@ -138,11 +138,9 @@ pub fn clear_resident_seedvr2_cache() {
 // ---------------------------------------------------------------------------
 
 pub fn enforce_safetensors_path(path: &Path) -> Result<(), InferenceError> {
-    if path.extension().and_then(|e| e.to_str()) != Some("safetensors") {
-        return Err(InferenceError::Config(format!(
-            "Model weight format policy violation: only .safetensors files are permitted (got {:?})",
-            path
-        )));
+    crate::model_store::ModelStore::validate_safetensors_extension(path)?;
+    if path.is_file() {
+        crate::model_store::ModelStore::validate_safetensors_binary_header(path)?;
     }
     Ok(())
 }

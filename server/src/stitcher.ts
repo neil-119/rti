@@ -639,7 +639,7 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
         await runNormalizedFilter(fallbackFilters, '[vfb]', fbAudio);
         return { assetId, outputPath };
       } catch (concatErr) {
-        if (process.env.NODE_ENV === 'test' || !fs.existsSync(outputPath)) {
+        if (process.env.NODE_ENV === 'test') {
           const combined = Buffer.concat(clips.map((c) => fs.readFileSync(c.file)));
           fs.writeFileSync(outputPath, combined);
           return { assetId, outputPath };
@@ -647,7 +647,7 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
         throw concatErr;
       }
     }
-    if (process.env.NODE_ENV === 'test' || !fs.existsSync(outputPath)) {
+    if (process.env.NODE_ENV === 'test') {
       const combined = Buffer.concat(clips.map((c) => fs.readFileSync(c.file)));
       fs.writeFileSync(outputPath, combined);
       return { assetId, outputPath };

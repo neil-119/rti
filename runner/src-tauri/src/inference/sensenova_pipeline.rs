@@ -993,8 +993,7 @@ impl SenseNovaImagePipeline {
             let gen_embeds = model.build_gen_step_embeds(&image_pred, t, noise_scale)?;
             let out_cond = model.predict_v(&gen_embeds, &rope_cond, &kv_cond, t, &z, out_w, out_h, t_eps)?;
 
-            let in_cfg_interval = (t >= self.config.cfg_interval.0 && t <= self.config.cfg_interval.1)
-                || self.config.cfg_interval.0 == 0.0;
+            let in_cfg_interval = t >= self.config.cfg_interval.0 && t <= self.config.cfg_interval.1;
 
             let v_pred = if !needs_cfg || !in_cfg_interval {
                 out_cond

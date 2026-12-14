@@ -113,15 +113,35 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
   });
 
   app.get('/login', (req, res) => {
-    const runnerCallback = String(req.query.runner_callback || '');
+    const rawCallback = String(req.query.runner_callback || '').trim();
     const codeChallenge = String(req.query.code_challenge || '');
     const state = String(req.query.state || '');
     const { uid, tenantId } = resolveAuthContext(req, db);
 
+    // Strictly allowlist loopback / Tauri runner callbacks to prevent open-redirect & javascript: XSS
+    let safeCallback = '';
+    if (rawCallback) {
+      try {
+        const parsed = new URL(rawCallback);
+        const isAllowedLoopback =
+          parsed.protocol === 'http:' &&
+          (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]');
+        const isAllowedTauri = parsed.protocol === 'tauri:';
+        if (isAllowedLoopback || isAllowedTauri) {
+          safeCallback = parsed.toString();
+        }
+      } catch {
+        safeCallback = '';
+      }
+    }
+
     const code = db.createRunnerCode(tenantId, uid, codeChallenge || undefined, state || undefined);
-    const redirectUrl = runnerCallback
-      ? `${runnerCallback}${runnerCallback.includes('?') ? '&' : '?'}code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`
+    const redirectUrl = safeCallback
+      ? `${safeCallback}${safeCallback.includes('?') ? '&' : '?'}code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`
       : '';
+    const escHtml = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    const safeJsonScript = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
 
     res.type('html').send(`<!DOCTYPE html>
 <html lang="en">
@@ -140,9 +160,9 @@ export function createRtiServer(dbInstance?: RtiDatabase): {
     <p style="color:#9ca3af;font-size:14px;">Connect your local Tauri GPU Runner to the RTI Control-Plane.</p>
     ${
       redirectUrl
-        ? `<a id="authBtn" class="btn" href="${redirectUrl}">Approve &amp; Connect Runner</a>
-           <script>setTimeout(() => { window.location.href = ${JSON.stringify(redirectUrl)}; }, 250);</script>`
-        : `<p>Authorization Code: <code>${code}</code></p>`
+        ? `<a id="authBtn" class="btn" href="${escHtml(redirectUrl)}">Approve &amp; Connect Runner</a>
+           <script>setTimeout(() => { window.location.href = ${safeJsonScript(redirectUrl)}; }, 250);</script>`
+        : `<p>Authorization Code: <code>${escHtml(code)}</code></p>`
     }
   </div>
 </body>

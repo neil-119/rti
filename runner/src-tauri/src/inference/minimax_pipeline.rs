@@ -2483,15 +2483,17 @@ pub fn generate_minimax_h3_video_with_options(
         )));
     }
 
-    let stem = output_mp4
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
-    let frame_pat = output_mp4.with_file_name(format!("{}_frame_%02d.png", stem));
-    if let (Some(mp4_str), Some(frame_str)) = (output_mp4.to_str(), frame_pat.to_str()) {
-        let _ = Command::new(ffmpeg_bin)
-            .args(["-y", "-i", mp4_str, "-vf", "fps=3", frame_str])
-            .output();
+    if std::env::var("RTI_DUMP_FRAMES").ok().as_deref() == Some("1") {
+        let stem = output_mp4
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        let frame_pat = output_mp4.with_file_name(format!("{}_frame_%02d.png", stem));
+        if let (Some(mp4_str), Some(frame_str)) = (output_mp4.to_str(), frame_pat.to_str()) {
+            let _ = Command::new(ffmpeg_bin)
+                .args(["-y", "-i", mp4_str, "-vf", "fps=3", frame_str])
+                .output();
+        }
     }
 
     if let Some(cb) = on_progress {
