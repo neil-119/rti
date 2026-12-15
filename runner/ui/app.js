@@ -599,6 +599,31 @@ async function refreshModels() {
   }
 }
 
+function updateRecommendedPillarStatus(models) {
+  const setStatus = (id, model) => {
+    const el = document.getElementById(id);
+    if (!el || !model) return;
+    const req = model.quants.filter(q => q.recommended_for !== "optional_companion");
+    const allDone = req.length > 0 && req.every(q => q.is_downloaded);
+    const anyDone = model.quants.some(q => q.is_downloaded);
+    if (allDone) {
+      el.textContent = "✓ Ready";
+      el.className = "pillar-status ready";
+    } else if (anyDone) {
+      el.textContent = "Partial";
+      el.className = "pillar-status partial";
+    } else {
+      el.textContent = "Not Installed";
+      el.className = "pillar-status";
+    }
+  };
+  const pi4 = models.find(m => m.id === "minimax-h3-pi-4step-dwd");
+  const pi2 = models.find(m => m.id === "minimax-h3-pi-2step-dwd");
+  setStatus("pillar-status-pih3", pi4?.quants.every(q => q.is_downloaded) ? pi4 : (pi2 || pi4));
+  setStatus("pillar-status-acemusic", models.find(m => m.id === "ace-music-v1-flash"));
+  setStatus("pillar-status-mingtts", models.find(m => m.id === "ming-3.0-tts-0.5b"));
+}
+
 function renderModelCatalog(catalog) {
   const container = document.getElementById("models-list");
   if (!container) return;
@@ -608,11 +633,14 @@ function renderModelCatalog(catalog) {
     poolCoordText.textContent = catalog.pool_summary;
   }
 
+  updateRecommendedPillarStatus(catalog.models || []);
+
   container.innerHTML = "";
 
   const filterLower = activeModalityFilter.toLowerCase();
   const filteredModels = catalog.models.filter(m => {
     if (filterLower === "all") return true;
+    if (filterLower === "recommended") return !!m.is_preferred;
     const modLower = (m.modality || "").toLowerCase();
     if (filterLower === "video") return modLower.includes("video");
     if (filterLower === "audio") return modLower.includes("audio") || modLower.includes("voice") || modLower.includes("tts") || modLower.includes("speech");
@@ -622,13 +650,13 @@ function renderModelCatalog(catalog) {
   });
 
   if (filteredModels.length === 0) {
-    container.innerHTML = `<div class="assets-empty" style="padding: 32px; text-align: center;"><p style="color: #94a3b8;">No models found matching category "${activeModalityFilter}".</p></div>`;
+    container.innerHTML = `<div class="assets-empty"><p>No models found matching "${escapeHtml(activeModalityFilter)}".</p></div>`;
     return;
   }
 
   filteredModels.forEach(model => {
     const card = document.createElement("div");
-    card.className = model.is_preferred ? "model-card preferred" : "model-card";
+    card.className = model.is_preferred ? "model-card recommended" : "model-card";
 
     // Modality class
     let modClass = "video";
@@ -647,62 +675,75 @@ function renderModelCatalog(catalog) {
     header.innerHTML = `
       <div>
         <div class="model-title-group">
-          <h3 style="margin: 0; font-size: 1.05rem; color: #fff; font-weight: 700;">${escapeHtml(model.name)}</h3>
-          ${model.is_preferred ? '<span class="model-badge preferred">★ Default · Preferred</span>' : ""}
+          <h3>${escapeHtml(model.name)}</h3>
+          ${model.is_preferred ? '<span class="model-badge recommended">★ Recommended</span>' : ""}
           <span class="model-badge ${modClass}">${escapeHtml(model.modality)}</span>
-          ${allDownloaded ? '<span class="badge-compat" style="font-size: 0.68rem;">✓ Ready</span>' : someDownloaded ? '<span style="font-size: 0.68rem; padding: 2px 7px; border-radius: 6px; background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3);">Partially Installed</span>' : ""}
+          ${allDownloaded ? '<span class="badge-compat">✓ Ready</span>' : someDownloaded ? '<span class="badge-partial">Partially Installed</span>' : ""}
         </div>
-        <div style="font-size: 0.76rem; color: #8da4d8; margin-top: 3px;">
+        <div class="model-author">
           Published by <strong>${escapeHtml(model.author)}</strong>
         </div>
       </div>
-      <span style="font-size: 0.74rem; color: #94a3b8; background: rgba(255,255,255,0.05); padding: 4px 10px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.08);">
-        ${model.quants.length} Safetensors Quant${model.quants.length === 1 ? "" : "s"}
+      <span class="model-quant-count">
+        ${model.quants.length} Safetensors File${model.quants.length === 1 ? "" : "s"}
       </span>
     `;
 
     const desc = document.createElement("p");
-    desc.style = "margin: 0 0 14px 0; font-size: 0.8rem; line-height: 1.5; color: #94a3b8;";
+    desc.className = "model-desc";
     desc.textContent = model.description;
 
     card.appendChild(header);
     card.appendChild(desc);
 
     // 1-Click Family Install Bar for multi-part models
-    const supportedFamilies = ["minimax-h3-pi-4step-dwd", "minimax-h3-pi-2step-dwd", "minimax-h3", "minimax-h3-fastvideo", "wan-2.1", "ming-3.0-tts-0.5b", "ltx-video"];
+    const supportedFamilies = [
+      "minimax-h3-pi-4step-dwd",
+      "minimax-h3-pi-2step-dwd",
+      "ace-music-v1-flash",
+      "ming-3.0-tts-0.5b",
+      "ace-step-1.5",
+      "seedvr2",
+      "sensenova-u1.6-8b-mot",
+      "minimax-h3",
+      "minimax-h3-fastvideo",
+      "wan-2.1",
+      "ltx-video"
+    ];
     if (supportedFamilies.includes(model.id)) {
       const familyBar = document.createElement("div");
-      familyBar.className = model.is_preferred ? "family-install-bar preferred" : "family-install-bar";
+      familyBar.className = model.is_preferred ? "family-install-bar recommended" : "family-install-bar";
 
       if (allDownloaded) {
         familyBar.innerHTML = `
           <div class="family-install-info">
-            <span style="color: #34d399; font-size: 1rem;">✓</span>
-            <span>All required weights & companions for <strong>${escapeHtml(model.name)}</strong> are installed and ready for real-time pipeline inference.</span>
+            <span style="color: #34d399; font-weight: 700;">✓</span>
+            <span>All required weights for <strong>${escapeHtml(model.name)}</strong> are installed and ready for inference.</span>
           </div>
         `;
       } else {
         const familyBtn = document.createElement("button");
         familyBtn.type = "button";
         familyBtn.className = "btn-family-install";
-        familyBtn.innerHTML = model.id === "minimax-h3-pi-4step-dwd"
-          ? `★ 1-Click Install pi-H3 4-Step DWD`
-          : model.id === "minimax-h3-pi-2step-dwd"
-            ? `★ 1-Click Install Preferred pi-H3`
-            : `⚡ 1-Click Install Complete Family`;
+        familyBtn.textContent = model.is_preferred
+          ? `★ Install Recommended Bundle`
+          : `Install Complete Family`;
         familyBtn.onclick = () => installModelFamily(model.id, familyBtn);
 
         const bundleDesc = model.id === "minimax-h3-pi-4step-dwd"
-          ? "Downloads pi-H3 4-Step DWD high-fidelity adapter + shared MiniMax-H3 base DiT, Qwen3-VL, and Audio/Video VAEs (skips already-cached files)."
+          ? "Downloads pi-H3 4-Step DWD adapter + shared MiniMax-H3 base DiT, Qwen3-VL, and Audio/Video VAEs."
           : model.id === "minimax-h3-pi-2step-dwd"
-            ? "Downloads pi-H3 2-Step DWD adapter + shared MiniMax-H3 base DiT, Qwen3-VL, and Audio/Video VAEs (skips already-cached files)."
-            : "Automatically downloads companion VAE, text encoders, and weights calibrated for this GPU.";
+            ? "Downloads pi-H3 2-Step DWD adapter + shared MiniMax-H3 base DiT, Qwen3-VL, and Audio/Video VAEs."
+            : model.id === "ace-music-v1-flash"
+              ? "Downloads FlowText2Music DiT, Looped Qwen3.5-2B LM, and EAR_VAE2 48 kHz spectral decoder."
+              : model.id === "ming-3.0-tts-0.5b"
+                ? "Downloads Ming 3.0 TTS BF16 weights + CAM++ zero-shot voice cloning encoder."
+                : "Downloads calibrated weights and required companions for this GPU (skips already-cached files).";
 
         familyBar.innerHTML = `
           <div class="family-install-info">
-            <span style="font-size: 1.1rem;">${model.is_preferred ? "★" : "⚡"}</span>
             <div>
-              <strong style="color: #fff; display: block;">${model.is_preferred ? "Recommended Default Bundle" : "1-Click Auto-Calibrated Bundle"}</strong>
+              <strong style="color: #fff; display: block;">${model.is_preferred ? "Recommended Standard Bundle" : "1-Click Complete Bundle"}</strong>
               <span>${bundleDesc}</span>
             </div>
           </div>
@@ -746,42 +787,42 @@ function renderModelCatalog(catalog) {
       if (q.recommended_for === "preferred") {
         const tag = document.createElement("span");
         tag.className = "quant-tag preferred";
-        tag.textContent = "★ Default · Preferred (2-Step DWD)";
+        tag.textContent = "★ Recommended";
         metaRow.appendChild(tag);
       } else if (q.recommended_for === "required_base") {
         const tag = document.createElement("span");
         tag.className = "quant-tag parallelism";
-        tag.textContent = "🔗 Required Shared Base";
+        tag.textContent = "Required Base";
         metaRow.appendChild(tag);
       } else if (q.recommended_for === "optional_companion") {
         const tag = document.createElement("span");
         tag.className = "quant-tag companion";
-        tag.textContent = "🧩 Optional (FL2VA Only)";
+        tag.textContent = "Optional (FL2VA Only)";
         metaRow.appendChild(tag);
       } else if (q.recommended_for === "fast_draft") {
         const tag = document.createElement("span");
         tag.className = "quant-tag parallelism";
-        tag.textContent = "⚡ 8-Step FastH3";
+        tag.textContent = "8-Step FastH3";
         metaRow.appendChild(tag);
       } else if (q.recommended_for === "prototyping") {
         const tag = document.createElement("span");
         tag.className = "quant-tag parallelism";
-        tag.textContent = "⚡ Fast Draft";
+        tag.textContent = "Fast Draft";
         metaRow.appendChild(tag);
       } else if (q.recommended_for === "parallelism") {
         const tag = document.createElement("span");
         tag.className = "quant-tag parallelism";
-        tag.textContent = "⚡ Best for Parallelism";
+        tag.textContent = "Parallelism";
         metaRow.appendChild(tag);
       } else if (q.recommended_for === "quality") {
         const tag = document.createElement("span");
         tag.className = "quant-tag quality";
-        tag.textContent = "🎨 Best for Quality";
+        tag.textContent = "Studio Quality";
         metaRow.appendChild(tag);
       } else if (q.recommended_for === "companion") {
         const tag = document.createElement("span");
         tag.className = "quant-tag companion";
-        tag.textContent = "🧩 Companion Component";
+        tag.textContent = "Companion";
         metaRow.appendChild(tag);
       }
 

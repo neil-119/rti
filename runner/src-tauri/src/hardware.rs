@@ -1012,7 +1012,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         modality: "Image".to_string(),
         author: "SenseTime SenseNova (Apache 2.0)".to_string(),
         description: "Pure-Rust Candle VAE-free unified Mixture-of-Transformers (NEO-unify) for native text-to-image (up to 4K) and single/multi-reference image editing with 4-step/8-step distilled LoRAs. Zero Python, strictly .safetensors-only.".to_string(),
-        is_preferred: true,
+        is_preferred: false,
         quants: sensenova_quants,
     };
 
@@ -1100,7 +1100,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             is_compatible: true,
             is_downloaded: check_model_downloaded("ming-3.0-tts-0.5b", "model.safetensors", &_models_dir),
             download_progress: if check_model_downloaded("ming-3.0-tts-0.5b", "model.safetensors", &_models_dir) { Some(1.0) } else { None },
-            recommended_for: Some("tts".to_string()),
+            recommended_for: Some("preferred".to_string()),
         },
         ModelQuant {
             quant_id: "ming_3_0_tts_campplus_safetensors".to_string(),
@@ -1120,11 +1120,11 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
 
     let ming_tts_model = ModelDescriptor {
         id: "ming-3.0-tts-0.5b".to_string(),
-        name: "Ming 3.0 TTS 0.5B (Audio)".to_string(),
+        name: "Ming 3.0 TTS 0.5B".to_string(),
         modality: "Audio".to_string(),
         author: "inclusionAI / HuggingFace".to_string(),
         description: "Zero-shot multilingual TTS with paralinguistic tag control ([laughter], [sigh], [breath]), reference voice cloning (campplus.safetensors + AudioVAE), and natural-language voice design.".to_string(),
-        is_preferred: false,
+        is_preferred: true,
         quants: ming_quants,
     };
 
@@ -1188,7 +1188,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
             is_compatible: specs.gpu_vram_gb >= 12.0 || specs.ram_total_gb >= 16.0,
             is_downloaded: check_model_downloaded("ace-music-v1-flash", "dit/weights.safetensors", &_models_dir),
             download_progress: if check_model_downloaded("ace-music-v1-flash", "dit/weights.safetensors", &_models_dir) { Some(1.0) } else { None },
-            recommended_for: Some("music".to_string()),
+            recommended_for: Some("preferred".to_string()),
         },
         ModelQuant {
             quant_id: "acemusic_v1_flash_lm_bf16".to_string(),
@@ -1222,7 +1222,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
 
     let acemusic_flash_model = ModelDescriptor {
         id: "ace-music-v1-flash".to_string(),
-        name: "ACE Music V1 Flash (Audio · Default)".to_string(),
+        name: "ACE Music V1 Flash".to_string(),
         modality: "Audio".to_string(),
         author: "ACE Music (acemusic.ai)".to_string(),
         description: "Pure-Rust Candle Looped Qwen3.5-2B LM + Bidirectional FlowText2Music DiT (16-NFE AB3) + EAR_VAE2 SpecDecoder (48 kHz stereo, streaming up to 10 min). Strictly .safetensors-only.".to_string(),
@@ -1232,11 +1232,11 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
 
     let acestep_model = ModelDescriptor {
         id: "ace-step-1.5".to_string(),
-        name: "ACE-Step 1.5 Turbo Music (Audio)".to_string(),
+        name: "ACE-Step 1.5 Turbo Music".to_string(),
         modality: "Audio".to_string(),
         author: "ACE-Step".to_string(),
         description: "Pure-Rust Candle 8-step turbo music & cinematic soundtrack generator (10s-600s, 48 kHz stereo) with caption, BPM, key/scale, time signature, instrumental/vocal lyrics, and reference timbre conditioning. Strictly .safetensors-only.".to_string(),
-        is_preferred: true,
+        is_preferred: false,
         quants: acestep_quants,
     };
 
@@ -1348,7 +1348,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
         modality: "Video".to_string(),
         author: "ByteDance-Seed / Comfy-Org".to_string(),
         description: "Pure-Rust Candle 1-step diffusion video & image super-resolution and restoration (3B & 7B/7B-sharp NaDiT + 3D Causal EMA VAE + Wavelet/AdaIN color fix). Zero Python, strictly .safetensors-only.".to_string(),
-        is_preferred: true,
+        is_preferred: false,
         quants: seedvr2_quants,
     };
 
@@ -1398,7 +1398,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
 
     ModelCatalogResponse {
         specs: specs.clone(),
-        models: vec![pi_h3_model, pi_h3_4step_model, minimax_model, fastvideo_model, seedvr2_model, sensenova_model, wan_model, ltx_model, flux_model, acemusic_flash_model, acestep_model, ming_tts_model, whisper_model, llama_model],
+        models: vec![pi_h3_model, pi_h3_4step_model, acemusic_flash_model, ming_tts_model, seedvr2_model, sensenova_model, acestep_model, minimax_model, fastvideo_model, wan_model, ltx_model, flux_model, whisper_model, llama_model],
         peer_runners,
         pool_summary,
     }
@@ -1470,13 +1470,13 @@ pub fn get_auto_mode_recommendation(specs: &SystemSpecs, strategy: &str, enclave
             fits_in_vram: specs.gpu_vram_gb >= total_vram,
         }
     } else {
-        // Prioritize Parallelism (Default): Lakonik pi-H3 2-Step DWD + Whisper + Llama 3.1
-        let total_size: f64 = 2.09 + 19.53 + 1.62 + 4.92;
+        // Prioritize Parallelism (Recommended Standard): Lakonik pi-H3 + ACE Music V1 Flash + Ming 3.0 TTS
+        let total_size: f64 = 2.09 + 19.53 + 5.88 + 2.96;
 
         let selected = vec![
             SelectedModelPlan {
                 model_id: "minimax-h3-pi-2step-dwd".to_string(),
-                model_name: "Lakonik pi-H3 2-Step DWD (Preferred)".to_string(),
+                model_name: "Lakonik pi-H3 2-Step DWD (Recommended)".to_string(),
                 modality: "Video".to_string(),
                 quant_id: "pi_h3_2step_dwd_int8_convrot".to_string(),
                 filename: "pi_h3_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
@@ -1497,33 +1497,33 @@ pub fn get_auto_mode_recommendation(specs: &SystemSpecs, strategy: &str, enclave
                 is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &models_dir),
             },
             SelectedModelPlan {
-                model_id: "whisper-large-v3".to_string(),
-                model_name: "Whisper Large v3 Turbo".to_string(),
+                model_id: "ace-music-v1-flash".to_string(),
+                model_name: "ACE Music V1 Flash (Recommended)".to_string(),
                 modality: "Audio".to_string(),
-                quant_id: "whisper_large_v3_turbo".to_string(),
-                filename: "whisper-large-v3-turbo.safetensors".to_string(),
-                precision: "FP16 Turbo".to_string(),
-                size_gb: 1.62,
-                download_url: "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/main/model.safetensors".to_string(),
-                is_downloaded: check_model_downloaded("whisper-large-v3", "whisper-large-v3-turbo.safetensors", &models_dir),
+                quant_id: "acemusic_v1_flash_bf16".to_string(),
+                filename: "dit/weights.safetensors".to_string(),
+                precision: "BF16 48 kHz Stereo Music".to_string(),
+                size_gb: 5.88,
+                download_url: "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/resolve/main/dit/weights.safetensors".to_string(),
+                is_downloaded: check_model_downloaded("ace-music-v1-flash", "dit/weights.safetensors", &models_dir),
             },
             SelectedModelPlan {
-                model_id: "llama-3-1-8b".to_string(),
-                model_name: "Llama 3.1 8B Instruct".to_string(),
-                modality: "Text".to_string(),
-                quant_id: "llama_3_1_8b_q4".to_string(),
-                filename: "llama-3.1-8b-instruct-model.safetensors".to_string(),
-                precision: "Q4_K_M".to_string(),
-                size_gb: 4.92,
-                download_url: "https://huggingface.co/meta-llama/Meta-Llama-3.1-8B-Instruct/resolve/main/model.safetensors".to_string(),
-                is_downloaded: check_model_downloaded("llama-3-1-8b", "llama-3.1-8b-instruct-model.safetensors", &models_dir),
+                model_id: "ming-3.0-tts-0.5b".to_string(),
+                model_name: "Ming 3.0 TTS 0.5B (Recommended)".to_string(),
+                modality: "Audio".to_string(),
+                quant_id: "ming_3_0_tts_0_5b_bf16".to_string(),
+                filename: "model.safetensors".to_string(),
+                precision: "BF16 Voice Cloning & TTS".to_string(),
+                size_gb: 2.96,
+                download_url: "https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5B/resolve/main/model.safetensors".to_string(),
+                is_downloaded: check_model_downloaded("ming-3.0-tts-0.5b", "model.safetensors", &models_dir),
             },
         ];
 
         AutoRecommendation {
             strategy: "parallelism".to_string(),
-            title: "Prioritize Parallelism Mode (pi-H3 Default)".to_string(),
-            description: "Defaults to Lakonik pi-H3 2-Step DWD (10x faster 2-step video+audio without Video VAE decode) alongside Audio + Text companions for rapid multimodal pipelines.".to_string(),
+            title: "RTI Recommended Standard (pi-H3 + ACE Music Flash + Ming TTS)".to_string(),
+            description: "Installs the recommended RTI studio trio: Lakonik pi-H3 for synced video+audio, ACE Music V1 Flash for 48 kHz stereo scores, and Ming 3.0 TTS for zero-shot voice cloning.".to_string(),
             selected_models: selected,
             total_vram_required_gb: (total_size * 10.0).round() / 10.0,
             fits_in_vram: specs.gpu_vram_gb >= total_size,
@@ -1725,7 +1725,30 @@ pub fn get_auto_download_plan(family: &str, specs: &SystemSpecs, enclave_dir: &P
             companion_files: companions,
             explanation,
         })
-    } else if lower_family.contains("ace-step") || lower_family.contains("acestep") || lower_family == "music" {
+    } else if lower_family.contains("ace-music") || lower_family.contains("acemusic") || lower_family == "music" {
+        let flash = catalog.models.iter().find(|m| m.id == "ace-music-v1-flash")
+            .ok_or_else(|| "ACE Music V1 Flash model definition not found".to_string())?;
+
+        let quant = flash.quants[0].clone();
+        let companions: Vec<ModelQuant> = flash
+            .quants
+            .iter()
+            .filter(|q| q.recommended_for.as_deref() == Some("companion"))
+            .cloned()
+            .collect();
+        let explanation = format!(
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected ACE Music V1 Flash FlowText2Music DiT ({:.2} GB) + Looped Qwen3.5-2B LM (3.90 GB) + EAR_VAE2 48 kHz SpecDecoder (0.72 GB) — 100% pure-Rust .safetensors music synthesis.",
+            specs.gpu_name, specs.gpu_vram_gb, quant.size_gb
+        );
+
+        Ok(AutoDownloadPlan {
+            family: "ace-music-v1-flash".to_string(),
+            fast_prototyping_quant: quant.clone(),
+            studio_quality_quant: quant,
+            companion_files: companions,
+            explanation,
+        })
+    } else if lower_family.contains("ace-step") || lower_family.contains("acestep") {
         let ace = catalog.models.iter().find(|m| m.id == "ace-step-1.5")
             .ok_or_else(|| "ACE-Step 1.5 model definition not found".to_string())?;
 

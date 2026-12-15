@@ -10,11 +10,14 @@
     <!-- Login View -->
     <main class="login-shell" id="login-container" style="display: none;">
       <div class="login-card">
-        <p class="eyebrow">RTI RUNNER</p>
-        <h1>Runner Login</h1>
-        <p class="intro">Connect this desktop runner to your RTI Studio workspace.</p>
-        <button type="button" id="login-btn" class="submit">Login with Browser</button>
-        <p id="login-error" class="error" style="display: none; margin-top: 12px;"></p>
+        <div class="login-mark">
+          <span class="brand-dot"></span>
+          <span class="eyebrow">RTI RUNNER</span>
+        </div>
+        <h1>Connect Your GPU</h1>
+        <p class="intro">Sign in to link this local GPU runner to your RTI workspace and AI chat agents.</p>
+        <button type="button" id="login-btn" class="submit">Sign In with Browser</button>
+        <p id="login-error" class="error login-error" style="display: none;"></p>
       </div>
     </main>
 
@@ -23,88 +26,221 @@
       <aside class="sidebar">
         <div class="brand">
           <span class="brand-dot"></span>
-          RTI Runner
+          <div>
+            <div class="brand-name">RTI Runner</div>
+            <div class="brand-sub">Pure-Rust GPU Studio</div>
+          </div>
         </div>
-        <div class="tabs">
-          <div class="tab active" data-target="tab-status">Status</div>
-          <div class="tab" data-target="tab-assets">Assets</div>
-          <div class="tab" data-target="tab-models">Models</div>
-          <div class="tab" data-target="tab-logs">Logs</div>
-          <div class="tab" data-target="tab-settings">Settings</div>
+
+        <nav class="tabs" aria-label="Runner Navigation">
+          <button type="button" class="tab active" data-target="tab-status">
+            <span class="tab-icon">◉</span> Status
+          </button>
+          <button type="button" class="tab" data-target="tab-models">
+            <span class="tab-icon">★</span> Models
+          </button>
+          <button type="button" class="tab" data-target="tab-assets">
+            <span class="tab-icon">▤</span> Assets
+          </button>
+          <button type="button" class="tab" data-target="tab-logs">
+            <span class="tab-icon">≡</span> Logs
+          </button>
+          <button type="button" class="tab" data-target="tab-settings">
+            <span class="tab-icon">⚙</span> Settings
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="sidebar-policy-pill">
+            <span class="policy-dot"></span>
+            <span>.safetensors only</span>
+          </div>
         </div>
       </aside>
 
       <section class="content">
-        <!-- Status -->
+        <!-- Status Tab -->
         <div id="tab-status" class="tab-content active card">
-          <h2>Runner Status</h2>
-          <div class="status-row"><span>State</span><strong id="state">loading</strong></div>
-          <div class="status-row"><span>Tenant</span><span id="tenant" class="mono">-</span></div>
-          <div class="status-row"><span>Runner ID</span><span id="runner" class="mono">-</span></div>
-          <div class="status-row"><span>Backend API</span><span id="backend" class="mono">-</span></div>
-          <div class="status-row"><span>Working Directory</span><span id="status-working-dir" class="mono">-</span></div>
-          <pre id="detail"></pre>
+          <div class="section-head">
+            <div>
+              <h2>Runner Status</h2>
+              <p class="intro">Live control-plane connection and host hardware telemetry.</p>
+            </div>
+            <span id="state-pill" class="status-pill"><span class="status-pill-dot"></span><strong id="state">loading</strong></span>
+          </div>
+
+          <div class="status-list">
+            <div class="status-row"><span>Tenant</span><span id="tenant" class="mono">-</span></div>
+            <div class="status-row"><span>Runner ID</span><span id="runner" class="mono">-</span></div>
+            <div class="status-row"><span>Control Plane</span><span id="backend" class="mono">-</span></div>
+            <div class="status-row"><span>Working Directory</span><span id="status-working-dir" class="mono">-</span></div>
+          </div>
+
+          <pre id="detail" class="status-detail"></pre>
 
           <!-- Host System Hardware Details -->
-          <div class="hardware-card" style="margin-top: 24px; padding: 18px; background: #0c101c; border: 1px solid #232d44; border-radius: 12px;">
-            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px;">
-              <div style="display: flex; align-items: center; gap: 8px;">
-                <span style="font-size: 18px;">🖥️</span>
-                <h3 style="margin: 0; font-size: 15px; color: #fff; font-weight: 600;">Host System Hardware</h3>
-              </div>
-              <span id="hardware-scan-status" style="font-size: 11px; color: #52e58d; font-weight: 700; background: rgba(82, 229, 141, 0.1); border: 1px solid rgba(82, 229, 141, 0.25); padding: 2px 8px; border-radius: 10px;">● Detected</span>
+          <div class="panel-box">
+            <div class="panel-box-head">
+              <h3>Host System Hardware</h3>
+              <span id="hardware-scan-status" class="badge-compat">● Detected</span>
             </div>
 
-            <div class="hardware-grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
-              <div class="hw-item" style="padding: 12px; background: #070a14; border-radius: 8px; border: 1px solid rgba(255,255,255,0.06);">
-                <span style="color: #8da4d8; font-size: 11px; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">GPU & Dedicated VRAM</span>
-                <div id="hw-gpu" style="color: #fff; font-weight: 600; font-size: 13px; margin-top: 4px;">Scanning hardware...</div>
-                <div id="hw-vram" style="color: #52e58d; font-size: 12px; font-weight: 700; margin-top: 2px;">-</div>
+            <div class="hardware-grid">
+              <div class="hw-item">
+                <span class="hw-kicker">GPU &amp; Dedicated VRAM</span>
+                <div id="hw-gpu" class="hw-val">Scanning hardware...</div>
+                <div id="hw-vram" class="hw-accent">-</div>
               </div>
 
-              <div class="hw-item" style="padding: 12px; background: #070a14; border-radius: 8px; border: 1px solid rgba(255,255,255,0.06);">
-                <span style="color: #8da4d8; font-size: 11px; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">CPU Processor</span>
-                <div id="hw-cpu" style="color: #fff; font-weight: 600; font-size: 13px; margin-top: 4px;">Scanning hardware...</div>
-                <div id="hw-cores" style="color: #8da4d8; font-size: 12px; margin-top: 2px;">-</div>
+              <div class="hw-item">
+                <span class="hw-kicker">CPU Processor</span>
+                <div id="hw-cpu" class="hw-val">Scanning hardware...</div>
+                <div id="hw-cores" class="hw-sub">-</div>
               </div>
 
-              <div class="hw-item" style="padding: 12px; background: #070a14; border-radius: 8px; border: 1px solid rgba(255,255,255,0.06);">
-                <span style="color: #8da4d8; font-size: 11px; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">System Memory (RAM)</span>
-                <div id="hw-ram" style="color: #fff; font-weight: 600; font-size: 13px; margin-top: 4px;">Scanning hardware...</div>
+              <div class="hw-item">
+                <span class="hw-kicker">System Memory (RAM)</span>
+                <div id="hw-ram" class="hw-val">Scanning hardware...</div>
               </div>
 
-              <div class="hw-item" style="padding: 12px; background: #070a14; border-radius: 8px; border: 1px solid rgba(255,255,255,0.06);">
-                <span style="color: #8da4d8; font-size: 11px; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">Storage Enclave Capacity</span>
-                <div id="hw-disk" style="color: #fff; font-weight: 600; font-size: 13px; margin-top: 4px;">Scanning storage...</div>
+              <div class="hw-item">
+                <span class="hw-kicker">Storage Enclave Capacity</span>
+                <div id="hw-disk" class="hw-val">Scanning storage...</div>
               </div>
             </div>
           </div>
 
-          <!-- WebRTC Direct P2P & AI Debugging Guide -->
-          <div class="webrtc-notice-card" style="margin-top: 20px; padding: 18px; background: radial-gradient(100% 100% at 0% 0%, rgba(56, 189, 248, 0.08) 0%, rgba(7, 10, 20, 0.7) 100%), #0c101c; border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 12px;">
-            <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 8px;">
-              <span style="font-size: 20px;">🌐</span>
-              <div>
-                <h3 style="margin: 0; font-size: 15px; color: #f1f5f9; font-weight: 600;">Direct Peer-to-Peer WebRTC Architecture</h3>
-                <span style="font-size: 12px; color: #94a3b8;">Direct media streaming with metadata-only cloud signaling and public STUN discovery</span>
-              </div>
+          <!-- Direct P2P Networking Note -->
+          <div class="p2p-notice">
+            <div class="p2p-notice-head">
+              <h3>Direct Local &amp; Peer-to-Peer Media</h3>
+              <span class="p2p-tag">Zero Cloud Media Relay</span>
             </div>
-            <p style="margin: 0 0 12px 0; font-size: 12px; line-height: 1.5; color: #94a3b8;">
-              RTI streams audio, video, images, and model data <strong>directly peer-to-peer</strong> using WebRTC and public STUN discovery. Cloud servers handle lightweight orchestration metadata only, with zero cloud media relay servers.
+            <p>
+              The MCP server only coordinates jobs and metadata. Audio, video, and images stream directly between this runner and your client over LAN or WebRTC P2P. If a remote client cannot reach this runner, check NAT/firewall rules or inspect <code>chrome://webrtc-internals</code>.
             </p>
-            <div style="padding: 12px 14px; background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(56, 189, 248, 0.18); border-radius: 8px; font-size: 12px; color: #cbd5e1; line-height: 1.5;">
-              <strong style="color: #38bdf8; display: block; margin-bottom: 4px;">💡 Having issues connecting RTI to this runner?</strong>
-              Direct WebRTC P2P relies on successful ICE candidate gathering and NAT traversal over public STUN. If connection negotiation fails, inspect candidate gathering states in your client's WebRTC internals (e.g. <code>chrome://webrtc-internals</code> or <code>about:webrtc</code>) and check host NAT/firewall diagnostics to verify reflexive candidate discovery. Once direct connectivity is established, media streams peer-to-peer with zero cloud relay.
-            </div>
           </div>
         </div>
 
-        <!-- Assets -->
+        <!-- Models Tab -->
+        <div id="tab-models" class="tab-content card">
+          <div class="section-head">
+            <div>
+              <div class="title-with-badge">
+                <h2>Model Catalog</h2>
+                <span class="badge-safetensors-only">ONLY .safetensors</span>
+              </div>
+              <p class="intro">Hardware-calibrated pure-Rust models for synced video, 48 kHz music, voice cloning, and image generation.</p>
+            </div>
+            <button id="refresh-models-btn" class="btn-secondary btn-sm">Refresh</button>
+          </div>
+
+          <!-- Hardware Quick Summary Strip -->
+          <div class="models-hw-strip">
+            <div class="hw-strip-item">
+              <span class="hw-strip-label">Host GPU</span>
+              <span id="models-gpu-label" class="hw-strip-val">Detecting GPU...</span>
+            </div>
+            <div class="hw-strip-divider"></div>
+            <div class="hw-strip-item">
+              <span class="hw-strip-label">VRAM</span>
+              <span id="models-vram-label" class="hw-strip-val accent">-</span>
+            </div>
+            <div class="hw-strip-divider"></div>
+            <div class="hw-strip-item">
+              <span class="hw-strip-label">System RAM</span>
+              <span id="models-ram-label" class="hw-strip-val">-</span>
+            </div>
+            <div class="hw-strip-divider"></div>
+            <div class="hw-strip-item">
+              <span class="hw-strip-label">Storage</span>
+              <span id="models-disk-label" class="hw-strip-val">-</span>
+            </div>
+          </div>
+
+          <!-- RTI Recommended Standard Hero Banner -->
+          <div class="recommended-standard-card">
+            <div class="recommended-standard-head">
+              <div>
+                <div class="recommended-kicker-row">
+                  <span class="model-badge recommended">★ Recommended Standard</span>
+                  <span id="current-auto-mode-badge" class="auto-mode-badge">Auto-Calibrated</span>
+                </div>
+                <h3>Core RTI Studio Stack</h3>
+                <p class="recommended-sub">
+                  Our default, production-tested trio calibrated for <strong id="auto-gpu-label">your GPU</strong>.
+                </p>
+              </div>
+              <div class="recommended-actions">
+                <button type="button" id="btn-auto-parallelism" class="submit btn-sm">
+                  ★ Setup Recommended Stack
+                </button>
+                <button type="button" id="btn-auto-quality" class="btn-secondary btn-sm">
+                  Studio Quality Profile
+                </button>
+              </div>
+            </div>
+
+            <div class="recommended-pillars">
+              <div class="pillar-chip" data-pillar="pi-h3">
+                <div class="pillar-top">
+                  <span class="pillar-role">Video + Synced Audio</span>
+                  <span id="pillar-status-pih3" class="pillar-status">Checking...</span>
+                </div>
+                <strong>Lakonik pi-H3 (DWD)</strong>
+                <span class="pillar-note">2-Step &amp; 4-Step INT8-ConvRot</span>
+              </div>
+
+              <div class="pillar-chip" data-pillar="ace-music">
+                <div class="pillar-top">
+                  <span class="pillar-role">Music &amp; Film Scores</span>
+                  <span id="pillar-status-acemusic" class="pillar-status">Checking...</span>
+                </div>
+                <strong>ACE Music V1 Flash</strong>
+                <span class="pillar-note">48 kHz Stereo · Up to 10 min</span>
+              </div>
+
+              <div class="pillar-chip" data-pillar="ming-tts">
+                <div class="pillar-top">
+                  <span class="pillar-role">Voice Cloning &amp; TTS</span>
+                  <span id="pillar-status-mingtts" class="pillar-status">Checking...</span>
+                </div>
+                <strong>Ming 3.0 TTS 0.5B</strong>
+                <span class="pillar-note">Zero-Shot 44.1 kHz Speech</span>
+              </div>
+            </div>
+
+            <div id="auto-mode-result-box" class="auto-mode-result" style="display: none;"></div>
+          </div>
+
+          <!-- Subtle Pool Coordination Strip -->
+          <div class="pool-coordination-card">
+            <span class="pool-dot"></span>
+            <p id="pool-coordination-text" class="pool-text">
+              Coordinating with RTI control plane to discover models across your runner pool...
+            </p>
+          </div>
+
+          <!-- Filter Pills -->
+          <div class="modality-filters">
+            <button type="button" class="modality-filter-btn active" data-filter="all">All Models</button>
+            <button type="button" class="modality-filter-btn recommended-filter" data-filter="recommended">★ Recommended</button>
+            <button type="button" class="modality-filter-btn" data-filter="Video">Video</button>
+            <button type="button" class="modality-filter-btn" data-filter="Audio">Music &amp; Voice</button>
+            <button type="button" class="modality-filter-btn" data-filter="Image">Image</button>
+            <button type="button" class="modality-filter-btn" data-filter="Text">Text</button>
+          </div>
+
+          <!-- Models List Grid -->
+          <div id="models-list" class="models-grid"></div>
+        </div>
+
+        <!-- Assets Tab -->
         <div id="tab-assets" class="tab-content card">
-          <div class="assets-header">
+          <div class="section-head">
             <div>
               <h2>Storage Enclave Assets</h2>
-              <p class="intro">Local media and project assets stored on this runner.</p>
+              <p class="intro">Local media and generated takes stored on this runner.</p>
             </div>
             <div class="assets-header-actions">
               <input
@@ -113,31 +249,31 @@
                 accept="image/*,video/*,audio/*,.mp4,.mov,.avi,.mkv,.webm,.m4v,.flv,.wmv,.ts,.3gp,.png,.jpg,.jpeg,.gif,.webp,.svg,.bmp,.ico,.tiff,.tif,.avif,.mp3,.wav,.ogg,.flac,.aac,.m4a,.wma,.opus,.mka"
                 style="display: none;"
               />
-              <button id="import-asset-btn" class="submit btn-sm">📤 Import Local File</button>
-              <button id="refresh-assets-btn" class="btn-secondary btn-sm">🔄 Refresh</button>
+              <button id="import-asset-btn" class="submit btn-sm">Import File</button>
+              <button id="refresh-assets-btn" class="btn-secondary btn-sm">Refresh</button>
             </div>
           </div>
 
           <div class="working-dir-badge">
-            <span class="badge-label">Active Directory:</span>
+            <span class="badge-label">Directory</span>
             <span id="assets-working-dir-display" class="mono">Loading...</span>
-            <button type="button" id="goto-settings-btn" class="link-btn">Change in Settings</button>
+            <button type="button" id="goto-settings-btn" class="link-btn">Change</button>
           </div>
 
           <!-- Media Preview Player -->
           <div id="video-preview-card" class="video-preview-card" style="display: none;">
             <div class="preview-header">
-              <span id="preview-title">Playing Asset</span>
-              <button type="button" id="close-preview-btn" class="close-btn">✕ Close</button>
+              <span id="preview-title">Asset Preview</span>
+              <button type="button" id="close-preview-btn" class="btn-secondary btn-sm">Close</button>
             </div>
             <video id="preview-video-el" controls playsinline class="preview-player" style="display: none;"></video>
-            <audio id="preview-audio-el" controls class="preview-player" style="display: none; width: 100%; margin: 12px 0;"></audio>
-            <div id="preview-image-container" style="display: none; text-align: center; padding: 12px; background: #000; border-radius: 8px;">
-              <img id="preview-image-el" alt="Asset Preview" style="max-width: 100%; max-height: 400px; border-radius: 4px; object-fit: contain;" />
+            <audio id="preview-audio-el" controls class="preview-player" style="display: none;"></audio>
+            <div id="preview-image-container" class="preview-image-box" style="display: none;">
+              <img id="preview-image-el" alt="Asset Preview" />
             </div>
-            <div id="preview-path-container" style="margin-top: 12px; padding: 8px 12px; background: #080c18; border: 1px solid #1e2844; border-radius: 6px; display: flex; align-items: center; justify-content: space-between; font-family: monospace; font-size: 12px; color: #91a9ff;">
-              <span id="preview-path-text" style="word-break: break-all; flex: 1;"></span>
-              <button type="button" id="copy-preview-path-btn" class="link-btn" style="margin-left: 8px; white-space: nowrap; font-size: 11px;">📋 Copy Path</button>
+            <div id="preview-path-container" class="preview-path-bar">
+              <span id="preview-path-text" class="mono"></span>
+              <button type="button" id="copy-preview-path-btn" class="link-btn">Copy Path</button>
             </div>
           </div>
 
@@ -146,191 +282,76 @@
             <p>Scanning enclave directory...</p>
           </div>
 
-          <div class="search-box-wrapper" style="margin: 12px 0;">
+          <div class="search-box-wrapper">
             <input
               type="text"
               id="asset-search-input"
-              placeholder="🔍 Search assets by name (e.g. hello world)..."
+              placeholder="Filter assets by filename..."
               class="asset-search-input"
-              style="width: 100%; padding: 8px 12px; background: #0c101c; border: 1px solid #232d44; border-radius: 6px; color: #fff; font-size: 13px; box-sizing: border-box;"
             />
           </div>
 
           <div id="assets-empty" class="assets-empty" style="display: none;">
-            <span class="empty-icon">📁</span>
             <h3>No Assets Found</h3>
-            <p>No files match your search criteria or working directory is empty.</p>
+            <p>No files match your filter or the enclave directory is empty.</p>
           </div>
 
           <ul id="assets-list" class="asset-list"></ul>
         </div>
 
-        <!-- Models Tab -->
-        <div id="tab-models" class="tab-content card">
-          <div class="models-header">
-            <div>
-              <div style="display: flex; align-items: center; gap: 8px;">
-                <h2 style="margin: 0;">Safetensors Model Weights Catalog</h2>
-                <span class="badge-safetensors-only">ONLY .safetensors</span>
-              </div>
-              <p class="intro" style="margin-top: 4px;">Hardware-calibrated weights for video generation, voice synthesis, and multi-modal RTI pipelines.</p>
-            </div>
-            <button id="refresh-models-btn" class="btn-secondary btn-sm">🔄 Refresh Catalog</button>
-          </div>
-
-          <!-- Hardware Quick Summary Strip -->
-          <div class="models-hw-strip">
-            <div class="hw-strip-item">
-              <span class="hw-strip-icon">🟢</span>
-              <div>
-                <span class="hw-strip-label">Host GPU</span>
-                <span id="models-gpu-label" class="hw-strip-val">Detecting GPU...</span>
-              </div>
-            </div>
-            <div class="hw-strip-divider"></div>
-            <div class="hw-strip-item">
-              <span class="hw-strip-icon">⚡</span>
-              <div>
-                <span class="hw-strip-label">Dedicated VRAM</span>
-                <span id="models-vram-label" class="hw-strip-val accent">-</span>
-              </div>
-            </div>
-            <div class="hw-strip-divider"></div>
-            <div class="hw-strip-item">
-              <span class="hw-strip-icon">🧠</span>
-              <div>
-                <span class="hw-strip-label">System RAM</span>
-                <span id="models-ram-label" class="hw-strip-val">-</span>
-              </div>
-            </div>
-            <div class="hw-strip-divider"></div>
-            <div class="hw-strip-item">
-              <span class="hw-strip-icon">💾</span>
-              <div>
-                <span class="hw-strip-label">Storage Capacity</span>
-                <span id="models-disk-label" class="hw-strip-val">-</span>
-              </div>
-            </div>
-          </div>
-
-          <!-- Auto Mode Recommendation Section -->
-          <div class="auto-mode-card">
-            <div class="auto-mode-header">
-              <div>
-                <span class="auto-mode-kicker">Hardware-Calibrated Profiles</span>
-                <h3 class="auto-mode-title">⚡ Recommended Weights Profile</h3>
-              </div>
-              <span id="current-auto-mode-badge" class="auto-mode-badge">Auto Mode</span>
-            </div>
-
-            <p class="auto-mode-sub">
-              Review and apply optimal safetensors quants calibrated specifically for your <strong><span id="auto-gpu-label">GPU</span></strong>.
-            </p>
-
-            <div class="auto-mode-grid">
-              <!-- Option 1: Parallelism -->
-              <div class="auto-mode-box">
-                <div class="auto-mode-box-header">
-                  <span class="auto-mode-box-icon">⚡</span>
-                  <strong class="auto-mode-box-title parallelism">Prioritize Parallelism</strong>
-                </div>
-                <p class="auto-mode-box-desc">
-                  Defaults to <strong>Lakonik pi-H3 2-Step DWD</strong> (10× faster 2-step video+audio without Video VAE decode) alongside Voice + Text models for fast multimodal take generation.
-                </p>
-                <button type="button" id="btn-auto-parallelism" class="submit btn-auto-apply">
-                  Apply Parallelism Profile
-                </button>
-              </div>
-
-              <!-- Option 2: Quality -->
-              <div class="auto-mode-box">
-                <div class="auto-mode-box-header">
-                  <span class="auto-mode-box-icon">🎨</span>
-                  <strong class="auto-mode-box-title quality">Prioritize Quality</strong>
-                </div>
-                <p class="auto-mode-box-desc">
-                  Selects maximum-precision quants (e.g. Studio INT8-ConvRot / BF16) your VRAM can hold for cinema output fidelity. The runner automatically streams models sequentially across creative takes.
-                </p>
-                <button type="button" id="btn-auto-quality" class="btn-secondary btn-auto-apply">
-                  Apply Quality Profile
-                </button>
-              </div>
-            </div>
-
-            <div id="auto-mode-result-box" style="display: none; margin-top: 16px;"></div>
-          </div>
-
-          <!-- Pool Coordination (Divide & Conquer) Banner -->
-          <div class="pool-coordination-card">
-            <span class="pool-icon">🤝</span>
-            <div style="flex: 1;">
-              <strong class="pool-title">Pool Coordination · Distributed Inference</strong>
-              <p id="pool-coordination-text" class="pool-text">
-                Coordinating with RTI API to discover models hosted across other runners in your pool...
-              </p>
-            </div>
-          </div>
-
-          <!-- Filter Pills -->
-          <div class="modality-filters">
-            <button type="button" class="modality-filter-btn active" data-filter="all">All Models</button>
-            <button type="button" class="modality-filter-btn" data-filter="Video">🎬 Video</button>
-            <button type="button" class="modality-filter-btn" data-filter="Audio">🎙️ Audio & Voice</button>
-            <button type="button" class="modality-filter-btn" data-filter="Image">🖼️ Image</button>
-            <button type="button" class="modality-filter-btn" data-filter="Text">📝 Text & LLM</button>
-          </div>
-
-          <!-- Models List Grid -->
-          <div id="models-list" class="models-grid"></div>
-        </div>
-
-        <!-- Logs -->
+        <!-- Logs Tab -->
         <div id="tab-logs" class="tab-content card">
-          <h2>Runner Logs</h2>
-          <p class="intro">Live diagnostic logs from the runner (max 1000 lines).</p>
-          <div style="background: #070a14; padding: 12px; border-radius: 8px; border: 1px solid var(--border); max-height: 440px; overflow-y: auto;">
-            <pre id="logs-output" style="margin: 0; font-size: 12px; font-family: monospace; white-space: pre-wrap; word-break: break-all; color: #dce5ff;"></pre>
+          <div class="section-head">
+            <div>
+              <h2>Runner Logs</h2>
+              <p class="intro">Live diagnostic output from the local inference runtime (last 1,000 lines).</p>
+            </div>
+          </div>
+          <div class="logs-terminal">
+            <pre id="logs-output"></pre>
           </div>
         </div>
 
-        <!-- Settings -->
+        <!-- Settings Tab -->
         <div id="tab-settings" class="tab-content card">
-          <h2>Runner Settings</h2>
+          <div class="section-head">
+            <div>
+              <h2>Runner Settings</h2>
+              <p class="intro">Configure display identity, VRAM retention, and local enclave storage.</p>
+            </div>
+          </div>
 
-          <form id="settings-form" style="margin-bottom: 24px;">
-            <label style="display: block; margin-bottom: 16px;">
+          <form id="settings-form" class="settings-form">
+            <label class="field-block">
               <span class="field-title">Runner Display Name</span>
-              <span class="field-desc">The human-readable label shown to users in the web dashboard.</span>
-              <input type="text" id="runner-name" placeholder="e.g. RTX 5090 PC" />
+              <span class="field-desc">Human-readable label shown in your workspace and MCP runner list.</span>
+              <input type="text" id="runner-name" placeholder="e.g. RTX 5090 Studio" />
             </label>
 
-            <label style="display: flex; align-items: flex-start; gap: 12px; margin-bottom: 16px; cursor: pointer;">
-              <input type="checkbox" id="auto-unload-models-toggle" style="width: auto; margin-top: 4px;" />
+            <label class="checkbox-row">
+              <input type="checkbox" id="auto-unload-models-toggle" />
               <div>
-                <span class="field-title" style="display: block; font-weight: 600;">Automatically unload models when not in use</span>
-                <span class="field-desc" style="display: block; font-size: 13px; color: var(--text-muted, #888);">Immediately frees GPU VRAM and system memory allocations after each generation finishes when idle.</span>
+                <span class="field-title">Automatically unload models when idle</span>
+                <span class="field-desc">Frees GPU VRAM and system RAM after each generation finishes instead of keeping weights warm.</span>
               </div>
             </label>
 
-            <button type="submit" class="submit" style="width: auto;">Save Settings</button>
+            <button type="submit" class="submit btn-auto">Save Settings</button>
           </form>
 
           <div class="divider"></div>
 
-          <!-- Working Directory Config -->
           <div class="settings-section">
             <h3>Enclave Working Directory</h3>
             <p class="field-desc">
-              All asset storage, streaming, and imports are strictly sandboxed inside this local directory.
-              <br/>
-              <strong>Note:</strong> This setting is configured locally on this desktop machine and is never managed remotely.
+              All generated media and imports are strictly sandboxed inside this local directory. Configured locally and never overwritten remotely.
             </p>
 
             <div class="working-dir-input-group">
               <input type="text" id="working-dir-input" placeholder="e.g. C:\RTI\Assets" />
               <div class="working-dir-btn-row">
-                <button type="button" id="save-working-dir-btn" class="submit" style="width: auto;">Save Directory</button>
-                <button type="button" id="reset-working-dir-btn" class="btn-secondary" style="width: auto;">Reset to Default</button>
+                <button type="button" id="save-working-dir-btn" class="submit btn-auto">Save Directory</button>
+                <button type="button" id="reset-working-dir-btn" class="btn-secondary btn-auto">Reset to Default</button>
               </div>
             </div>
             <p id="working-dir-status" class="field-status"></p>
@@ -342,6 +363,7 @@
         </div>
       </section>
     </main>
+
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
     <script src="app.js"></script>
   </body>
