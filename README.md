@@ -65,7 +65,7 @@ All models run locally in pure Rust and strictly enforce our **`.safetensors`-on
 | **Video + Synced Audio** | `minimax-h3-pi-4step-dwd.safetensors` | 4-step Direct Wavelet Decoding (`pi-H3`) synchronized 24 fps video + 32 kHz stereo audio; T2V, I2V, first/last frame, voice lip-sync, and 16–60s continuous MultiDiffusion |
 | **4K Video Upscaling** | `seedvr2-3b-int8-convrot.safetensors` | 1-step temporal video & image restoration with custom CUDA Winograd kernels and causal temporal VAE slicing (`batch_size=49`, `temporal_overlap=9`, `tile_size=1024`) |
 | **Image Gen & Editing** | `sensenova-u1.6-int8-convrot.safetensors` | VAE-free unified text-to-image + single/multi-reference instruction editing with 4-step & 8-step distilled `.safetensors` LoRAs |
-| **Music & Film Scores** | `acestep-v15-turbo.safetensors` | 48 kHz stereo soundtracks, scores, and vocal songs (10s to 10 min) with BPM, key, and lyric control |
+| **Music & Film Scores** | `ace-music-v1-flash.safetensors` *(default)* / `ace-step-1.5-turbo.safetensors` | 48 kHz stereo soundtracks, orchestral scores, and vocal songs (10s to 10 min) with BPM, key, time signature, and lyric control |
 | **Voice Cloning & TTS** | `ming-3.0-tts-0.5b.safetensors` | Zero-shot 44.1 kHz voice cloning (CAM++ speaker encoder), prosody controls, and inline tags (`[Laughter]`, `[Sigh]`, `[Breathing]`) |
 
 <details>
@@ -83,8 +83,16 @@ All models run locally in pure Rust and strictly enforce our **`.safetensors`-on
 
 ## Examples
 
+Browse what RTI can generate 100% locally on your own GPUs:
+
+| Example | Modality | Models Used | Links |
+| :--- | :--- | :--- | :--- |
+| ***THE LAST ORBIT*** *(2m26s Sci-Fi Short Film)* | Video + Synced Audio + 4K Upscale + Score | `pi-H3`, `SeedVR2`, `SenseNova-U1.6`, `ACE Music V1 Flash` | [Walkthrough & Prompts](examples/the-last-orbit/README.md) · [Watch MP4](examples/the-last-orbit/the_last_orbit.mp4) |
+| ***D-Minor Cinematic Symphony*** *(60s Orchestral Score)* | 48 kHz Stereo Music | `ACE Music V1 Flash` | [Walkthrough & Prompt](examples/d-minor-symphony/README.md) · [Listen MP3](examples/d-minor-symphony/d_minor_symphony.mp3) |
+| **Keyframe Generation & Editing** | Text-to-Image + Instruction Edit | `SenseNova-U1.6-8B-MoT` | [See Workflow](examples/the-last-orbit/README.md#2-generate--edit-keyframes-rti_generate_image--rti_edit_image) |
+
 ### *THE LAST ORBIT* — 16-Shot Black Hole Sci-Fi Short Film
-Directed, generated (26 shots of `pi-H3` video + synced audio), scored (`ACE-Step 1.5`), upscaled to 4K across two GPUs (`SeedVR2`), and stitched **100% locally via RTI's MCP server**.
+Directed, generated (16 shots of `pi-H3` video + synced audio), scored (`ACE Music V1 Flash`), upscaled to 4K across two GPUs (`SeedVR2`), and stitched **100% locally via RTI's MCP server**.
 
 - **Watch the film:** [`examples/the-last-orbit/the_last_orbit.mp4`](examples/the-last-orbit/the_last_orbit.mp4)
 - **Full prompt & workflow breakdown:** [`examples/the-last-orbit/README.md`](examples/the-last-orbit/README.md)
@@ -92,6 +100,14 @@ Directed, generated (26 shots of `pi-H3` video + synced audio), scored (`ACE-Ste
 ![THE LAST ORBIT Hero Frame](examples/the-last-orbit/hero_black_hole.jpg)
 
 ![THE LAST ORBIT 9-Frame Storyboard](examples/the-last-orbit/storyboard_grid.jpg)
+
+### *D-Minor Cinematic Symphony* — Pure-Rust Orchestral Score (`ACE Music V1 Flash`)
+A 60-second, 48 kHz stereo orchestral score generated in a single `rti_generate_music` call — zero Python, pure Rust + CUDA:
+
+- **Listen to the track:** [`examples/d-minor-symphony/d_minor_symphony.mp3`](examples/d-minor-symphony/d_minor_symphony.mp3)
+- **Full prompt & pipeline breakdown:** [`examples/d-minor-symphony/README.md`](examples/d-minor-symphony/README.md)
+
+![D-Minor Cinematic Symphony Spectrogram](examples/d-minor-symphony/spectrogram.png)
 
 ### Pure-Rust Image Generation & Editing (`SenseNova-U1.6-8B-MoT`)
 Generated in `19s` and edited in `9s` locally via `rti_generate_image` and `rti_edit_image`:
@@ -114,6 +130,7 @@ If you find RTI useful, please consider supporting me through **Patreon**. Suppo
 - [`worker/`](worker/) — Cloudflare Worker MCP Server & Control-Plane (D1 + R2)
 - [`server/`](server/) — Self-hosted Node.js/TypeScript Control-Plane, SQLite store, FFmpeg stitcher, and inline widgets
 - [`examples/the-last-orbit/`](examples/the-last-orbit/) — Full black hole short film example, storyboard, and prompts
+- [`examples/d-minor-symphony/`](examples/d-minor-symphony/) — 60s pure-Rust orchestral film score example (`ACE Music V1 Flash`)
 - [`skills/`](skills/) — Portable AI agent skills ([`rti-mcp`](skills/rti-mcp/SKILL.md), [`rti-director`](skills/rti-director/SKILL.md))
 - [`docs/`](docs/) — Architecture notes & Rust/CUDA optimization write-ups
 
@@ -134,5 +151,5 @@ RTI stands on the shoulders of an incredible open-source community:
   - [**MiniMax (`MiniMax-H3` / `pi-H3`)**](https://huggingface.co/MiniMaxAI) — Synchronized video + audio generation & Direct Wavelet Decoding
   - [**ByteDance Seed (`SeedVR2`)**](https://huggingface.co/ByteDance-Seed) — 1-step diffusion video & image super-resolution
   - [**OpenSenseNova (`SenseNova-U1.6-8B-MoT`)**](https://github.com/OpenSenseNova/SenseNova-U1) ([HuggingFace](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT)) — Unified VAE-free text-to-image & instruction editing
-  - [**ACE-Step (`ACE-Step 1.5`)**](https://github.com/ace-step/ACE-Step) — 48 kHz stereo music & film score synthesis
+  - [**ACE Music (`ACE Music V1 Flash`)**](https://acemusic.ai) & [**ACE-Step (`ACE-Step 1.5`)**](https://github.com/ace-step/ACE-Step) — 48 kHz stereo music & film score synthesis
   - [**InclusionAI (`Ming-3.0-TTS`)**](https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5B) — Zero-shot 44.1 kHz voice cloning & speech synthesis
