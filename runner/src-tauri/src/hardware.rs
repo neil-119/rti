@@ -1078,8 +1078,8 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
 
     let whisper_model = ModelDescriptor {
         id: "whisper-large-v3".to_string(),
-        name: "Whisper Large v3 Turbo (Audio)".to_string(),
-        modality: "Audio".to_string(),
+        name: "Whisper Large v3 Turbo".to_string(),
+        modality: "Audio & Music".to_string(),
         author: "OpenAI".to_string(),
         description: "High accuracy audio transcription, sound effect labeling, and subtitle synchronization.".to_string(),
         is_preferred: false,
@@ -1121,7 +1121,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
     let ming_tts_model = ModelDescriptor {
         id: "ming-3.0-tts-0.5b".to_string(),
         name: "Ming 3.0 TTS 0.5B".to_string(),
-        modality: "Audio".to_string(),
+        modality: "Text-to-Speech".to_string(),
         author: "inclusionAI / HuggingFace".to_string(),
         description: "Zero-shot multilingual TTS with paralinguistic tag control ([laughter], [sigh], [breath]), reference voice cloning (campplus.safetensors + AudioVAE), and natural-language voice design.".to_string(),
         is_preferred: true,
@@ -1223,7 +1223,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
     let acemusic_flash_model = ModelDescriptor {
         id: "ace-music-v1-flash".to_string(),
         name: "ACE Music V1 Flash".to_string(),
-        modality: "Audio".to_string(),
+        modality: "Audio & Music".to_string(),
         author: "ACE Music (acemusic.ai)".to_string(),
         description: "Pure-Rust Candle Looped Qwen3.5-2B LM + Bidirectional FlowText2Music DiT (16-NFE AB3) + EAR_VAE2 SpecDecoder (48 kHz stereo, streaming up to 10 min). Strictly .safetensors-only.".to_string(),
         is_preferred: true,
@@ -1233,7 +1233,7 @@ pub fn get_model_catalog(specs: &SystemSpecs, enclave_dir: &Path) -> ModelCatalo
     let acestep_model = ModelDescriptor {
         id: "ace-step-1.5".to_string(),
         name: "ACE-Step 1.5 Turbo Music".to_string(),
-        modality: "Audio".to_string(),
+        modality: "Audio & Music".to_string(),
         author: "ACE-Step".to_string(),
         description: "Pure-Rust Candle 8-step turbo music & cinematic soundtrack generator (10s-600s, 48 kHz stereo) with caption, BPM, key/scale, time signature, instrumental/vocal lyrics, and reference timbre conditioning. Strictly .safetensors-only.".to_string(),
         is_preferred: false,
@@ -1499,7 +1499,7 @@ pub fn get_auto_mode_recommendation(specs: &SystemSpecs, strategy: &str, enclave
             SelectedModelPlan {
                 model_id: "ace-music-v1-flash".to_string(),
                 model_name: "ACE Music V1 Flash (Recommended)".to_string(),
-                modality: "Audio".to_string(),
+                modality: "Audio & Music".to_string(),
                 quant_id: "acemusic_v1_flash_bf16".to_string(),
                 filename: "dit/weights.safetensors".to_string(),
                 precision: "BF16 48 kHz Stereo Music".to_string(),
@@ -1510,7 +1510,7 @@ pub fn get_auto_mode_recommendation(specs: &SystemSpecs, strategy: &str, enclave
             SelectedModelPlan {
                 model_id: "ming-3.0-tts-0.5b".to_string(),
                 model_name: "Ming 3.0 TTS 0.5B (Recommended)".to_string(),
-                modality: "Audio".to_string(),
+                modality: "Text-to-Speech".to_string(),
                 quant_id: "ming_3_0_tts_0_5b_bf16".to_string(),
                 filename: "model.safetensors".to_string(),
                 precision: "BF16 Voice Cloning & TTS".to_string(),

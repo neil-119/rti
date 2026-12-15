@@ -33,20 +33,54 @@
         </div>
 
         <nav class="tabs" aria-label="Runner Navigation">
+          <div class="nav-section-label">Runner</div>
           <button type="button" class="tab active" data-target="tab-status">
-            <span class="tab-icon">◉</span> Status
-          </button>
-          <button type="button" class="tab" data-target="tab-models">
-            <span class="tab-icon">★</span> Models
+            <span class="tab-icon">◉</span>
+            <span class="tab-label">Status</span>
           </button>
           <button type="button" class="tab" data-target="tab-assets">
-            <span class="tab-icon">▤</span> Assets
+            <span class="tab-icon">▤</span>
+            <span class="tab-label">Assets</span>
           </button>
           <button type="button" class="tab" data-target="tab-logs">
-            <span class="tab-icon">≡</span> Logs
+            <span class="tab-icon">≡</span>
+            <span class="tab-label">Logs</span>
           </button>
           <button type="button" class="tab" data-target="tab-settings">
-            <span class="tab-icon">⚙</span> Settings
+            <span class="tab-icon">⚙</span>
+            <span class="tab-label">Settings</span>
+          </button>
+
+          <div class="nav-section-label nav-section-models">Model Catalog</div>
+          <button type="button" class="tab tab-recommended" data-target="tab-models" data-model-category="recommended">
+            <span class="tab-icon">★</span>
+            <span class="tab-label">Recommended</span>
+            <span id="nav-count-recommended" class="tab-count"></span>
+          </button>
+          <button type="button" class="tab" data-target="tab-models" data-model-category="video">
+            <span class="tab-icon">▶</span>
+            <span class="tab-label">Video Generation</span>
+            <span id="nav-count-video" class="tab-count"></span>
+          </button>
+          <button type="button" class="tab" data-target="tab-models" data-model-category="image">
+            <span class="tab-icon">◫</span>
+            <span class="tab-label">Image Gen / Editing</span>
+            <span id="nav-count-image" class="tab-count"></span>
+          </button>
+          <button type="button" class="tab" data-target="tab-models" data-model-category="tts">
+            <span class="tab-icon">◎</span>
+            <span class="tab-label">Text to Speech</span>
+            <span id="nav-count-tts" class="tab-count"></span>
+          </button>
+          <button type="button" class="tab" data-target="tab-models" data-model-category="audio">
+            <span class="tab-icon">♫</span>
+            <span class="tab-label">Audio / Music</span>
+            <span id="nav-count-audio" class="tab-count"></span>
+          </button>
+          <button type="button" class="tab" data-target="tab-models" data-model-category="all">
+            <span class="tab-icon">⊞</span>
+            <span class="tab-label">All Models</span>
+            <span id="nav-count-all" class="tab-count"></span>
           </button>
         </nav>
 
@@ -127,10 +161,10 @@
           <div class="section-head">
             <div>
               <div class="title-with-badge">
-                <h2>Model Catalog</h2>
+                <h2 id="models-view-title">Recommended Standard</h2>
                 <span class="badge-safetensors-only">ONLY .safetensors</span>
               </div>
-              <p class="intro">Hardware-calibrated pure-Rust models for synced video, 48 kHz music, voice cloning, and image generation.</p>
+              <p id="models-view-subtitle" class="intro">Hardware-calibrated pure-Rust models for synced video, 48 kHz music, voice cloning, and image generation.</p>
             </div>
             <button id="refresh-models-btn" class="btn-secondary btn-sm">Refresh</button>
           </div>
@@ -159,7 +193,7 @@
           </div>
 
           <!-- RTI Recommended Standard Hero Banner -->
-          <div class="recommended-standard-card">
+          <div id="recommended-standard-card" class="recommended-standard-card">
             <div class="recommended-standard-head">
               <div>
                 <div class="recommended-kicker-row">
@@ -219,16 +253,6 @@
             <p id="pool-coordination-text" class="pool-text">
               Coordinating with RTI control plane to discover models across your runner pool...
             </p>
-          </div>
-
-          <!-- Filter Pills -->
-          <div class="modality-filters">
-            <button type="button" class="modality-filter-btn active" data-filter="all">All Models</button>
-            <button type="button" class="modality-filter-btn recommended-filter" data-filter="recommended">★ Recommended</button>
-            <button type="button" class="modality-filter-btn" data-filter="Video">Video</button>
-            <button type="button" class="modality-filter-btn" data-filter="Audio">Music &amp; Voice</button>
-            <button type="button" class="modality-filter-btn" data-filter="Image">Image</button>
-            <button type="button" class="modality-filter-btn" data-filter="Text">Text</button>
           </div>
 
           <!-- Models List Grid -->

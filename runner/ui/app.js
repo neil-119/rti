@@ -539,7 +539,70 @@ async function refreshLogs() {
 // --- Hardware and Models Management ---
 let cachedSpecs = null;
 let cachedCatalog = null;
-let activeModalityFilter = "all";
+let activeModalityFilter = "recommended";
+
+const MODEL_CATEGORY_META = {
+  recommended: {
+    title: "Recommended Standard",
+    subtitle: "Our default, production-tested RTI trio: pi-H3 (Video), ACE Music V1 Flash (Music), and Ming 3.0 TTS (Voice).",
+    showHero: true,
+  },
+  video: {
+    title: "Video Generation",
+    subtitle: "Synchronized video + audio generation, MultiDiffusion, and 4K temporal upscaling models.",
+    showHero: false,
+  },
+  image: {
+    title: "Image Generation & Editing",
+    subtitle: "Pure-Rust text-to-image and instruction-based single/multi-reference image editing models.",
+    showHero: false,
+  },
+  tts: {
+    title: "Text to Speech",
+    subtitle: "Zero-shot voice cloning, paralinguistic prosody control, and 44.1 kHz speech synthesis.",
+    showHero: false,
+  },
+  audio: {
+    title: "Audio & Music",
+    subtitle: "48 kHz stereo music composition, cinematic film scoring, and audio transcription models.",
+    showHero: false,
+  },
+  all: {
+    title: "All Safetensors Models",
+    subtitle: "Complete catalog of hardware-calibrated pure-Rust models across every modality.",
+    showHero: true,
+  },
+};
+
+function matchesModelCategory(model, category) {
+  const cat = (category || "all").toLowerCase();
+  if (cat === "all") return true;
+  if (cat === "recommended") return !!model.is_preferred;
+  const modLower = (model.modality || "").toLowerCase();
+  const idLower = (model.id || "").toLowerCase();
+  if (cat === "video") return modLower.includes("video");
+  if (cat === "image") return modLower.includes("image") || modLower.includes("vision");
+  if (cat === "tts") {
+    return modLower.includes("speech") || modLower.includes("tts") || idLower.includes("tts") || idLower.includes("ming");
+  }
+  if (cat === "audio") {
+    if (modLower.includes("speech") || modLower.includes("tts") || idLower.includes("tts") || idLower.includes("ming")) {
+      return false;
+    }
+    return modLower.includes("audio") || modLower.includes("music");
+  }
+  return modLower.includes(cat);
+}
+
+function updateSidebarModelCounts(models) {
+  const categories = ["recommended", "video", "image", "tts", "audio", "all"];
+  for (const cat of categories) {
+    const el = document.getElementById(`nav-count-${cat}`);
+    if (el) {
+      el.textContent = String(models.filter(m => matchesModelCategory(m, cat)).length);
+    }
+  }
+}
 
 async function refreshHardware() {
   let specs = null;
@@ -634,23 +697,22 @@ function renderModelCatalog(catalog) {
   }
 
   updateRecommendedPillarStatus(catalog.models || []);
+  updateSidebarModelCounts(catalog.models || []);
+
+  const meta = MODEL_CATEGORY_META[activeModalityFilter] || MODEL_CATEGORY_META.all;
+  const titleEl = document.getElementById("models-view-title");
+  const subEl = document.getElementById("models-view-subtitle");
+  const heroCard = document.getElementById("recommended-standard-card");
+  if (titleEl) titleEl.textContent = meta.title;
+  if (subEl) subEl.textContent = meta.subtitle;
+  if (heroCard) heroCard.style.display = meta.showHero ? "block" : "none";
 
   container.innerHTML = "";
 
-  const filterLower = activeModalityFilter.toLowerCase();
-  const filteredModels = catalog.models.filter(m => {
-    if (filterLower === "all") return true;
-    if (filterLower === "recommended") return !!m.is_preferred;
-    const modLower = (m.modality || "").toLowerCase();
-    if (filterLower === "video") return modLower.includes("video");
-    if (filterLower === "audio") return modLower.includes("audio") || modLower.includes("voice") || modLower.includes("tts") || modLower.includes("speech");
-    if (filterLower === "image") return modLower.includes("image") || modLower.includes("vision");
-    if (filterLower === "text") return modLower.includes("text") || modLower.includes("llm");
-    return modLower.includes(filterLower);
-  });
+  const filteredModels = (catalog.models || []).filter(m => matchesModelCategory(m, activeModalityFilter));
 
   if (filteredModels.length === 0) {
-    container.innerHTML = `<div class="assets-empty"><p>No models found matching "${escapeHtml(activeModalityFilter)}".</p></div>`;
+    container.innerHTML = `<div class="assets-empty"><p>No models found in "${escapeHtml(meta.title)}".</p></div>`;
     return;
   }
 
@@ -661,7 +723,8 @@ function renderModelCatalog(catalog) {
     // Modality class
     let modClass = "video";
     const modLower = (model.modality || "").toLowerCase();
-    if (modLower.includes("audio") || modLower.includes("voice") || modLower.includes("tts")) modClass = "audio";
+    if (modLower.includes("speech") || modLower.includes("tts")) modClass = "tts";
+    else if (modLower.includes("audio") || modLower.includes("music")) modClass = "audio";
     else if (modLower.includes("image")) modClass = "image";
     else if (modLower.includes("text")) modClass = "text";
 
@@ -1042,17 +1105,13 @@ async function applyAutoMode(strategy) {
   }
 }
 
-// Modality filter buttons
-document.querySelectorAll(".modality-filter-btn").forEach(btn => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".modality-filter-btn").forEach(b => {
-      b.classList.remove("active");
-    });
-    btn.classList.add("active");
-    activeModalityFilter = btn.getAttribute("data-filter") || "all";
-    if (cachedCatalog) {
-      renderModelCatalog(cachedCatalog);
-    }
+// Pillar chip shortcuts -> jump directly to that model category in sidebar
+document.querySelectorAll(".pillar-chip").forEach(chip => {
+  chip.addEventListener("click", () => {
+    const pillar = chip.getAttribute("data-pillar");
+    const targetCategory = pillar === "pi-h3" ? "video" : pillar === "ace-music" ? "audio" : "tts";
+    const navBtn = document.querySelector(`.tab[data-model-category="${targetCategory}"]`);
+    navBtn?.click();
   });
 });
 
@@ -1068,7 +1127,7 @@ document.getElementById("refresh-models-btn")?.addEventListener("click", () => {
   refreshModels();
 });
 
-// Tab switching
+// Sidebar tab & model-category switching
 document.querySelectorAll(".tab").forEach(tab => {
   tab.addEventListener("click", () => {
     document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
@@ -1084,7 +1143,12 @@ document.querySelectorAll(".tab").forEach(tab => {
     } else if (targetId === "tab-status") {
       refreshHardware();
     } else if (targetId === "tab-models") {
+      const cat = tab.getAttribute("data-model-category");
+      if (cat) activeModalityFilter = cat;
       refreshHardware();
+      if (cachedCatalog) {
+        renderModelCatalog(cachedCatalog);
+      }
       refreshModels();
     }
   });
