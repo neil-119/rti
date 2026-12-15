@@ -197,6 +197,10 @@ pub struct WanVaeDecoder {
 impl WanVaeDecoder {
     /// Loads Wan 2.1 3D Causal VAE weights strictly from a .safetensors file
     pub fn load_from_safetensors(path: &Path, device: &Device) -> CandleResult<Self> {
+        crate::model_store::ModelStore::validate_safetensors_extension(path)
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        crate::model_store::ModelStore::validate_safetensors_binary_header(path)
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
         let raw = candle_core::safetensors::load(path, device)?;
         let mut weights = HashMap::with_capacity(raw.len());
         for (k, v) in raw {
@@ -357,5 +361,29 @@ impl WanVaeDecoder {
             bytes.push(f.round() as u8);
         }
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::DType;
+
+    #[test]
+    fn test_wan_vae_ops_and_rgb24_bounds() {
+        let dev = Device::Cpu;
+        let t = Tensor::from_vec(vec![-2.0f32, 0.0, 2.0, -1.0, 0.5, 1.0], (1, 3, 1, 1, 2), &dev).unwrap();
+        let bytes = WanVaeDecoder::tensor_to_rgb24_bytes(&t).unwrap();
+        assert_eq!(bytes.len(), 6);
+        assert_eq!(bytes[0], 0);
+        assert_eq!(bytes[1], 255);
+        assert_eq!(bytes[2], 191);
+
+        let wrong = Tensor::zeros((1, 4, 1, 2, 2), DType::F32, &dev).unwrap();
+        assert!(WanVaeDecoder::tensor_to_rgb24_bytes(&wrong).is_err());
+
+        let feat = Tensor::ones((1, 4, 2, 2), DType::F32, &dev).unwrap();
+        let up = upsample_nearest_2d(&feat).unwrap();
+        assert_eq!(up.dims4().unwrap(), (1, 4, 4, 4));
     }
 }

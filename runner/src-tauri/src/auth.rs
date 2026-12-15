@@ -196,10 +196,22 @@ fn validate_refresh_response(data: &serde_json::Value) -> Result<FirebaseRefresh
     Ok(resp)
 }
 
+fn redact_url_query_key(input: &str) -> String {
+    if let Some(pos) = input.find("key=") {
+        let before = &input[..pos + 4];
+        let rest = &input[pos + 4..];
+        let end = rest.find(['&', ' ', '"', '\'', ')', '\r', '\n']).unwrap_or(rest.len());
+        format!("{before}REDACTED{}", redact_url_query_key(&rest[end..]))
+    } else {
+        input.to_string()
+    }
+}
+
 pub struct FirebaseTokenProvider {
     configured: bool,
     api_key: String,
     token_url: Option<String>,
+    http_client: reqwest::Client,
     state: Arc<RwLock<AuthState>>,
     store: Option<Arc<dyn CredentialStore>>,
 }
@@ -266,12 +278,18 @@ impl FirebaseTokenProvider {
                 }
             }
         }
+        let http_client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             configured: !config.firebase_project_id.is_empty()
                 && !config.firebase_auth_domain.is_empty()
                 && !config.firebase_api_key.is_empty(),
             api_key: config.firebase_api_key.clone(),
             token_url,
+            http_client,
             state: Arc::new(RwLock::new(state)),
             store,
         }
@@ -279,6 +297,10 @@ impl FirebaseTokenProvider {
 
     pub async fn expected_uid(&self) -> Option<String> {
         self.state.read().await.expected_uid.clone()
+    }
+
+    pub async fn current_generation(&self) -> u64 {
+        self.state.read().await.generation
     }
 
     pub async fn login_email_password(&self, email: &str, password: &str) -> Result<(), AuthError> {
@@ -291,20 +313,28 @@ impl FirebaseTokenProvider {
             "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={}",
             self.api_key
         );
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|e| AuthError::Failed(format!("Failed to build HTTP client: {}", e)))?;
         let payload = serde_json::json!({
             "email": email,
             "password": password,
             "returnSecureToken": true
         });
         
-        let resp = client.post(&url).json(&payload).send().await.map_err(|e| AuthError::Failed(e.to_string()))?;
+        let resp = self
+            .http_client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| AuthError::Failed(redact_url_query_key(&e.to_string())))?;
         if !resp.status().is_success() {
+            let status = resp.status();
             let error_text = resp.text().await.unwrap_or_default();
-            return Err(AuthError::Failed(format!("Status {}: {}", url, error_text)));
+            return Err(AuthError::Failed(format!(
+                "Status {} ({}): {}",
+                status,
+                redact_url_query_key(&url),
+                redact_url_query_key(&error_text)
+            )));
         }
         
         let data: serde_json::Value = resp.json().await.map_err(|e| AuthError::Failed(e.to_string()))?;
@@ -340,21 +370,26 @@ impl FirebaseTokenProvider {
         
         Ok(())
     }
+}
 
-    /// Validates a refresh token against the trusted Firebase token endpoint using application/x-www-form-urlencoded
-    /// and ensures that the returned user_id strictly matches the backend-validated expected UID.
-    /// Only after validation succeeds are credentials persisted to store and updated in memory.
-    pub async fn validate_and_persist_credentials(
+#[derive(Clone, Debug)]
+pub struct ValidatedRefresh {
+    pub expires_in: u64,
+    pub refresh_token: String,
+    pub id_token: String,
+    pub user_id: String,
+}
+
+impl FirebaseTokenProvider {
+    /// Performs only the network Firebase token exchange without holding any external lifecycle mutex.
+    pub async fn validate_refresh_token_network(
         &self,
-        _id_token: &str,
         refresh_token: &str,
         expected_uid: &str,
-    ) -> Result<(), AuthError> {
+    ) -> Result<ValidatedRefresh, AuthError> {
         if !self.configured {
             return Err(AuthError::NotConfigured);
         }
-
-        let epoch = self.state.read().await.generation;
 
         let url = self.token_url.clone().unwrap_or_else(|| {
             format!(
@@ -362,21 +397,23 @@ impl FirebaseTokenProvider {
                 self.api_key
             )
         });
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|e| AuthError::Failed(format!("Failed to build HTTP client: {}", e)))?;
         let form_params = [
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
         ];
 
-        let resp = client
+        let resp = self
+            .http_client
             .post(&url)
             .form(&form_params)
             .send()
             .await
-            .map_err(|e| AuthError::Failed(format!("Network error validating refresh token: {}", e)))?;
+            .map_err(|e| {
+                AuthError::Failed(format!(
+                    "Network error validating refresh token: {}",
+                    redact_url_query_key(&e.to_string())
+                ))
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -393,7 +430,6 @@ impl FirebaseTokenProvider {
 
         let parsed = validate_refresh_response(&data)?;
 
-        // Strict identity binding: verify returned user_id matches expected UID!
         if parsed.user_id != expected_uid {
             return Err(AuthError::Failed(format!(
                 "Identity binding mismatch: refresh credential user_id '{}' does not match expected UID '{}'",
@@ -402,34 +438,66 @@ impl FirebaseTokenProvider {
         }
 
         let expires_in: u64 = parsed.expires_in.parse().unwrap_or(3600);
+        Ok(ValidatedRefresh {
+            expires_in,
+            refresh_token: parsed.refresh_token,
+            id_token: parsed.id_token,
+            user_id: parsed.user_id,
+        })
+    }
 
-        // Epoch transaction guard: serialize commit against logout and other logins
+    /// Commits already-validated refresh credentials to persistent store and in-memory state.
+    pub async fn commit_validated_credentials(
+        &self,
+        epoch: u64,
+        validated: ValidatedRefresh,
+        expected_uid: &str,
+    ) -> Result<(), AuthError> {
         let mut st = self.state.write().await;
         if st.generation != epoch {
             return Err(AuthError::Failed(
-                "Authentication session invalidated during credential validation; aborting commit".into()
+                "Authentication session invalidated during credential validation; aborting commit"
+                    .into(),
             ));
         }
 
-        // Advance auth epoch upon committing new session so in-flight requests from earlier sessions are invalidated
         st.generation = st.generation.wrapping_add(1);
 
-        // Persist to credential store BEFORE updating in-memory state, propagating errors!
         if let Some(ref store) = self.store {
             let cred = StoredCredential {
-                refresh_token: parsed.refresh_token.clone(),
+                refresh_token: validated.refresh_token.clone(),
                 uid: expected_uid.to_string(),
             };
             store.save_credential(&cred)?;
         }
 
-        // Update in-memory state only after successful validation and storage
-        st.id_token = Some(parsed.id_token);
-        st.refresh_token = Some(parsed.refresh_token);
+        st.id_token = Some(validated.id_token);
+        st.refresh_token = Some(validated.refresh_token);
         st.expected_uid = Some(expected_uid.to_string());
-        st.expires_at = Some(Instant::now() + std::time::Duration::from_secs(expires_in.saturating_sub(60)));
-
+        st.expires_at =
+            Some(Instant::now() + std::time::Duration::from_secs(validated.expires_in.saturating_sub(60)));
         Ok(())
+    }
+
+    /// Validates a refresh token against the trusted Firebase token endpoint using application/x-www-form-urlencoded
+    /// and ensures that the returned user_id strictly matches the backend-validated expected UID.
+    /// Only after validation succeeds are credentials persisted to store and updated in memory.
+    pub async fn validate_and_persist_credentials(
+        &self,
+        _id_token: &str,
+        refresh_token: &str,
+        expected_uid: &str,
+    ) -> Result<(), AuthError> {
+        if !self.configured {
+            return Err(AuthError::NotConfigured);
+        }
+
+        let epoch = self.state.read().await.generation;
+        let validated = self
+            .validate_refresh_token_network(refresh_token, expected_uid)
+            .await?;
+        self.commit_validated_credentials(epoch, validated, expected_uid)
+            .await
     }
 
     pub async fn set_memory_tokens(&self, id_token: &str, refresh_token: &str, expected_uid: Option<&str>) {
@@ -525,21 +593,18 @@ impl TokenProvider for FirebaseTokenProvider {
                 self.api_key
             )
         });
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|e| AuthError::Failed(format!("Failed to build HTTP client: {}", e)))?;
         let form_params = [
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
         ];
         
-        let resp = client
+        let resp = self
+            .http_client
             .post(&url)
             .form(&form_params)
             .send()
             .await
-            .map_err(|e| AuthError::Failed(e.to_string()))?;
+            .map_err(|e| AuthError::Failed(redact_url_query_key(&e.to_string())))?;
 
         if !resp.status().is_success() {
             return Err(AuthError::Failed(format!("Refresh failed: Status {}", resp.status())));

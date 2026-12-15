@@ -30,8 +30,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           mkdir -p models
-      - name: Install & Build
+      - name: Install, Build Protocol & Server
         run: |
+          pnpm --dir packages/protocol install --frozen-lockfile || pnpm --dir packages/protocol install
+          pnpm --dir packages/protocol build
           pnpm --dir server install --frozen-lockfile || pnpm --dir server install
           pnpm --dir server build
       - name: Run Tests
@@ -52,6 +54,8 @@ jobs:
           cache-dependency-path: worker/pnpm-lock.yaml
       - name: Install, Typecheck, Test & Dry-Run Bundle
         run: |
+          pnpm --dir packages/protocol install --frozen-lockfile || pnpm --dir packages/protocol install
+          pnpm --dir packages/protocol build
           pnpm --dir worker install --frozen-lockfile || pnpm --dir worker install
           pnpm --dir worker typecheck
           pnpm --dir worker test

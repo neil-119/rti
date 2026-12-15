@@ -137,10 +137,7 @@ impl AceMusicFlashPipeline {
         emit(2, None, None, "Loading ACE Music V1 Flash (.safetensors)");
 
         // Clear competing large pipelines before loading Flash
-        super::minimax_pipeline::clear_resident_minimax_cache();
-        super::acestep_pipeline::clear_resident_acestep_cache();
-        super::seedvr2_pipeline::clear_resident_seedvr2_cache();
-        super::sensenova_pipeline::clear_resident_sensenova_cache();
+        super::vram_manager::vram_manager().prepare_for("acemusic_flash");
 
         let device = select_device();
         let dtype = if matches!(device, Device::Cpu) {
@@ -287,5 +284,62 @@ impl ModelEngine for AceMusicFlashPipeline {
                 model_id: ACEMUSIC_FLASH_MODEL_ID.to_string(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inference::GenerationRequest;
+
+    #[test]
+    fn test_acemusic_pipeline_rejects_empty_prompt_and_video_input() {
+        clear_resident_acemusic_flash_cache();
+        let out_dir = std::env::temp_dir().join("rti_acemusic_unit");
+        let pipe = AceMusicFlashPipeline::new(out_dir);
+        assert_eq!(pipe.model_id(), ACEMUSIC_FLASH_MODEL_ID);
+        assert_eq!(pipe.modality(), Modality::Audio);
+
+        let empty_req = AudioGenerationRequest {
+            prompt: "   ".to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(pipe.generate_music(&empty_req), Err(InferenceError::Config(_))));
+
+        let wrong = InferenceInput::Video(GenerationRequest {
+            prompt: "test".to_string(),
+            negative_prompt: None,
+            seed: None,
+            num_frames: None,
+            width: None,
+            height: None,
+            steps: None,
+            guidance_scale: None,
+            first_frame: None,
+            last_frame: None,
+            reference_frames: vec![],
+            continuation: false,
+            model_id: None,
+            model_variant: None,
+            audio: None,
+            audio_duration: None,
+            duration: None,
+            reference_audio: None,
+            lip_sync: None,
+            camera_movement: None,
+            reference_audio_tail: None,
+            enable_scene_cuts: None,
+            context_noise_sigma: None,
+            latent_tail_path: None,
+            latent_tail_frames: None,
+            emit_latent_tail: None,
+            sink_frame_path: None,
+            mid_anchor_paths: vec![],
+            hierakv_shallow_blocks: None,
+            window_prompts: vec![],
+            window_overlap_sec: None,
+            progress_callback: None,
+        });
+        assert!(matches!(pipe.execute(&wrong), Err(InferenceError::InputMismatch { .. })));
     }
 }

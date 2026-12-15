@@ -4,6 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 use candle_core::{Device, Tensor, DType};
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_benchmark_block_forward() {
     let path = PathBuf::from(r"C:\repos\rti\models\minimax-h3\minimax_h3_fl2va_pruned_int8_convrot.safetensors");

@@ -3,6 +3,7 @@ use rti_runner::inference::minimax_h3::{MiniMaxH3Config, MiniMaxH3Pipeline};
 use rti_runner::inference::GenerationRequest;
 use rti_runner::model_store::ModelStore;
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_minimax_h3_live_quant_and_generation() {
     let repo_models = PathBuf::from("models");

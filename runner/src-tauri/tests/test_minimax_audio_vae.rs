@@ -4,6 +4,7 @@ use std::path::Path;
 use candle_core::{Device, Tensor};
 use rti_runner::inference::minimax_audio_vae::BigVGANAudioDecoder;
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_audio_vae_cuda_decode() {
     let vae_path = Path::new("c:/repos/rti/models/minimax-h3/minimax_h3_audio_vae_fp32.safetensors");

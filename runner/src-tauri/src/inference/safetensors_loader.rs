@@ -18,7 +18,12 @@ pub struct SafeTensorsFile {
 
 impl SafeTensorsFile {
     pub fn open<P: AsRef<Path>>(path: P) -> CandleResult<Self> {
-        let file = File::open(path)?;
+        let p = path.as_ref();
+        crate::model_store::ModelStore::validate_safetensors_extension(p)
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        crate::model_store::ModelStore::validate_safetensors_binary_header(p)
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        let file = File::open(p)?;
         // SAFETY: Read-only mapping of an immutable model checkpoint file.
         let mmap = unsafe { Mmap::map(&file)? };
         // SAFETY: `tensors` is declared before `_mmap`, so `tensors` is always dropped
@@ -107,12 +112,14 @@ impl SafeTensorsFile {
             safetensors::Dtype::BF16 => {
                 let align = std::mem::align_of::<half::bf16>();
                 let t = if (ptr as usize) % align == 0 {
+                    // SAFETY: `ptr` is verified aligned to `bf16` and `view.data()` holds at least `num_elements` elements in bounds of `_mmap`.
                     let slice: &[half::bf16] = unsafe {
                         std::slice::from_raw_parts(ptr as *const half::bf16, num_elements)
                     };
                     Tensor::from_slice(slice, shape, device)?
                 } else {
                     let mut vec = vec![half::bf16::ZERO; num_elements];
+                    // SAFETY: `vec` has `view.data().len()` allocated bytes and cannot overlap the read-only mmap region.
                     unsafe {
                         std::ptr::copy_nonoverlapping(ptr, vec.as_mut_ptr() as *mut u8, view.data().len());
                     }
@@ -127,12 +134,14 @@ impl SafeTensorsFile {
             safetensors::Dtype::F32 => {
                 let align = std::mem::align_of::<f32>();
                 let t = if (ptr as usize) % align == 0 {
+                    // SAFETY: `ptr` is verified aligned to `f32` and `view.data()` holds at least `num_elements` elements in bounds of `_mmap`.
                     let slice: &[f32] = unsafe {
                         std::slice::from_raw_parts(ptr as *const f32, num_elements)
                     };
                     Tensor::from_slice(slice, shape, device)?
                 } else {
                     let mut vec = vec![0.0f32; num_elements];
+                    // SAFETY: `vec` has `view.data().len()` allocated bytes and cannot overlap the read-only mmap region.
                     unsafe {
                         std::ptr::copy_nonoverlapping(ptr, vec.as_mut_ptr() as *mut u8, view.data().len());
                     }
@@ -147,12 +156,14 @@ impl SafeTensorsFile {
             safetensors::Dtype::F16 => {
                 let align = std::mem::align_of::<half::f16>();
                 let t = if (ptr as usize) % align == 0 {
+                    // SAFETY: `ptr` is verified aligned to `f16` and `view.data()` holds at least `num_elements` elements in bounds of `_mmap`.
                     let slice: &[half::f16] = unsafe {
                         std::slice::from_raw_parts(ptr as *const half::f16, num_elements)
                     };
                     Tensor::from_slice(slice, shape, device)?
                 } else {
                     let mut vec = vec![half::f16::ZERO; num_elements];
+                    // SAFETY: `vec` has `view.data().len()` allocated bytes and cannot overlap the read-only mmap region.
                     unsafe {
                         std::ptr::copy_nonoverlapping(ptr, vec.as_mut_ptr() as *mut u8, view.data().len());
                     }

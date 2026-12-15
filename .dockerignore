@@ -1,0 +1,13 @@
+# Default ignore everything outside packages/protocol and server to keep Docker build context minimal
+*
+!packages/
+!packages/protocol/
+packages/protocol/node_modules
+packages/protocol/dist
+!server/
+server/node_modules
+server/dist
+server/static/assets/take_*.mp4
+server/static/assets/range_test_*.mp4
+server/static/assets/test_upload_*.png
+server/static/assets/frame_*.png

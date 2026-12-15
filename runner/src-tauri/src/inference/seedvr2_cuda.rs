@@ -43,6 +43,7 @@ impl SeedVR2CudaWorkspace {
     fn ensure_v<'a>(&'a mut self, dev: &CudaDevice, elems: usize) -> CandleResult<&'a mut CudaSlice<bf16>> {
         let need_alloc = self.v_buf.as_ref().map(|b| b.len() < elems).unwrap_or(true);
         if need_alloc {
+            // SAFETY: Allocates uninitialized device buffer immediately overwritten before read on the active CUDA stream.
             self.v_buf = Some(unsafe { dev.alloc::<bf16>(elems)? });
         }
         Ok(self.v_buf.as_mut().unwrap())
@@ -51,6 +52,7 @@ impl SeedVR2CudaWorkspace {
     fn ensure_m<'a>(&'a mut self, dev: &CudaDevice, elems: usize) -> CandleResult<&'a mut CudaSlice<bf16>> {
         let need_alloc = self.m_buf.as_ref().map(|b| b.len() < elems).unwrap_or(true);
         if need_alloc {
+            // SAFETY: Allocates uninitialized device buffer immediately overwritten before read on the active CUDA stream.
             self.m_buf = Some(unsafe { dev.alloc::<bf16>(elems)? });
         }
         Ok(self.m_buf.as_mut().unwrap())
@@ -59,6 +61,7 @@ impl SeedVR2CudaWorkspace {
     fn ensure_col<'a>(&'a mut self, dev: &CudaDevice, elems: usize) -> CandleResult<&'a mut CudaSlice<bf16>> {
         let need_alloc = self.col_buf.as_ref().map(|b| b.len() < elems).unwrap_or(true);
         if need_alloc {
+            // SAFETY: Allocates uninitialized device buffer immediately overwritten before read on the active CUDA stream.
             self.col_buf = Some(unsafe { dev.alloc::<bf16>(elems)? });
         }
         Ok(self.col_buf.as_mut().unwrap())
@@ -159,6 +162,7 @@ pub fn ncthw_to_nthwc(x: &Tensor) -> CandleResult<Tensor> {
     let elem_count = b * c * t * h * w;
     let (storage, layout) = x.storage_and_layout();
     let (src_v, dev) = as_bf16_view(&storage, layout.start_offset(), elem_count)?;
+    // SAFETY: Buffer sized for exact element count and written completely by the launched kernel below.
     let out = unsafe { dev.alloc::<bf16>(elem_count)? };
     let func = dev.get_or_load_custom_func("ncthw_to_nthwc_bf16", MODULE_NAME, SEEDVR2_VAE_PTX)?;
     let grid_x = ((elem_count + 255) / 256).min(65535) as u32;
@@ -176,6 +180,7 @@ pub fn ncthw_to_nthwc(x: &Tensor) -> CandleResult<Tensor> {
     builder.arg(&ti);
     builder.arg(&hi);
     builder.arg(&wi);
+    // SAFETY: All device pointers belong to `dev` with matching element bounds and scalar grid dimensions.
     unsafe { builder.launch(cfg) }.w()?;
     Ok(wrap_bf16_tensor(out, dev, (b, t, h, w, c)))
 }
@@ -186,6 +191,7 @@ pub fn nthwc_to_ncthw(x: &Tensor) -> CandleResult<Tensor> {
     let elem_count = b * t * h * w * c;
     let (storage, layout) = x.storage_and_layout();
     let (src_v, dev) = as_bf16_view(&storage, layout.start_offset(), elem_count)?;
+    // SAFETY: Buffer sized for exact element count and written completely by the launched kernel below.
     let out = unsafe { dev.alloc::<bf16>(elem_count)? };
     let func = dev.get_or_load_custom_func("nthwc_to_ncthw_bf16", MODULE_NAME, SEEDVR2_VAE_PTX)?;
     let grid_x = ((elem_count + 255) / 256).min(65535) as u32;
@@ -203,6 +209,7 @@ pub fn nthwc_to_ncthw(x: &Tensor) -> CandleResult<Tensor> {
     builder.arg(&ti);
     builder.arg(&hi);
     builder.arg(&wi);
+    // SAFETY: All device pointers belong to `dev` with matching element bounds and scalar grid dimensions.
     unsafe { builder.launch(cfg) }.w()?;
     Ok(wrap_bf16_tensor(out, dev, (b, c, t, h, w)))
 }
@@ -239,6 +246,7 @@ pub fn group_norm_silu_nthwc(
     let (w_v, _) = as_bf16_view(&w_st, w_l.start_offset(), c)?;
     let (b_v, _) = as_bf16_view(&b_st, b_l.start_offset(), c)?;
 
+    // SAFETY: Buffer sized for `total_elems` and overwritten by `gn_nthwc_apply_g32_bf16`.
     let out = unsafe { dev.alloc::<bf16>(total_elems)? };
     let stats_fn =
         dev.get_or_load_custom_func("gn_nthwc_stats_g32_bf16", MODULE_NAME, SEEDVR2_VAE_PTX)?;
@@ -273,6 +281,7 @@ pub fn group_norm_silu_nthwc(
         b1.arg(&ti);
         b1.arg(&hwi);
         b1.arg(&ci);
+        // SAFETY: Validated device views & stats workspace on active CUDA stream.
         unsafe { b1.launch(cfg_stats) }.w()?;
 
         let cfg_apply = LaunchConfig {
@@ -291,6 +300,7 @@ pub fn group_norm_silu_nthwc(
         b2.arg(&ci);
         b2.arg(&eps);
         b2.arg(&silu_flag);
+        // SAFETY: Validated device views & output slice on active CUDA stream.
         unsafe { b2.launch(cfg_apply) }.w()?;
     }
 
@@ -318,6 +328,7 @@ pub fn wino_pretransform_filters(weight: &Tensor) -> CandleResult<(Tensor, Optio
     let (w_v, dev) = as_bf16_view(&w_st, w_l.start_offset(), w_elems)?;
 
     let u3d_elems = 16 * kt * c_in * c_out;
+    // SAFETY: Buffer sized for Winograd filter domain elements and fully written by `wino_filter_3d_bf16`.
     let u_3d = unsafe { dev.alloc::<bf16>(u3d_elems)? };
     let fn_3d = dev.get_or_load_custom_func("wino_filter_3d_bf16", MODULE_NAME, SEEDVR2_VAE_PTX)?;
     let tot_3d = (c_out * c_in * kt) as u32;
@@ -333,11 +344,13 @@ pub fn wino_pretransform_filters(weight: &Tensor) -> CandleResult<(Tensor, Optio
     b1.arg(&co_i);
     b1.arg(&ci_i);
     b1.arg(&kt_i);
+    // SAFETY: Device buffers match `c_out * c_in * kt` and Winograd output dimensions.
     unsafe { b1.launch(cfg_3d) }.w()?;
     let u_3d_tensor = wrap_bf16_tensor(u_3d, dev, (16, kt * c_in, c_out));
 
     let u_sum_tensor = if kt > 1 {
         let usum_elems = 16 * c_in * c_out;
+        // SAFETY: Buffer sized for Winograd frame-0 sum filter and fully written by `wino_filter_sum_bf16`.
         let u_sum = unsafe { dev.alloc::<bf16>(usum_elems)? };
         let fn_sum =
             dev.get_or_load_custom_func("wino_filter_sum_bf16", MODULE_NAME, SEEDVR2_VAE_PTX)?;
@@ -353,6 +366,7 @@ pub fn wino_pretransform_filters(weight: &Tensor) -> CandleResult<(Tensor, Optio
         b2.arg(&co_i);
         b2.arg(&ci_i);
         b2.arg(&kt_i);
+        // SAFETY: Device buffers match `c_out * c_in` and `u_sum` dimensions.
         unsafe { b2.launch(cfg_sum) }.w()?;
         Some(wrap_bf16_tensor(u_sum, dev, (16, c_in, c_out)))
     } else {
@@ -495,6 +509,7 @@ pub fn wino_causal_conv3d_nthwc(
                     b_in.arg(&tile_start_i);
                     b_in.arg(&strip_tiles_i);
                     b_in.arg(&w_tiles_i);
+                    // SAFETY: Workspace buffers `v_buf` and `x_b` are bounds-checked for `strip_tiles * k_dim`.
                     unsafe { b_in.launch(cfg_in) }.w()?;
                 }
 
@@ -503,6 +518,7 @@ pub fn wino_causal_conv3d_nthwc(
                     let (v_ptr, _gv) = v_buf.device_ptr(&stream);
                     let (u_ptr, _gu) = u_active.device_ptr(&stream);
                     let (m_ptr, _gm) = m_buf.device_ptr_mut(&stream);
+                    // SAFETY: `v_ptr`, `u_ptr`, `m_ptr` stay pinned by sync guards on `stream` for the 16-batched GEMM.
                     unsafe {
                         cublas_bf16_strided_batched_gemm(
                             dev,
@@ -541,6 +557,7 @@ pub fn wino_causal_conv3d_nthwc(
                     b_out.arg(&tile_start_i);
                     b_out.arg(&strip_tiles_i);
                     b_out.arg(&w_tiles_i);
+                    // SAFETY: `m_buf`, `b_v`, `r_b`, and `y_b` satisfy tile strip dimensions on `dev`.
                     unsafe { b_out.launch(cfg_out) }.w()?;
                 }
 
@@ -587,12 +604,14 @@ pub fn pointwise_1x1x1_nthwc(
     let (x_v, dev) = as_bf16_view(&x_st, x_l.start_offset(), total_pixels * c_in)?;
     let (w_v, _) = as_bf16_view(&w_st, w_l.start_offset(), c_in * c_out)?;
 
+    // SAFETY: Buffer sized for exact `total_pixels * c_out` elements written by cuBLAS GEMM below.
     let mut out = unsafe { dev.alloc::<bf16>(total_pixels * c_out)? };
     let stream = dev.cuda_stream();
     {
         let (x_ptr, _gx) = x_v.device_ptr(&stream);
         let (w_ptr, _gw) = w_v.device_ptr(&stream);
         let (o_ptr, _go) = out.device_ptr_mut(&stream);
+        // SAFETY: Device pointers are guarded on `stream` and sized for `(total_pixels, c_in) x (c_in, c_out)`.
         unsafe {
             cublas_bf16_strided_batched_gemm(
                 dev,
@@ -648,6 +667,7 @@ pub fn pointwise_1x1x1_nthwc(
         bld.arg(&out);
         bld.arg(&tot_pix_u64);
         bld.arg(&co_i);
+        // SAFETY: Output view and bias/residual tensors match `total_pixels * c_out`.
         unsafe { bld.launch(cfg) }.w()?;
     }
 
@@ -739,6 +759,7 @@ pub fn im2col_causal_conv3d_nthwc(
         None => None,
     };
 
+    // SAFETY: Caller verified `b * y_batch_elems` matches output shape on `dev`; kernel writes all elements before returning.
     let mut out = unsafe { dev.alloc::<bf16>(b * y_batch_elems)? };
     let im2col_fn =
         dev.get_or_load_custom_func("im2col_causal3d_nthwc_bf16", MODULE_NAME, SEEDVR2_VAE_PTX)?;
@@ -802,6 +823,7 @@ pub fn im2col_causal_conv3d_nthwc(
                     bld.arg(&ho_start_i);
                     bld.arg(&sh_cur_i);
                     bld.arg(&w_out_i);
+                    // SAFETY: `col_buf` holds `strip_pix * k_dim` elements and `x_b` holds input frame strip.
                     unsafe { bld.launch(cfg) }.w()?;
                 }
 
@@ -811,6 +833,7 @@ pub fn im2col_causal_conv3d_nthwc(
                     let (col_ptr, _gc) = col_buf.device_ptr(&stream);
                     let (w_ptr, _gw) = w_active.device_ptr(&stream);
                     let (y_ptr, _gy) = y_strip.device_ptr_mut(&stream);
+                    // SAFETY: Pointers remain valid across the cuBLAS call and match `strip_pix x k_dim x c_out`.
                     unsafe {
                         cublas_bf16_strided_batched_gemm(
                             dev,
@@ -863,6 +886,7 @@ pub fn im2col_causal_conv3d_nthwc(
     bld.arg(&out);
     bld.arg(&tot_pix_u64);
     bld.arg(&co_i);
+    // SAFETY: `out_view` and bias/residual views share identical element count.
     unsafe { bld.launch(cfg_b) }.w()?;
 
     Ok(wrap_bf16_tensor(out, dev, (b, t_out, h_out, w_out, c_out)))
@@ -911,6 +935,7 @@ pub fn pixel_shuffle_3d_nthwc(
     let (b_st, b_l) = bias.storage_and_layout();
     let (x_v, dev) = as_bf16_view(&x_st, x_l.start_offset(), b * in_batch_elems)?;
     let (b_v, _) = as_bf16_view(&b_st, b_l.start_offset(), c_in)?;
+    // SAFETY: Allocates exact `b * out_batch_elems` elements overwritten by pixel_shuffle kernel.
     let out = unsafe { dev.alloc::<bf16>(b * out_batch_elems)? };
     let func =
         dev.get_or_load_custom_func("pixel_shuffle_3d_nthwc_bf16", MODULE_NAME, SEEDVR2_VAE_PTX)?;
@@ -948,6 +973,7 @@ pub fn pixel_shuffle_3d_nthwc(
         bld.arg(&co_i);
         bld.arg(&temp_i);
         bld.arg(&rem_i);
+        // SAFETY: Input/output views match batch slices `in_batch_elems` / `out_batch_elems`.
         unsafe { bld.launch(cfg) }.w()?;
     }
 

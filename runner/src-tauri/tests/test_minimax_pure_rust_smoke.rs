@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use candle_core::Device;
 use rti_runner::inference::minimax_pipeline::generate_minimax_h3_video;
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_minimax_pure_rust_smoke_pipeline() {
     let device = Device::new_cuda(0).expect("NVIDIA CUDA device required for RTX 5090 inference");

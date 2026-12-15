@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use candle_core::{DType, Device};
 use rti_runner::inference::minimax_qwen::encode_prompt_qwen3vl;
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_qwen3vl_prompt_encoding_cuda() {
     let device = Device::new_cuda(0).expect("NVIDIA CUDA device required for RTX 5090 inference");

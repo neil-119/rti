@@ -81,4 +81,12 @@ export class RunnerHubDO {
       // ignore
     }
   }
+
+  webSocketError(ws: WebSocket, _error: unknown): void {
+    try {
+      ws.close(1011, 'websocket error');
+    } catch {
+      // ignore
+    }
+  }
 }

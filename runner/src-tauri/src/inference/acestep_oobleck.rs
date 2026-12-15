@@ -616,6 +616,9 @@ impl AutoencoderOobleck {
         device: &Device,
         dtype: DType,
     ) -> CandleResult<Self> {
+        crate::model_store::ModelStore::validate_safetensors_extension(path)
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        // SAFETY: Validated read-only `.safetensors` file mmap'd for immutable tensor reads.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[path], dtype, device)? };
         Self::load(config, vb)
     }

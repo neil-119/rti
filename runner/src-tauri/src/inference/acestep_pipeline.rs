@@ -106,13 +106,10 @@ fn first_existing(base_dirs: &[PathBuf], rel_candidates: &[&str]) -> Option<Path
 /// Resolves ACE-Step 1.5 `.safetensors` + `.json` assets across manifest directory and standard model roots.
 pub fn resolve_acestep_assets(manifest: &ModelManifest) -> Result<AceStepAssetPaths, InferenceError> {
     let mut roots = vec![manifest.directory.clone()];
-    let default_root = ModelStore::default_dir().join(ACESTEP_MODEL_ID);
-    if !roots.contains(&default_root) {
-        roots.push(default_root);
-    }
-    let repo_root = PathBuf::from(r"c:\repos\rti\models").join(ACESTEP_MODEL_ID);
-    if !roots.contains(&repo_root) {
-        roots.push(repo_root);
+    for cand in ModelStore::resolve_model_dir_candidates(ACESTEP_MODEL_ID) {
+        if !roots.contains(&cand) {
+            roots.push(cand);
+        }
     }
     resolve_acestep_assets_in_roots(&roots)
 }
@@ -293,12 +290,7 @@ fn slice_or_tile_silence_latent(silence_base: &Tensor, num_frames: usize) -> Res
 /// Decodes an optional reference audio file (WAV/MP3/FLAC/etc.) into `[1, 2, S]` 48 kHz stereo F32 tensor
 /// via FFmpeg piped f32le stdout (max 30 seconds for timbre extraction).
 fn load_reference_audio_48khz_stereo(path: &Path, device: &Device) -> Option<Tensor> {
-    let ffmpeg_bin = if Path::new(r"C:\bin\ffmpeg.exe").exists() {
-        r"C:\bin\ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    let output = std::process::Command::new(ffmpeg_bin)
+    let output = super::ffmpeg::ffmpeg_command()
         .args([
             "-nostdin",
             "-v",
@@ -538,6 +530,7 @@ impl AceStepPipeline {
                 None => true,
             };
             if needs_reload {
+                super::vram_manager::vram_manager().prepare_for("acestep");
                 *guard = Some(load_models(&assets, &self.device, opt_profile.use_flash_attn)?);
             } else {
                 println!("[ACE-Step 1.5] Reusing warm resident GPU models (zero load latency).");

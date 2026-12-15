@@ -1,39 +1,24 @@
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 use candle_core::Device;
-use rti_runner::inference::ming_tts::{
-    convert_campplus_onnx_to_safetensors, create_test_safetensors, Ming3TtsConfig, Ming3TtsPipeline,
-};
+use common::create_test_safetensors;
+use rti_runner::inference::ffmpeg::resolve_ffprobe_bin;
+use rti_runner::inference::ming_tts::{Ming3TtsConfig, Ming3TtsPipeline};
 use rti_runner::inference::{AudioGenerationRequest, InferenceError};
 use rti_runner::model_store::ModelManifest;
 
 #[test]
 fn test_ming_tts_speech_synthesis_44khz() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let out_dir = repo_root.join("sample_output");
-    std::fs::create_dir_all(&out_dir).expect("Create sample_output dir");
+    let out_dir = std::env::temp_dir().join(format!("ming_tts_out_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&out_dir).expect("Create temp output dir");
 
     let prompt = "Hello from RTI Studio! [laughter] This is pure Rust and Candle at 44.1 kilohertz.".to_string();
 
     println!("\n=======================================================");
     println!(">>> Testing Ming 3.0 TTS 0.5B: Speech Synthesis @ 44.1 kHz");
     println!("=======================================================");
-
-    // 0. If temporary scratch campplus.onnx is present via RTI_TEST_CAMPPLUS_ONNX, convert it in pure Rust
-    let scratch_onnx = std::env::var("RTI_TEST_CAMPPLUS_ONNX").ok().map(PathBuf::from);
-    let prod_dir = repo_root.join("models/ming-3.0-tts-0.5b");
-    let campplus_st = prod_dir.join("campplus.safetensors");
-    if let Some(scratch_onnx) = scratch_onnx.filter(|p| p.exists()) {
-        let count = convert_campplus_onnx_to_safetensors(&scratch_onnx, &campplus_st)
-            .expect("Pure-Rust ONNX -> SafeTensors conversion of campplus");
-        println!(
-            "  [CAM++ SafeTensors Converter] Converted {} tensors -> {}",
-            count,
-            campplus_st.display()
-        );
-        assert!(count >= 617, "CAM++ must contain all 617+ F32 tensors");
-        let _ = std::fs::remove_file(&scratch_onnx);
-    }
 
     // 1. Unit/synthetic weight tests strictly write fixtures into temp_dir()
     let test_dir = std::env::temp_dir().join(format!("ming_tts_test_{}", uuid::Uuid::new_v4()));
@@ -103,9 +88,13 @@ fn test_ming_tts_speech_synthesis_44khz() {
 
     let _ = std::fs::remove_dir_all(&test_dir);
 
-    // 4. Load real `inclusionAI/Ming-3.0-tts-0.5B` checkpoint if present, else use test fixture
+    // 4. Keep default test fast & self-contained using the synthetic fixture unless RTI_RUN_REAL_MING_TEST=1
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let prod_dir = repo_root.join("models/ming-3.0-tts-0.5b");
+    let campplus_st = prod_dir.join("campplus.safetensors");
     let prod_model_path = prod_dir.join("model.safetensors");
-    let active_pipe = if prod_model_path.exists() {
+    let use_real = std::env::var("RTI_RUN_REAL_MING_TEST").ok().as_deref() == Some("1");
+    let active_pipe = if use_real && prod_model_path.exists() {
         println!("  [Ming 3.0 TTS] Loading real inclusionAI/Ming-3.0-tts-0.5B weights from {}", prod_model_path.display());
         rti_runner::model_store::ModelStore::validate_safetensors_binary_header(&prod_model_path)
             .expect("validate production model.safetensors header");
@@ -226,13 +215,9 @@ fn test_ming_tts_speech_synthesis_44khz() {
     assert_eq!(bits, 16, "16-bit PCM");
 
     // 7. Verify with ffprobe if present
-    let ffprobe_bin = if std::path::Path::new(r"C:\bin\ffprobe.exe").exists() {
-        r"C:\bin\ffprobe.exe"
-    } else {
-        "ffprobe"
-    };
+    let ffprobe_bin = resolve_ffprobe_bin();
 
-    if let Ok(output) = Command::new(ffprobe_bin)
+    if let Ok(output) = Command::new(&ffprobe_bin)
         .args([
             "-v", "error",
             "-show_entries", "stream=codec_name,sample_rate,channels",
@@ -254,7 +239,7 @@ fn test_ming_tts_speech_synthesis_44khz() {
     println!("  [Ming 3.0 TTS Weather Prompt] Audio generated: {}", canonical_user_file.display());
     println!("  [Ming 3.0 TTS Weather Prompt] Size: {} bytes ({:.2}s @ 44.1 kHz)", user_wav_bytes.len(), res_user.duration_seconds);
 
-    if let Ok(output) = Command::new(ffprobe_bin)
+    if let Ok(output) = Command::new(&ffprobe_bin)
         .args([
             "-v", "error",
             "-show_entries", "stream=codec_name,sample_rate,channels",

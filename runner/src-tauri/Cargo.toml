@@ -24,12 +24,13 @@ tauri-build = "2"
 
 [dependencies]
 async-trait = "0.1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [], optional = true }
 thiserror = "1"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
 url = "2"
 webrtc = "0.11"
 sha2 = "0.10"
@@ -47,6 +48,9 @@ tokenizers = { version = "0.22", default-features = false, features = ["fancy-re
 safetensors = "0.8"
 memmap2 = "0.9"
 half = "2.7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

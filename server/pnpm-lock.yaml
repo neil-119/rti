@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@rti/protocol':
+        specifier: file:../packages/protocol
+        version: file:../packages/protocol
       express:
         specifier: ^4.21.2
         version: 4.22.3
@@ -29,6 +32,9 @@ importers:
         version: 5.9.3
 
 packages:
+
+  '@rti/protocol@file:../packages/protocol':
+    resolution: {directory: ../packages/protocol, type: directory}
 
   '@types/body-parser@1.19.6':
     resolution: {integrity: sha512-HLFeCYgz89uk22N5Qg3dvGvsv46B8GLvKKo1zKG4NybA8U2DiEO3w9lqGg29t/tfLRJpJ6iQxnVw4OnB7MoM9g==}
@@ -354,6 +360,8 @@ packages:
         optional: true
 
 snapshots:
+
+  '@rti/protocol@file:../packages/protocol': {}
 
   '@types/body-parser@1.19.6':
     dependencies:

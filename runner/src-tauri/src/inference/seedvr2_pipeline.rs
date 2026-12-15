@@ -11,7 +11,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -445,12 +445,13 @@ impl SeedVR2Pipeline {
 
     fn resolve_weight_path(filename: &str) -> Result<PathBuf, InferenceError> {
         let store_dir = ModelStore::default_dir();
-        let candidates = [
-            store_dir.join("seedvr2").join(filename),
-            store_dir.join(filename),
-            PathBuf::from("models").join("seedvr2").join(filename),
-            PathBuf::from(r"c:\repos\rti\models\seedvr2").join(filename),
-        ];
+        let mut candidates = vec![store_dir.join("seedvr2").join(filename), store_dir.join(filename)];
+        for dir in ModelStore::resolve_model_dir_candidates("seedvr2") {
+            let p = dir.join(filename);
+            if !candidates.contains(&p) {
+                candidates.push(p);
+            }
+        }
         for cand in &candidates {
             if cand.exists() {
                 enforce_safetensors_path(cand)?;
@@ -485,8 +486,7 @@ impl SeedVR2Pipeline {
         let vae_path = Self::resolve_weight_path(&self.config.vae_filename)?;
 
         // Free competing resident pipelines before loading SeedVR2 onto CUDA
-        crate::inference::acestep_pipeline::clear_resident_acestep_cache();
-        crate::inference::sensenova_pipeline::clear_resident_sensenova_cache();
+        super::vram_manager::vram_manager().prepare_for("seedvr2");
 
         on_progress(0.08, "Loading SeedVR2 NaDiT & 3D Causal EMA VAE onto GPU");
         let mut cache_guard = resident_cache()
@@ -853,7 +853,7 @@ fn feather_weight(pos: usize, len: usize, has_prev: bool, has_next: bool, overla
 // ---------------------------------------------------------------------------
 
 fn probe_media_dimensions(path: &Path) -> Result<(usize, usize, f64), InferenceError> {
-    let probe = Command::new("ffprobe")
+    let probe = super::ffmpeg::ffprobe_command()
         .args([
             "-v",
             "error",
@@ -911,7 +911,7 @@ fn decode_and_resize_media_rgb24(
     } else {
         format!("scale={}:{}:flags=bicubic,setsar=1", tgt_w, tgt_h)
     };
-    let mut child = Command::new("ffmpeg")
+    let mut child = super::ffmpeg::ffmpeg_command()
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
         .args([
@@ -949,7 +949,7 @@ fn decode_and_resize_media_rgb24(
 }
 
 fn encode_image_rgb24(output_path: &Path, w: usize, h: usize, frame: &[u8]) -> Result<(), InferenceError> {
-    let mut child = Command::new("ffmpeg")
+    let mut child = super::ffmpeg::ffmpeg_command()
         .args([
             "-hide_banner",
             "-loglevel",
@@ -991,7 +991,7 @@ fn encode_video_rgb24(
     fps: f64,
     frames: &[Vec<u8>],
 ) -> Result<(), InferenceError> {
-    let mut child = Command::new("ffmpeg")
+    let mut child = super::ffmpeg::ffmpeg_command()
         .args([
             "-hide_banner",
             "-loglevel",

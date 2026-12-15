@@ -3,6 +3,7 @@
 use std::path::Path;
 use rti_runner::inference::minimax_pipeline::generate_minimax_h3_video_duration;
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_minimax_h3_chained_multi_chunk_generation() {
     let models_dir = Path::new("c:/repos/rti/models/minimax-h3");

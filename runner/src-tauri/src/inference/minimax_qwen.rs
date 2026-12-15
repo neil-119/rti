@@ -813,11 +813,14 @@ mod tests {
 
     #[test]
     fn test_minimax_tokenizer_registers_dialogue_tokens() {
-        let tok_dir = Path::new(r"C:\repos\rti\models\minimax-h3\tokenizer");
-        if !tok_dir.exists() {
+        let Some(tok_dir) = crate::model_store::ModelStore::resolve_model_dir_candidates("minimax-h3")
+            .into_iter()
+            .map(|d| d.join("tokenizer"))
+            .find(|p| p.exists())
+        else {
             return;
-        }
-        let tok = load_minimax_tokenizer(tok_dir).unwrap();
+        };
+        let tok = load_minimax_tokenizer(&tok_dir).unwrap();
         assert_eq!(tok.token_to_id("<d>"), Some(151669));
         assert_eq!(tok.token_to_id("</d>"), Some(151670));
         assert_eq!(tok.token_to_id("<|cutoff|>"), Some(151671));

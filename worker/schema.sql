@@ -47,6 +47,30 @@ CREATE TABLE IF NOT EXISTS jobs (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_poll ON jobs(tenant_id, status, runner_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_jobs_take_id ON jobs(take_id);
+
+CREATE TABLE IF NOT EXISTS outbound_messages (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  runner_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  acked INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbound_runner_acked ON outbound_messages(tenant_id, runner_id, acked, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS runner_messages (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  runner_id TEXT NOT NULL,
+  client_message_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL,
+  UNIQUE(runner_id, client_message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_runner_messages_tenant ON runner_messages(tenant_id, runner_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS profiles (
   id TEXT PRIMARY KEY,

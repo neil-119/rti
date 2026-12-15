@@ -158,19 +158,20 @@ pub fn apply_3d_rope(
 
 pub struct WanDiT {
     config: WanDiTConfig,
-    weights_path: std::path::PathBuf,
+    weights: SafeTensorsFile,
     device: Device,
     dtype: DType,
 }
 
 impl WanDiT {
-    pub fn new<P: AsRef<Path>>(path: P, device: &Device, dtype: DType) -> Self {
-        Self {
+    pub fn new<P: AsRef<Path>>(path: P, device: &Device, dtype: DType) -> CandleResult<Self> {
+        let weights = SafeTensorsFile::open(path)?;
+        Ok(Self {
             config: WanDiTConfig::default(),
-            weights_path: path.as_ref().to_path_buf(),
+            weights,
             device: device.clone(),
             dtype,
-        }
+        })
     }
 
     /// Executes single flow-matching denoising step $v_\theta(x_t, t, c)$
@@ -185,7 +186,7 @@ impl WanDiT {
         let grid_w = grid_w_raw / 2;
         let num_tokens = grid_t * grid_h * grid_w;
 
-        let sf = SafeTensorsFile::open(&self.weights_path)?;
+        let sf = &self.weights;
 
         // 1. Patchify latents [1, 16, T, H, W] -> [1, num_tokens, 64]
         // Patch size = 1x2x2
@@ -373,5 +374,26 @@ impl WanDiT {
             .reshape((1, 16, grid_t, grid_h_raw, grid_w_raw))?;
 
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wan_dit_rejects_non_safetensors_and_corrupt_files() {
+        assert!(WanDiT::new("bad_weights.ckpt", &Device::Cpu, DType::F32).is_err());
+        let bad_st = std::env::temp_dir().join(format!("wan_dit_corrupt_{}.safetensors", uuid::Uuid::new_v4()));
+        std::fs::write(&bad_st, b"NOT_A_SAFETENSORS_HEADER").unwrap();
+        assert!(WanDiT::new(&bad_st, &Device::Cpu, DType::F32).is_err());
+        let _ = std::fs::remove_file(&bad_st);
+    }
+
+    #[test]
+    fn test_apply_3d_rope_preserves_shape() {
+        let q = Tensor::zeros((1, 12, 8, 128), DType::F32, &Device::Cpu).unwrap();
+        let rot = apply_3d_rope(&q, 2, 2, 2, &Device::Cpu).unwrap();
+        assert_eq!(rot.dims4().unwrap(), (1, 12, 8, 128));
     }
 }

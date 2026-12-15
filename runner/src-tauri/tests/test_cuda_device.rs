@@ -1,5 +1,6 @@
 use candle_core::{Device, Result, Tensor};
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_cuda_device_allocation() -> Result<()> {
     #[cfg(feature = "cuda")]

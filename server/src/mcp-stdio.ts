@@ -23,7 +23,11 @@ rl.on('line', async (line) => {
   if (!trimmed) return;
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    const response = await handleMcpJsonRpc(db, baseUrl, parsed);
+    const response = await handleMcpJsonRpc(db, baseUrl, parsed, {
+      uid: 'local-user',
+      tenantId: process.env.RTI_TENANT_ID || 'default-tenant',
+      isTestAuth: true
+    });
     process.stdout.write(JSON.stringify(response) + '\n');
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

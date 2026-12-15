@@ -1,0 +1,811 @@
+[
+  {
+    "id": "minimax-h3-pi-2step-dwd",
+    "name": "Lakonik pi-H3 2-Step DWD",
+    "modality": "Video",
+    "author": "Lakonik / MiniMax",
+    "description": "Fast draft/previs video+audio engine. 2-step pi-Flow v2 + DWD adapter with an 8-layer pixel decoder head — 10x faster than vanilla 20-step MiniMax-H3 and skips Video VAE decoding on T2VA. Shares base and companion weights with vanilla MiniMax-H3 on disk.",
+    "is_preferred": true,
+    "quants": [
+      {
+        "quant_id": "pi_h3_2step_dwd_int8_convrot",
+        "filename": "pi_h3_2step_dwd_adapter_int8_convrot.safetensors",
+        "huggingface_repo": "Lakonik/pi-H3",
+        "huggingface_path": "pi_h3_2step_dwd_adapter_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_2step_dwd_adapter_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot 2-Step DWD Adapter + 8-Layer Pixel Head",
+        "size_gb": 2.09,
+        "min_vram_gb": 24.0,
+        "recommended_for": "preferred",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "fl2va_pruned_int8_convrot",
+        "filename": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Base DiT (Shared with MiniMax-H3)",
+        "size_gb": 19.53,
+        "min_vram_gb": 24.0,
+        "recommended_for": "required_base",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "qwen3vl_32b_minimax_h3_int8_convrot",
+        "filename": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Text/Vision Encoder (Qwen3-VL 32B)",
+        "size_gb": 25.28,
+        "min_vram_gb": 16.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "minimax_h3_audio_vae_fp32",
+        "filename": "minimax_h3_audio_vae_fp32.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "vae/minimax_h3_audio_vae_fp32.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
+        "precision": "FP32 Stereo Audio VAE (32 kHz)",
+        "size_gb": 0.56,
+        "min_vram_gb": 2.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "minimax_h3_video_vae_int8_convrot",
+        "filename": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Video VAE (Optional — FL2VA Image Conditioning Only)",
+        "size_gb": 2.62,
+        "min_vram_gb": 4.0,
+        "always_compatible": true,
+        "recommended_for": "optional_companion",
+        "storage_check_ids": ["minimax-h3"]
+      }
+    ]
+  },
+  {
+    "id": "minimax-h3-pi-4step-dwd",
+    "name": "Lakonik pi-H3 4-Step DWD (High Fidelity)",
+    "modality": "Video",
+    "author": "Lakonik / MiniMax",
+    "description": "Highest-fidelity few-step video+audio engine. 4-step pi-Flow v2 + DWD adapter with an 8-layer windowed-transformer pixel head — sharper textures, stronger prompt/motion coherence, and cleaner audio than 2-step while skipping the 36-layer Video VAE. Shares base and companion weights with MiniMax-H3 on disk.",
+    "is_preferred": true,
+    "quants": [
+      {
+        "quant_id": "pi_h3_4step_dwd_int8_convrot",
+        "filename": "pi_h3_4step_dwd_adapter_int8_convrot.safetensors",
+        "huggingface_repo": "Lakonik/pi-H3",
+        "huggingface_path": "pi_h3_4step_dwd_adapter_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_4step_dwd_adapter_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot 4-Step DWD Adapter + 8-Layer Pixel Head",
+        "size_gb": 2.09,
+        "min_vram_gb": 24.0,
+        "recommended_for": "quality",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "fl2va_pruned_int8_convrot",
+        "filename": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Base DiT (Shared with MiniMax-H3)",
+        "size_gb": 19.53,
+        "min_vram_gb": 24.0,
+        "recommended_for": "required_base",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "qwen3vl_32b_minimax_h3_int8_convrot",
+        "filename": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Text/Vision Encoder (Qwen3-VL 32B)",
+        "size_gb": 25.28,
+        "min_vram_gb": 16.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "minimax_h3_audio_vae_fp32",
+        "filename": "minimax_h3_audio_vae_fp32.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "vae/minimax_h3_audio_vae_fp32.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
+        "precision": "FP32 Stereo Audio VAE (32 kHz)",
+        "size_gb": 0.56,
+        "min_vram_gb": 2.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "minimax_h3_video_vae_int8_convrot",
+        "filename": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Video VAE (Optional — FL2VA Image Conditioning Only)",
+        "size_gb": 2.62,
+        "min_vram_gb": 4.0,
+        "always_compatible": true,
+        "recommended_for": "optional_companion",
+        "storage_check_ids": ["minimax-h3"]
+      }
+    ]
+  },
+  {
+    "id": "ace-music-v1-flash",
+    "name": "ACE Music V1 Flash",
+    "modality": "Audio & Music",
+    "author": "ACE Music (acemusic.ai)",
+    "description": "Pure-Rust Candle Looped Qwen3.5-2B LM + Bidirectional FlowText2Music DiT (16-NFE AB3) + EAR_VAE2 SpecDecoder (48 kHz stereo, streaming up to 10 min). Strictly .safetensors-only.",
+    "is_preferred": true,
+    "quants": [
+      {
+        "quant_id": "acemusic_v1_flash_bf16",
+        "filename": "dit/weights.safetensors",
+        "huggingface_repo": "ACE-Music/ACE-Music-V1-Flash",
+        "huggingface_path": "dit/weights.safetensors",
+        "download_url": "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/resolve/main/dit/weights.safetensors",
+        "precision": "BF16 Bidirectional FlowText2Music DiT + Dual Qwen3.5-0.6B Encoders",
+        "size_gb": 5.88,
+        "min_vram_gb": 12.0,
+        "min_ram_gb": 16.0,
+        "recommended_for": "preferred"
+      },
+      {
+        "quant_id": "acemusic_v1_flash_lm_bf16",
+        "filename": "lm/model.safetensors",
+        "huggingface_repo": "ACE-Music/ACE-Music-V1-Flash",
+        "huggingface_path": "lm/model.safetensors",
+        "download_url": "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/resolve/main/lm/model.safetensors",
+        "precision": "BF16 Looped Qwen3.5-2B Music Token LM",
+        "size_gb": 3.90,
+        "min_vram_gb": 12.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      },
+      {
+        "quant_id": "acemusic_v1_flash_decoder_f32",
+        "filename": "decoder/weights.safetensors",
+        "huggingface_repo": "ACE-Music/ACE-Music-V1-Flash",
+        "huggingface_path": "decoder/weights.safetensors",
+        "download_url": "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/resolve/main/decoder/weights.safetensors",
+        "precision": "F32 EAR_VAE2 SpecDecoder + 4096-pt iSTFT (48 kHz Stereo)",
+        "size_gb": 0.72,
+        "min_vram_gb": 8.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      }
+    ]
+  },
+  {
+    "id": "ming-3.0-tts-0.5b",
+    "name": "Ming 3.0 TTS 0.5B",
+    "modality": "Text-to-Speech",
+    "author": "inclusionAI / HuggingFace",
+    "description": "Zero-shot multilingual TTS with paralinguistic tag control ([laughter], [sigh], [breath]), reference voice cloning (campplus.safetensors + AudioVAE), and natural-language voice design.",
+    "is_preferred": true,
+    "quants": [
+      {
+        "quant_id": "ming_3_0_tts_0_5b_bf16",
+        "filename": "model.safetensors",
+        "huggingface_repo": "inclusionAI/Ming-3.0-tts-0.5B",
+        "huggingface_path": "model.safetensors",
+        "download_url": "https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5B/resolve/main/model.safetensors",
+        "precision": "BF16 (44.1 kHz Speech)",
+        "size_gb": 2.96,
+        "min_vram_gb": 4.0,
+        "always_compatible": true,
+        "recommended_for": "preferred"
+      },
+      {
+        "quant_id": "ming_3_0_tts_campplus_safetensors",
+        "filename": "campplus.safetensors",
+        "huggingface_repo": "spaces/neilrao42/rti-models",
+        "huggingface_path": "ming-3.0-tts-0.5b/campplus.safetensors",
+        "download_url": "https://huggingface.co/spaces/neilrao42/rti-models/resolve/main/ming-3.0-tts-0.5b/campplus.safetensors",
+        "precision": "FP32 CAM++ Speaker Embedding (Converted SafeTensors)",
+        "size_gb": 0.03,
+        "min_vram_gb": 1.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      }
+    ]
+  },
+  {
+    "id": "seedvr2",
+    "name": "SeedVR2 Video & Image Super-Resolution (Video)",
+    "modality": "Video",
+    "author": "ByteDance-Seed / Comfy-Org",
+    "description": "Pure-Rust Candle 1-step diffusion video & image super-resolution and restoration (3B & 7B/7B-sharp NaDiT + 3D Causal EMA VAE + Wavelet/AdaIN color fix). Zero Python, strictly .safetensors-only.",
+    "is_preferred": false,
+    "quants": [
+      {
+        "quant_id": "seedvr2_3b_int8_convrot",
+        "filename": "seedvr2_3b_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/SeedVR2",
+        "huggingface_path": "diffusion_models/seedvr2_3b_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/diffusion_models/seedvr2_3b_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot 3B NaDiT (Fast 1-Step Video/Image Upscaler)",
+        "size_gb": 3.46,
+        "min_vram_gb": 8.0,
+        "min_ram_gb": 16.0,
+        "recommended_for": "upscale"
+      },
+      {
+        "quant_id": "seedvr2_3b_fp8_e4m3fn",
+        "filename": "seedvr2_3b_fp8_e4m3fn.safetensors",
+        "huggingface_repo": "Comfy-Org/SeedVR2",
+        "huggingface_path": "diffusion_models/seedvr2_3b_fp8_e4m3fn.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/diffusion_models/seedvr2_3b_fp8_e4m3fn.safetensors",
+        "precision": "FP8 E4M3FN 3B NaDiT",
+        "size_gb": 3.39,
+        "min_vram_gb": 8.0,
+        "min_ram_gb": 16.0
+      },
+      {
+        "quant_id": "seedvr2_3b_fp16",
+        "filename": "seedvr2_3b_fp16.safetensors",
+        "huggingface_repo": "Comfy-Org/SeedVR2",
+        "huggingface_path": "diffusion_models/seedvr2_3b_fp16.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/diffusion_models/seedvr2_3b_fp16.safetensors",
+        "precision": "FP16 3B NaDiT",
+        "size_gb": 6.78,
+        "min_vram_gb": 12.0,
+        "min_ram_gb": 24.0
+      },
+      {
+        "quant_id": "seedvr2_7b_int8_convrot",
+        "filename": "seedvr2_7b_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/SeedVR2",
+        "huggingface_path": "diffusion_models/seedvr2_7b_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/diffusion_models/seedvr2_7b_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot 7B NaDiT (Studio Video/Image Upscaler)",
+        "size_gb": 8.33,
+        "min_vram_gb": 16.0,
+        "min_ram_gb": 32.0,
+        "recommended_for": "quality"
+      },
+      {
+        "quant_id": "seedvr2_7b_sharp_int8_convrot",
+        "filename": "seedvr2_7b_sharp_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/SeedVR2",
+        "huggingface_path": "diffusion_models/seedvr2_7b_sharp_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/diffusion_models/seedvr2_7b_sharp_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot 7B Sharp NaDiT (Crisp Detail Restoration)",
+        "size_gb": 8.33,
+        "min_vram_gb": 16.0,
+        "min_ram_gb": 32.0
+      },
+      {
+        "quant_id": "seedvr2_7b_fp16",
+        "filename": "seedvr2_7b_fp16.safetensors",
+        "huggingface_repo": "Comfy-Org/SeedVR2",
+        "huggingface_path": "diffusion_models/seedvr2_7b_fp16.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/diffusion_models/seedvr2_7b_fp16.safetensors",
+        "precision": "FP16 7B NaDiT",
+        "size_gb": 16.48,
+        "min_vram_gb": 24.0
+      },
+      {
+        "quant_id": "seedvr2_ema_vae_fp16",
+        "filename": "seedvr2_ema_vae_fp16.safetensors",
+        "huggingface_repo": "Comfy-Org/SeedVR2",
+        "huggingface_path": "vae/seedvr2_ema_vae_fp16.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/SeedVR2/resolve/main/vae/seedvr2_ema_vae_fp16.safetensors",
+        "precision": "FP16 3D Causal EMA Video VAE (Required Companion)",
+        "size_gb": 0.50,
+        "min_vram_gb": 2.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      }
+    ]
+  },
+  {
+    "id": "sensenova-u1.6-8b-mot",
+    "name": "SenseNova-U1.6 8B MoT (Image Gen & Editing)",
+    "modality": "Image",
+    "author": "SenseTime SenseNova (Apache 2.0)",
+    "description": "Pure-Rust Candle VAE-free unified Mixture-of-Transformers (NEO-unify) for native text-to-image (up to 4K) and single/multi-reference image editing with 4-step/8-step distilled LoRAs. Zero Python, strictly .safetensors-only.",
+    "is_preferred": false,
+    "quants": [
+      {
+        "quant_id": "sensenova_u16_int8_convrot",
+        "filename": "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors",
+        "huggingface_repo": "sensenova/SenseNova-U1.6-8B-MoT-Native",
+        "huggingface_path": "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors",
+        "download_url": "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-Native/resolve/main/SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors",
+        "precision": "INT8 ConvRot W8A8 (Recommended 18 GB Unified MoT)",
+        "size_gb": 18.87,
+        "min_vram_gb": 20.0,
+        "min_ram_gb": 32.0,
+        "recommended_for": "image"
+      },
+      {
+        "quant_id": "sensenova_u16_fp8_e4m3fn",
+        "filename": "SenseNova-U1.6-FP8-E4M3FN-W8A8.safetensors",
+        "huggingface_repo": "sensenova/SenseNova-U1.6-8B-MoT-Native",
+        "huggingface_path": "SenseNova-U1.6-FP8-E4M3FN-W8A8.safetensors",
+        "download_url": "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-Native/resolve/main/SenseNova-U1.6-FP8-E4M3FN-W8A8.safetensors",
+        "precision": "FP8 E4M3FN W8A8 (18.9 GB Unified MoT)",
+        "size_gb": 18.87,
+        "min_vram_gb": 20.0,
+        "min_ram_gb": 32.0
+      },
+      {
+        "quant_id": "sensenova_u16_bf16",
+        "filename": "SenseNova-U1.6-BF16.safetensors",
+        "huggingface_repo": "sensenova/SenseNova-U1.6-8B-MoT-Native",
+        "huggingface_path": "SenseNova-U1.6-BF16.safetensors",
+        "download_url": "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-Native/resolve/main/SenseNova-U1.6-BF16.safetensors",
+        "precision": "BF16 Consolidated Full Precision (35.1 GB)",
+        "size_gb": 35.07,
+        "min_vram_gb": 40.0,
+        "recommended_for": "quality"
+      },
+      {
+        "quant_id": "sensenova_u16_lora_4step",
+        "filename": "SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors",
+        "huggingface_repo": "sensenova/SenseNova-U1.6-8B-MoT-LoRAs",
+        "huggingface_path": "SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors",
+        "download_url": "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-LoRAs/resolve/main/SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors",
+        "precision": "BF16 4-Step Distilled Turbo LoRA (CFG=1.0, 12.5x faster)",
+        "size_gb": 1.76,
+        "min_vram_gb": 2.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      },
+      {
+        "quant_id": "sensenova_u16_lora_8step",
+        "filename": "SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors",
+        "huggingface_repo": "sensenova/SenseNova-U1.6-8B-MoT-LoRAs",
+        "huggingface_path": "SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors",
+        "download_url": "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-LoRAs/resolve/main/SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors",
+        "precision": "BF16 8-Step Distilled High-Detail LoRA (CFG=1.0)",
+        "size_gb": 1.76,
+        "min_vram_gb": 2.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      }
+    ]
+  },
+  {
+    "id": "ace-step-1.5",
+    "name": "ACE-Step 1.5 Turbo Music",
+    "modality": "Audio & Music",
+    "author": "ACE-Step",
+    "description": "Pure-Rust Candle 8-step turbo music & cinematic soundtrack generator (10s-600s, 48 kHz stereo) with caption, BPM, key/scale, time signature, instrumental/vocal lyrics, and reference timbre conditioning. Strictly .safetensors-only.",
+    "is_preferred": false,
+    "quants": [
+      {
+        "quant_id": "acestep_v15_turbo_bf16",
+        "filename": "acestep_v15_turbo.safetensors",
+        "huggingface_repo": "ACE-Step/Ace-Step1.5",
+        "huggingface_path": "acestep-v15-turbo/model.safetensors",
+        "download_url": "https://huggingface.co/ACE-Step/Ace-Step1.5/resolve/main/acestep-v15-turbo/model.safetensors",
+        "precision": "BF16 8-Step Turbo DiT (48 kHz Stereo Music)",
+        "size_gb": 4.79,
+        "min_vram_gb": 8.0,
+        "min_ram_gb": 16.0,
+        "recommended_for": "music"
+      },
+      {
+        "quant_id": "acestep_qwen3_embedding_0_6b",
+        "filename": "acestep_qwen3_embedding_0.6b.safetensors",
+        "huggingface_repo": "ACE-Step/Ace-Step1.5",
+        "huggingface_path": "Qwen3-Embedding-0.6B/model.safetensors",
+        "download_url": "https://huggingface.co/ACE-Step/Ace-Step1.5/resolve/main/Qwen3-Embedding-0.6B/model.safetensors",
+        "precision": "BF16 Qwen3-Embedding-0.6B Text & Lyric Encoder",
+        "size_gb": 1.19,
+        "min_vram_gb": 2.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      },
+      {
+        "quant_id": "acestep_oobleck_vae",
+        "filename": "acestep_oobleck_vae.safetensors",
+        "huggingface_repo": "ACE-Step/Ace-Step1.5",
+        "huggingface_path": "vae/diffusion_pytorch_model.safetensors",
+        "download_url": "https://huggingface.co/ACE-Step/Ace-Step1.5/resolve/main/vae/diffusion_pytorch_model.safetensors",
+        "precision": "FP32/BF16 AutoencoderOobleck 48 kHz Stereo Audio VAE",
+        "size_gb": 0.34,
+        "min_vram_gb": 2.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      }
+    ]
+  },
+  {
+    "id": "minimax-h3",
+    "name": "MiniMax-H3 Video Diffusion (Vanilla 20-Step)",
+    "modality": "Video",
+    "author": "Comfy-Org / MiniMax",
+    "description": "Full vanilla 20-step MiniMax-H3 FL2VA & Ref2VA video+audio diffusion model. Shares companion weights with Lakonik pi-H3 on disk.",
+    "is_preferred": false,
+    "quants": [
+      {
+        "quant_id": "fl2va_pruned_w6a8",
+        "filename": "minimax_h3_fl2va_pruned_w6a8.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors",
+        "precision": "W6A8 (Efficient Quant)",
+        "size_gb": 14.88,
+        "min_vram_gb": 16.0,
+        "recommended_for": "parallelism"
+      },
+      {
+        "quant_id": "fl2va_pruned_fp8_scaled",
+        "filename": "minimax_h3_fl2va_pruned_fp8_scaled.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors",
+        "precision": "FP8 Scaled (High Fidelity)",
+        "size_gb": 19.52,
+        "min_vram_gb": 24.0,
+        "recommended_for": "quality_balanced"
+      },
+      {
+        "quant_id": "fl2va_pruned_int8_convrot",
+        "filename": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot (T2VA / FL2VA)",
+        "size_gb": 19.53,
+        "min_vram_gb": 24.0
+      },
+      {
+        "quant_id": "ref2va_pruned_int8_convrot",
+        "filename": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot (Ref2VA Multi-Reference)",
+        "size_gb": 19.53,
+        "min_vram_gb": 24.0,
+        "recommended_for": "reference"
+      },
+      {
+        "quant_id": "fl2va_int8_convrot",
+        "filename": "minimax_h3_fl2va_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "diffusion_models/minimax_h3_fl2va_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Unpruned (Studio Quality)",
+        "size_gb": 31.70,
+        "min_vram_gb": 36.0,
+        "recommended_for": "quality"
+      },
+      {
+        "quant_id": "fl2va_pruned_bf16",
+        "filename": "minimax_h3_fl2va_pruned_bf16.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+        "precision": "BF16 Pruned",
+        "size_gb": 37.46,
+        "min_vram_gb": 44.0
+      },
+      {
+        "quant_id": "fl2va_bf16",
+        "filename": "minimax_h3_fl2va_bf16.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "diffusion_models/minimax_h3_fl2va_bf16.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_bf16.safetensors",
+        "precision": "Full BF16 Unpruned",
+        "size_gb": 61.73,
+        "min_vram_gb": 72.0
+      },
+      {
+        "quant_id": "qwen3vl_32b_minimax_h3_int8_convrot",
+        "filename": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Text Encoder (Qwen3-VL 32B)",
+        "size_gb": 25.28,
+        "min_vram_gb": 16.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      },
+      {
+        "quant_id": "minimax_h3_video_vae_int8_convrot",
+        "filename": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Video VAE",
+        "size_gb": 2.62,
+        "min_vram_gb": 4.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      },
+      {
+        "quant_id": "minimax_h3_audio_vae_fp32",
+        "filename": "minimax_h3_audio_vae_fp32.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "vae/minimax_h3_audio_vae_fp32.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
+        "precision": "FP32 Audio VAE",
+        "size_gb": 0.56,
+        "min_vram_gb": 2.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      }
+    ]
+  },
+  {
+    "id": "minimax-h3-fastvideo",
+    "name": "MiniMax-H3 FastVideo (FastH3 8-Step)",
+    "modality": "Video",
+    "author": "FastVideo / Comfy-Org",
+    "description": "DMD2-distilled 8-step Video Sparse Attention (VSA) FastH3 model with native synchronized stereo audio. Shares Qwen3-VL and VAE companions with MiniMax-H3.",
+    "is_preferred": false,
+    "quants": [
+      {
+        "quant_id": "fasth3_8step_pruned_int8_convrot",
+        "filename": "fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors",
+        "huggingface_repo": "FastVideo/FastVideo-FastH3-Comfy",
+        "huggingface_path": "diffusion_models/fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/FastVideo/FastVideo-FastH3-Comfy/resolve/main/diffusion_models/fastvideo_fasth3_8step_v2_pruned_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot (8-Step Distilled)",
+        "size_gb": 19.53,
+        "min_vram_gb": 20.0,
+        "recommended_for": "fast_draft",
+        "storage_check_ids": ["minimax-h3-fastvideo", "minimax-h3"]
+      },
+      {
+        "quant_id": "fasth3_8step_pruned_bf16",
+        "filename": "fastvideo_fasth3_8step_v2_pruned_bf16.safetensors",
+        "huggingface_repo": "FastVideo/FastVideo-FastH3-8-Step-V2",
+        "huggingface_path": "fastvideo_fasth3_8step_v2_pruned_bf16.safetensors",
+        "download_url": "https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2/resolve/main/fastvideo_fasth3_8step_v2_pruned_bf16.safetensors",
+        "precision": "BF16 Pruned (8-Step High Precision)",
+        "size_gb": 37.46,
+        "min_vram_gb": 40.0,
+        "recommended_for": "quality"
+      },
+      {
+        "quant_id": "fasth3_4step_preview_int8",
+        "filename": "minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors",
+        "huggingface_repo": "Kijai/MiniMax-H3-experimental",
+        "huggingface_path": "minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Kijai/MiniMax-H3-experimental/resolve/main/minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot (4-Step Rapid Preview)",
+        "size_gb": 19.53,
+        "min_vram_gb": 18.0,
+        "recommended_for": "prototyping"
+      },
+      {
+        "quant_id": "qwen3vl_32b_minimax_h3_int8_convrot",
+        "filename": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Text Encoder (Shared Qwen3-VL 32B)",
+        "size_gb": 25.28,
+        "min_vram_gb": 16.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3", "minimax-h3-fastvideo"]
+      },
+      {
+        "quant_id": "minimax_h3_video_vae_int8_convrot",
+        "filename": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Video VAE (Shared)",
+        "size_gb": 2.62,
+        "min_vram_gb": 4.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3", "minimax-h3-fastvideo"]
+      },
+      {
+        "quant_id": "minimax_h3_audio_vae_fp32",
+        "filename": "minimax_h3_audio_vae_fp32.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "vae/minimax_h3_audio_vae_fp32.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
+        "precision": "FP32 Audio VAE (Shared)",
+        "size_gb": 0.56,
+        "min_vram_gb": 2.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3", "minimax-h3-fastvideo"]
+      }
+    ]
+  },
+  {
+    "id": "wan-2.1",
+    "name": "Wan 2.1 Video Diffusion",
+    "modality": "Video",
+    "author": "Alibaba Wan-AI / Comfy-Org",
+    "description": "Bilingual open-weight video diffusion model with 3D causal VAE and flow matching.",
+    "is_preferred": false,
+    "quants": [
+      {
+        "quant_id": "wan2.1_t2v_1.3B_fp16",
+        "filename": "wan2.1_t2v_1.3B_fp16.safetensors",
+        "huggingface_repo": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+        "huggingface_path": "split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors",
+        "precision": "FP16 Fast Prototyping (1.3B)",
+        "size_gb": 2.83,
+        "min_vram_gb": 8.0,
+        "recommended_for": "prototyping"
+      },
+      {
+        "quant_id": "wan2.1_t2v_14B_fp8_e4m3fn",
+        "filename": "wan2.1_t2v_14B_fp8_e4m3fn.safetensors",
+        "huggingface_repo": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+        "huggingface_path": "split_files/diffusion_models/wan2.1_t2v_14B_fp8_e4m3fn.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/diffusion_models/wan2.1_t2v_14B_fp8_e4m3fn.safetensors",
+        "precision": "FP8 Scaled Studio Quality (14B)",
+        "size_gb": 14.50,
+        "min_vram_gb": 24.0,
+        "recommended_for": "quality"
+      },
+      {
+        "quant_id": "wan2.1_t2v_14B_fp16",
+        "filename": "wan2.1_t2v_14B_fp16.safetensors",
+        "huggingface_repo": "Wan-AI/Wan2.1-T2V-14B",
+        "huggingface_path": "diffusion_pytorch_model.safetensors",
+        "download_url": "https://huggingface.co/Wan-AI/Wan2.1-T2V-14B/resolve/main/diffusion_pytorch_model.safetensors",
+        "precision": "FP16 Full Studio (14B)",
+        "size_gb": 28.00,
+        "min_vram_gb": 32.0,
+        "recommended_for": "extreme_quality"
+      },
+      {
+        "quant_id": "wan_2.1_vae",
+        "filename": "wan_2.1_vae.safetensors",
+        "huggingface_repo": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+        "huggingface_path": "split_files/vae/wan_2.1_vae.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors",
+        "precision": "FP32 Causal 3D VAE",
+        "size_gb": 0.25,
+        "min_vram_gb": 4.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      },
+      {
+        "quant_id": "umt5_xxl_fp8",
+        "filename": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+        "huggingface_repo": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+        "huggingface_path": "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+        "precision": "FP8 Scaled Text Encoder",
+        "size_gb": 6.73,
+        "min_vram_gb": 8.0,
+        "always_compatible": true,
+        "recommended_for": "companion"
+      }
+    ]
+  },
+  {
+    "id": "ltx-video",
+    "name": "LTX-Video 2B Diffusion",
+    "modality": "Video",
+    "author": "Lightricks",
+    "description": "Real-time capable 2B spatio-temporal video model with STG-A guidance.",
+    "is_preferred": false,
+    "quants": [
+      {
+        "quant_id": "ltx_video_2b_fast",
+        "filename": "ltx-video-2b-v0.9.1.safetensors",
+        "huggingface_repo": "Lightricks/LTX-Video",
+        "huggingface_path": "ltx-video-2b-v0.9.1.safetensors",
+        "download_url": "https://huggingface.co/Lightricks/LTX-Video/resolve/main/ltx-video-2b-v0.9.1.safetensors",
+        "precision": "BF16 Rapid Motion Draft (2B)",
+        "size_gb": 5.71,
+        "min_vram_gb": 10.0,
+        "recommended_for": "prototyping"
+      },
+      {
+        "quant_id": "ltx_video_2b_cinema",
+        "filename": "ltx-video-2b-v0.9.1.safetensors",
+        "huggingface_repo": "Lightricks/LTX-Video",
+        "huggingface_path": "ltx-video-2b-v0.9.1.safetensors",
+        "download_url": "https://huggingface.co/Lightricks/LTX-Video/resolve/main/ltx-video-2b-v0.9.1.safetensors",
+        "precision": "BF16 Cinema STG-A + FP32 VAE (2B)",
+        "size_gb": 5.71,
+        "min_vram_gb": 16.0,
+        "recommended_for": "quality"
+      }
+    ]
+  },
+  {
+    "id": "flux-1-schnell",
+    "name": "FLUX.1 Schnell (Image)",
+    "modality": "Image",
+    "author": "Black Forest Labs",
+    "description": "Ultra-fast 4-step distilled image diffusion model for instant storyboard generation.",
+    "is_preferred": false,
+    "quants": [
+      {
+        "quant_id": "flux1_schnell_fp8",
+        "filename": "flux1-schnell-fp8.safetensors",
+        "huggingface_repo": "black-forest-labs/FLUX.1-schnell",
+        "huggingface_path": "flux1-schnell-fp8.safetensors",
+        "download_url": "https://huggingface.co/black-forest-labs/FLUX.1-schnell/resolve/main/flux1-schnell-fp8.safetensors",
+        "precision": "FP8 Scaled",
+        "size_gb": 11.90,
+        "min_vram_gb": 16.0,
+        "recommended_for": "parallelism",
+        "always_not_downloaded": true
+      },
+      {
+        "quant_id": "flux1_schnell_bf16",
+        "filename": "flux1-schnell.safetensors",
+        "huggingface_repo": "black-forest-labs/FLUX.1-schnell",
+        "huggingface_path": "flux1-schnell.safetensors",
+        "download_url": "https://huggingface.co/black-forest-labs/FLUX.1-schnell/resolve/main/flux1-schnell.safetensors",
+        "precision": "BF16 Full",
+        "size_gb": 23.80,
+        "min_vram_gb": 28.0,
+        "recommended_for": "quality",
+        "always_not_downloaded": true
+      }
+    ]
+  },
+  {
+    "id": "whisper-large-v3",
+    "name": "Whisper Large v3 Turbo",
+    "modality": "Audio & Music",
+    "author": "OpenAI",
+    "description": "High accuracy audio transcription, sound effect labeling, and subtitle synchronization.",
+    "is_preferred": false,
+    "quants": [
+      {
+        "quant_id": "whisper_large_v3_turbo",
+        "filename": "whisper-large-v3-turbo.safetensors",
+        "huggingface_repo": "openai/whisper-large-v3-turbo",
+        "huggingface_path": "model.safetensors",
+        "download_url": "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/main/model.safetensors",
+        "precision": "FP16 Turbo",
+        "size_gb": 1.62,
+        "min_vram_gb": 4.0,
+        "recommended_for": "parallelism",
+        "always_not_downloaded": true
+      }
+    ]
+  },
+  {
+    "id": "llama-3-1-8b",
+    "name": "Llama 3.1 8B Instruct (Text)",
+    "modality": "Text",
+    "author": "Meta AI",
+    "description": "Scene dialogue expansion, script structuring, and cinematic prompt conditioning.",
+    "is_preferred": false,
+    "quants": [
+      {
+        "quant_id": "llama_3_1_8b_q4",
+        "filename": "llama-3.1-8b-instruct-model.safetensors",
+        "huggingface_repo": "meta-llama/Meta-Llama-3.1-8B-Instruct",
+        "huggingface_path": "model.safetensors",
+        "download_url": "https://huggingface.co/meta-llama/Meta-Llama-3.1-8B-Instruct/resolve/main/model.safetensors",
+        "precision": "Q4_K_M",
+        "size_gb": 4.92,
+        "min_vram_gb": 8.0,
+        "recommended_for": "parallelism",
+        "always_not_downloaded": true
+      }
+    ]
+  }
+]

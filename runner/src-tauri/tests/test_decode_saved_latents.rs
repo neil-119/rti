@@ -6,6 +6,7 @@ use candle_core::{DType, Device};
 use rti_runner::inference::minimax_vae::MiniMaxH3VideoVAE;
 use rti_runner::inference::safetensors_loader::SafeTensorsFile;
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_decode_saved_latents() {
     let dev = Device::new_cuda(0).unwrap();

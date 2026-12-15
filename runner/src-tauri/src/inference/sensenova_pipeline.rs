@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -434,7 +434,7 @@ pub fn expand_image_placeholders(query: &str, token_counts: &[usize]) -> String 
 // ---------------------------------------------------------------------------
 
 fn probe_image_size(path: &Path) -> Result<(usize, usize), InferenceError> {
-    let out = Command::new("ffprobe")
+    let out = super::ffmpeg::ffprobe_command()
         .args([
             "-v",
             "error",
@@ -478,7 +478,7 @@ fn load_reference_image_native(
     let (resized_h, resized_w) = smart_resize(orig_h, orig_w, CELL_FACTOR, min_pixels, max_pixels)?;
 
     let vf = format!("scale={}:{}:flags=lanczos,format=rgba", resized_w, resized_h);
-    let mut child = Command::new("ffmpeg")
+    let mut child = super::ffmpeg::ffmpeg_command()
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
         .args(["-vf", &vf, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
@@ -526,7 +526,7 @@ fn encode_png_rgb24(output_path: &Path, width: usize, height: usize, rgb24: &[u8
         let _ = std::fs::create_dir_all(parent);
     }
     let size_arg = format!("{}x{}", width, height);
-    let mut child = Command::new("ffmpeg")
+    let mut child = super::ffmpeg::ffmpeg_command()
         .args([
             "-hide_banner",
             "-loglevel",
@@ -765,10 +765,8 @@ impl SenseNovaImagePipeline {
         let is_edit = !reference_images.is_empty();
         on_progress(0.05, "Loading SenseNova-U1.6 MoT safetensors checkpoint");
 
-        // Free VRAM held by video/audio/upscaler caches before loading SenseNova-U1.6
-        crate::inference::minimax_pipeline::clear_resident_minimax_cache();
-        crate::inference::acestep_pipeline::clear_resident_acestep_cache();
-        crate::inference::seedvr2_pipeline::clear_resident_seedvr2_cache();
+        // Free VRAM held by competing resident caches before loading SenseNova-U1.6
+        super::vram_manager::vram_manager().prepare_for("sensenova");
 
         let (device, dtype) = Self::select_device_and_dtype();
         let tok_dir = if self.config.model_path.is_file() {

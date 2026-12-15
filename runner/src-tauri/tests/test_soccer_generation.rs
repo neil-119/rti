@@ -33,6 +33,7 @@ fn extract_mid_frame(video_path: &Path, output_frame: &Path) {
     assert!(output_frame.exists(), "extracted frame must exist");
 }
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_soccer_generation_all_models() {
     let out_dir = PathBuf::from(r"C:\repos\rti\sample_output");

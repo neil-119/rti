@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use candle_core::{DType, Device, Tensor};
 use rti_runner::inference::minimax_dit::{patchify_video, unpatchify_video, MiniMaxDiT};
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_patchify_roundtrip() {
     let device = Device::Cpu;
@@ -25,6 +26,7 @@ fn test_patchify_roundtrip() {
     assert!(diff < 1e-6, "Patchify/unpatchify roundtrip must be exact");
 }
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_minimax_dit_cuda_step() {
     let device = Device::new_cuda(0).expect("NVIDIA CUDA device required for RTX 5090 inference");

@@ -13,6 +13,9 @@
     "db:migrate:remote": "wrangler d1 execute rti-db --remote --file=./schema.sql",
     "test": "node --experimental-strip-types --test src/worker.test.ts"
   },
+  "dependencies": {
+    "@rti/protocol": "file:../packages/protocol"
+  },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250214.0",
     "@types/node": "^22.13.4",

@@ -13,7 +13,6 @@
 //! Licensed under the Apache License, Version 2.0.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use candle_core::{Device, Result as CandleResult, Tensor};
 use serde::{Deserialize, Serialize};
@@ -283,14 +282,6 @@ impl MiniMaxFastVideoPipeline {
         }
     }
 
-    fn resolve_ffmpeg() -> &'static str {
-        if Path::new(r"C:\bin\ffmpeg.exe").exists() {
-            r"C:\bin\ffmpeg.exe"
-        } else {
-            "ffmpeg"
-        }
-    }
-
     /// Extract RGB bytes of first frame for I2V continuation anchor
     fn extract_first_frame_rgb(
         input_path: &Path,
@@ -314,7 +305,7 @@ impl MiniMaxFastVideoPipeline {
 
         let temp_raw = std::env::temp_dir().join(format!("fasth3_frame_{}.raw", uuid::Uuid::new_v4()));
 
-        let output = Command::new(Self::resolve_ffmpeg())
+        let output = super::ffmpeg::ffmpeg_command()
             .args(&[
                 "-y",
                 "-i",
@@ -384,14 +375,10 @@ impl MiniMaxFastVideoPipeline {
         }
 
         // Search candidate model directories for FastH3 safetensors weights
-        let models_candidates = [
-            crate::model_store::ModelStore::default_dir().join("minimax-h3-fastvideo"),
-            crate::model_store::ModelStore::default_dir().join("minimax-h3"),
-            std::path::PathBuf::from(r"C:\repos\rti\models\minimax-h3-fastvideo"),
-            std::path::PathBuf::from(r"C:\repos\rti\models\minimax-h3"),
-            self.manifest.directory.join("minimax-h3-fastvideo"),
-            self.manifest.directory.clone(),
-        ];
+        let mut models_candidates = crate::model_store::ModelStore::resolve_model_dir_candidates("minimax-h3-fastvideo");
+        models_candidates.extend(crate::model_store::ModelStore::resolve_model_dir_candidates("minimax-h3"));
+        models_candidates.push(self.manifest.directory.join("minimax-h3-fastvideo"));
+        models_candidates.push(self.manifest.directory.clone());
 
         let found_models_dir = models_candidates.iter().find(|d| {
             d.join("qwen3vl_32b_minimax_h3_int8_convrot.safetensors").exists()
@@ -580,7 +567,7 @@ mod tests {
     fn test_fastvideo_pipeline_lock_enforced() {
         let manifest = ModelManifest {
             model_id: "minimax-h3-fastvideo".into(),
-            directory: PathBuf::from(r"C:\repos\rti\models\minimax-h3-fastvideo"),
+            directory: std::env::temp_dir().join("minimax-h3-fastvideo"),
             safetensor_files: vec![],
             total_bytes: 0,
             available_quants: vec![],

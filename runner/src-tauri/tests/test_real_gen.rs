@@ -4,6 +4,7 @@ use rti_runner::inference::minimax_h3::{MiniMaxH3Config, MiniMaxH3Pipeline};
 use rti_runner::inference::GenerationRequest;
 use rti_runner::model_store::ModelManifest;
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_real_minimax_h3_generation() {
     let model_path = PathBuf::from(r"C:\repos\rti\models\minimax-h3\minimax_h3_fl2va_pruned_int8_convrot.safetensors");

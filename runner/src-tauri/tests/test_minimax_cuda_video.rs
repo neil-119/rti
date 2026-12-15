@@ -31,6 +31,7 @@ fn extract_mid_frame(video_path: &Path, output_frame: &Path) {
     assert!(output_frame.exists(), "extracted frame must exist");
 }
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_generate_minimax_clip_on_cuda() {
     let out_dir = PathBuf::from(r"C:\repos\rti\sample_output");

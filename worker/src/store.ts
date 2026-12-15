@@ -1,6 +1,16 @@
-import type { JobRecord, ProfileRecord, QuotaResult, RtiStore, RunnerRecord, TakeRecord } from './types.ts';
+import type {
+  JobRecord,
+  OutboundMessageRecord,
+  ProfileRecord,
+  QuotaResult,
+  RtiStore,
+  RunnerMessageReceiptRecord,
+  RunnerRecord,
+  TakeRecord
+} from './types.ts';
 
 const RUNNER_ONLINE_TTL_SEC = 90;
+const CAS_POLL_MAX_ATTEMPTS = 5;
 
 function nowSec(): number {
   return Math.floor(Date.now() / 1000);
@@ -21,32 +31,65 @@ export class D1RtiStore implements RtiStore {
     this.db = db;
   }
 
+  private mapRunner(row: Record<string, unknown>, now = nowSec()): RunnerRecord {
+    const lastSeen = Number(row.last_seen_at || 0);
+    const effectiveStatus = now - lastSeen <= RUNNER_ONLINE_TTL_SEC ? String(row.status || 'online') : 'offline';
+    return {
+      id: String(row.id),
+      tenant_id: String(row.tenant_id),
+      uid: String(row.uid),
+      name: String(row.name),
+      status: effectiveStatus,
+      capabilities: safeJson<Record<string, unknown>>(String(row.capabilities_json || '{}'), {}),
+      inventory: safeJson<Array<Record<string, unknown>>>(String(row.inventory_json || '[]'), []),
+      auto_unload_models: Boolean(row.auto_unload_models),
+      last_seen_at: lastSeen,
+      created_at: Number(row.created_at || 0),
+      updated_at: Number(row.updated_at || 0)
+    };
+  }
+
+  private mapJob(row: Record<string, unknown>): JobRecord {
+    return {
+      id: String(row.id),
+      tenant_id: String(row.tenant_id),
+      runner_id: row.runner_id ? String(row.runner_id) : null,
+      take_id: String(row.take_id),
+      job_type: String(row.job_type),
+      status: String(row.status) as JobRecord['status'],
+      priority: Number(row.priority || 0),
+      payload: safeJson<Record<string, unknown>>(String(row.payload_json || '{}'), {}),
+      created_at: Number(row.created_at || 0),
+      updated_at: Number(row.updated_at || 0)
+    };
+  }
+
   async listRunners(tenantId: string): Promise<RunnerRecord[]> {
     const res = await this.db
       .prepare('SELECT * FROM runners WHERE tenant_id = ? ORDER BY updated_at DESC')
       .bind(tenantId)
       .all<Record<string, unknown>>();
     const now = nowSec();
-    return (res.results || []).map((row) => {
-      const lastSeen = Number(row.last_seen_at || 0);
-      const effectiveStatus = now - lastSeen <= RUNNER_ONLINE_TTL_SEC ? String(row.status || 'online') : 'offline';
-      return {
-        id: String(row.id),
-        tenant_id: String(row.tenant_id),
-        uid: String(row.uid),
-        name: String(row.name),
-        status: effectiveStatus,
-        capabilities: safeJson<Record<string, unknown>>(String(row.capabilities_json || '{}'), {}),
-        inventory: safeJson<Array<Record<string, unknown>>>(String(row.inventory_json || '[]'), []),
-        auto_unload_models: Boolean(row.auto_unload_models),
-        last_seen_at: lastSeen,
-        created_at: Number(row.created_at || 0),
-        updated_at: Number(row.updated_at || 0)
-      };
-    });
+    return (res.results || []).map((row) => this.mapRunner(row, now));
+  }
+
+  async getRunner(id: string, tenantId: string): Promise<RunnerRecord | null> {
+    const row = await this.db
+      .prepare('SELECT * FROM runners WHERE id = ? AND tenant_id = ?')
+      .bind(id, tenantId)
+      .first<Record<string, unknown>>();
+    return row ? this.mapRunner(row) : null;
   }
 
   async upsertRunner(runner: RunnerRecord): Promise<RunnerRecord> {
+    const existing = await this.db
+      .prepare('SELECT tenant_id FROM runners WHERE id = ?')
+      .bind(runner.id)
+      .first<{ tenant_id: string }>();
+    if (existing && existing.tenant_id !== runner.tenant_id) {
+      throw new Error(`Runner '${runner.id}' belongs to another tenant`);
+    }
+
     await this.db
       .prepare(
         `INSERT INTO runners (id, tenant_id, uid, name, status, capabilities_json, inventory_json, auto_unload_models, last_seen_at, created_at, updated_at)
@@ -58,7 +101,8 @@ export class D1RtiStore implements RtiStore {
            inventory_json = excluded.inventory_json,
            auto_unload_models = excluded.auto_unload_models,
            last_seen_at = excluded.last_seen_at,
-           updated_at = excluded.updated_at`
+           updated_at = excluded.updated_at
+         WHERE runners.tenant_id = excluded.tenant_id`
       )
       .bind(
         runner.id,
@@ -77,17 +121,65 @@ export class D1RtiStore implements RtiStore {
     return runner;
   }
 
+  async updateRunner(
+    id: string,
+    tenantId: string,
+    patch: {
+      name?: string;
+      status?: string;
+      capabilities?: Record<string, unknown>;
+      inventory?: Array<Record<string, unknown>>;
+      auto_unload_models?: boolean;
+    }
+  ): Promise<RunnerRecord | null> {
+    const existing = await this.getRunner(id, tenantId);
+    if (!existing) return null;
+    const now = nowSec();
+    const name = patch.name ?? existing.name;
+    const status = patch.status ?? existing.status;
+    const capabilities = patch.capabilities ?? existing.capabilities;
+    const inventory = patch.inventory ?? existing.inventory;
+    const autoUnload = patch.auto_unload_models ?? existing.auto_unload_models;
+
+    await this.db
+      .prepare(
+        `UPDATE runners
+         SET name = ?,
+             status = ?,
+             capabilities_json = ?,
+             inventory_json = ?,
+             auto_unload_models = ?,
+             last_seen_at = ?,
+             updated_at = ?
+         WHERE id = ? AND tenant_id = ?`
+      )
+      .bind(
+        name,
+        status,
+        JSON.stringify(capabilities),
+        JSON.stringify(inventory),
+        autoUnload ? 1 : 0,
+        now,
+        now,
+        id,
+        tenantId
+      )
+      .run();
+    return this.getRunner(id, tenantId);
+  }
+
   async heartbeatRunner(
     id: string,
     tenantId: string,
     inventory?: Array<Record<string, unknown>>,
-    capabilities?: Record<string, unknown>
-  ): Promise<boolean> {
+    capabilities?: Record<string, unknown>,
+    status = 'online'
+  ): Promise<RunnerRecord | null> {
     const now = nowSec();
     const res = await this.db
       .prepare(
         `UPDATE runners
-         SET status = 'online',
+         SET status = ?,
              last_seen_at = ?,
              updated_at = ?,
              inventory_json = COALESCE(?, inventory_json),
@@ -95,6 +187,7 @@ export class D1RtiStore implements RtiStore {
          WHERE id = ? AND tenant_id = ?`
       )
       .bind(
+        status,
         now,
         now,
         inventory ? JSON.stringify(inventory) : null,
@@ -103,7 +196,8 @@ export class D1RtiStore implements RtiStore {
         tenantId
       )
       .run();
-    return (res.meta?.changes || 0) > 0;
+    if ((res.meta?.changes || 0) === 0) return null;
+    return this.getRunner(id, tenantId);
   }
 
   async createTakeAndJob(take: TakeRecord, job: JobRecord): Promise<void> {
@@ -167,41 +261,228 @@ export class D1RtiStore implements RtiStore {
   }
 
   async pollJobForRunner(tenantId: string, runnerId: string): Promise<JobRecord | null> {
-    const row = await this.db
+    for (let attempt = 0; attempt < CAS_POLL_MAX_ATTEMPTS; attempt += 1) {
+      const row = await this.db
+        .prepare(
+          `SELECT * FROM jobs
+           WHERE tenant_id = ? AND status = 'queued' AND (runner_id IS NULL OR runner_id = ?)
+           ORDER BY priority DESC, created_at ASC
+           LIMIT 1`
+        )
+        .bind(tenantId, runnerId)
+        .first<Record<string, unknown>>();
+      if (!row) return null;
+
+      const now = nowSec();
+      const claim = await this.db
+        .prepare(
+          `UPDATE jobs SET status = 'running', runner_id = ?, updated_at = ?
+           WHERE id = ? AND tenant_id = ? AND status = 'queued'`
+        )
+        .bind(runnerId, now, String(row.id), tenantId)
+        .run();
+      if ((claim.meta?.changes || 0) === 0) {
+        continue;
+      }
+
+      await this.db
+        .prepare(`UPDATE takes SET status = 'generating', stage = 'Claimed by runner', updated_at = ? WHERE id = ? AND tenant_id = ?`)
+        .bind(now, String(row.take_id), tenantId)
+        .run();
+
+      return {
+        ...this.mapJob(row),
+        runner_id: runnerId,
+        status: 'running',
+        updated_at: now
+      };
+    }
+    return null;
+  }
+
+  async fetchRunnerInbox(
+    tenantId: string,
+    runnerId: string
+  ): Promise<{ jobs: JobRecord[]; messages: OutboundMessageRecord[] }> {
+    const jobRes = await this.db
       .prepare(
         `SELECT * FROM jobs
          WHERE tenant_id = ? AND status = 'queued' AND (runner_id IS NULL OR runner_id = ?)
-         ORDER BY priority DESC, created_at ASC
-         LIMIT 1`
+         ORDER BY priority DESC, created_at ASC`
       )
       .bind(tenantId, runnerId)
-      .first<Record<string, unknown>>();
-    if (!row) return null;
+      .all<Record<string, unknown>>();
 
-    const now = nowSec();
-    const claim = await this.db
-      .prepare(`UPDATE jobs SET status = 'running', runner_id = ?, updated_at = ? WHERE id = ? AND status = 'queued'`)
-      .bind(runnerId, now, String(row.id))
-      .run();
-    if ((claim.meta?.changes || 0) === 0) return null;
-
-    await this.db
-      .prepare(`UPDATE takes SET status = 'generating', stage = 'Claimed by runner', updated_at = ? WHERE id = ?`)
-      .bind(now, String(row.take_id))
-      .run();
+    const msgRes = await this.db
+      .prepare(
+        `SELECT * FROM outbound_messages
+         WHERE tenant_id = ? AND runner_id = ? AND acked = 0
+         ORDER BY created_at ASC`
+      )
+      .bind(tenantId, runnerId)
+      .all<Record<string, unknown>>();
 
     return {
-      id: String(row.id),
-      tenant_id: String(row.tenant_id),
-      runner_id: runnerId,
-      take_id: String(row.take_id),
-      job_type: String(row.job_type),
-      status: 'running',
-      priority: Number(row.priority || 0),
-      payload: safeJson<Record<string, unknown>>(String(row.payload_json || '{}'), {}),
-      created_at: Number(row.created_at || 0),
-      updated_at: now
+      jobs: (jobRes.results || []).map((r) => this.mapJob(r)),
+      messages: (msgRes.results || []).map((m) => ({
+        id: String(m.id),
+        tenant_id: String(m.tenant_id),
+        runner_id: String(m.runner_id),
+        kind: String(m.kind),
+        payload: safeJson<Record<string, unknown>>(String(m.payload_json || '{}'), {}),
+        acked: Boolean(m.acked),
+        created_at: Number(m.created_at || 0)
+      }))
     };
+  }
+
+  async ackRunnerInbox(
+    tenantId: string,
+    runnerId: string,
+    jobIds: string[],
+    messageIds: string[]
+  ): Promise<{ jobs_acked: number; messages_acked: number }> {
+    const now = nowSec();
+    let jobsAcked = 0;
+    let messagesAcked = 0;
+
+    for (const jobId of jobIds) {
+      const job = await this.db
+        .prepare(`SELECT take_id FROM jobs WHERE id = ? AND tenant_id = ? AND (runner_id IS NULL OR runner_id = ?)`)
+        .bind(jobId, tenantId, runnerId)
+        .first<{ take_id: string }>();
+      if (!job) continue;
+
+      const claim = await this.db
+        .prepare(
+          `UPDATE jobs SET status = 'running', runner_id = ?, updated_at = ?
+           WHERE id = ? AND tenant_id = ? AND status = 'queued' AND (runner_id IS NULL OR runner_id = ?)`
+        )
+        .bind(runnerId, now, jobId, tenantId, runnerId)
+        .run();
+      if ((claim.meta?.changes || 0) > 0) {
+        jobsAcked += 1;
+        await this.db
+          .prepare(`UPDATE takes SET status = 'generating', stage = 'Starting...', updated_at = ? WHERE id = ? AND tenant_id = ?`)
+          .bind(now, job.take_id, tenantId)
+          .run();
+      }
+    }
+
+    for (const msgId of messageIds) {
+      const ack = await this.db
+        .prepare(`UPDATE outbound_messages SET acked = 1 WHERE id = ? AND runner_id = ? AND tenant_id = ? AND acked = 0`)
+        .bind(msgId, runnerId, tenantId)
+        .run();
+      if ((ack.meta?.changes || 0) > 0) {
+        messagesAcked += 1;
+      }
+    }
+
+    return { jobs_acked: jobsAcked, messages_acked: messagesAcked };
+  }
+
+  async enqueueOutboundMessage(params: {
+    tenant_id: string;
+    runner_id: string;
+    kind: string;
+    payload: Record<string, unknown>;
+  }): Promise<OutboundMessageRecord> {
+    const id = crypto.randomUUID();
+    const now = nowSec();
+    await this.db
+      .prepare(
+        `INSERT INTO outbound_messages (id, tenant_id, runner_id, kind, payload_json, acked, created_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?)`
+      )
+      .bind(id, params.tenant_id, params.runner_id, params.kind, JSON.stringify(params.payload), now)
+      .run();
+    return {
+      id,
+      tenant_id: params.tenant_id,
+      runner_id: params.runner_id,
+      kind: params.kind,
+      payload: params.payload,
+      acked: false,
+      created_at: now
+    };
+  }
+
+  async recordRunnerMessage(params: {
+    tenant_id: string;
+    runner_id: string;
+    client_message_id: string;
+    kind: string;
+    payload: Record<string, unknown>;
+  }): Promise<{ id: string; client_message_id: string; created: boolean }> {
+    const existing = await this.db
+      .prepare(`SELECT id, client_message_id, tenant_id FROM runner_messages WHERE runner_id = ? AND client_message_id = ?`)
+      .bind(params.runner_id, params.client_message_id)
+      .first<{ id: string; client_message_id: string; tenant_id: string }>();
+
+    if (existing) {
+      if (existing.tenant_id !== params.tenant_id) {
+        throw new Error(`Runner message '${params.client_message_id}' belongs to another tenant`);
+      }
+      return { id: existing.id, client_message_id: existing.client_message_id, created: false };
+    }
+
+    const id = crypto.randomUUID();
+    const now = nowSec();
+    await this.db
+      .prepare(
+        `INSERT INTO runner_messages (id, tenant_id, runner_id, client_message_id, kind, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(id, params.tenant_id, params.runner_id, params.client_message_id, params.kind, JSON.stringify(params.payload), now)
+      .run();
+
+    await this.heartbeatRunner(params.runner_id, params.tenant_id);
+
+    const p = params.payload;
+    const jobId = typeof p.job_id === 'string' ? p.job_id : null;
+    if (jobId) {
+      if (params.kind === 'job_progress') {
+        const progress = typeof p.progress === 'number' ? p.progress : 0;
+        const stage = typeof p.stage === 'string' ? p.stage : undefined;
+        await this.updateJobProgress(jobId, params.tenant_id, progress, stage);
+      } else if (params.kind === 'job_complete') {
+        const asset = typeof p.asset_id === 'string' ? p.asset_id : typeof p.image === 'string' ? p.image : undefined;
+        await this.completeJob(
+          jobId,
+          params.tenant_id,
+          'completed',
+          asset,
+          undefined,
+          typeof p.elapsed_seconds === 'number' ? p.elapsed_seconds : undefined
+        );
+      } else if (params.kind === 'job_failed') {
+        const errMsg = typeof p.error === 'string' ? p.error : 'Failed';
+        await this.completeJob(jobId, params.tenant_id, 'failed', undefined, errMsg);
+      }
+    }
+
+    return { id, client_message_id: params.client_message_id, created: true };
+  }
+
+  async listRunnerReceipts(tenantId: string, runnerId: string): Promise<RunnerMessageReceiptRecord[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM runner_messages
+         WHERE tenant_id = ? AND runner_id = ?
+         ORDER BY created_at DESC LIMIT 100`
+      )
+      .bind(tenantId, runnerId)
+      .all<Record<string, unknown>>();
+    return (res.results || []).map((r) => ({
+      id: String(r.id),
+      tenant_id: String(r.tenant_id),
+      runner_id: String(r.runner_id),
+      client_message_id: String(r.client_message_id),
+      kind: String(r.kind),
+      payload: safeJson<Record<string, unknown>>(String(r.payload_json || '{}'), {}),
+      created_at: Number(r.created_at || 0)
+    }));
   }
 
   async updateJobProgress(jobId: string, tenantId: string, progress: number, stage?: string): Promise<boolean> {
@@ -212,8 +493,8 @@ export class D1RtiStore implements RtiStore {
     if (!job) return false;
     const now = nowSec();
     await this.db
-      .prepare('UPDATE takes SET progress = ?, stage = COALESCE(?, stage), updated_at = ? WHERE id = ?')
-      .bind(Math.min(100, Math.max(0, Math.round(progress))), stage || null, now, job.take_id)
+      .prepare('UPDATE takes SET progress = ?, stage = COALESCE(?, stage), updated_at = ? WHERE id = ? AND tenant_id = ?')
+      .bind(Math.min(100, Math.max(0, Math.round(progress))), stage || null, now, job.take_id, tenantId)
       .run();
     return true;
   }
@@ -233,12 +514,14 @@ export class D1RtiStore implements RtiStore {
     if (!job) return false;
     const now = nowSec();
     await this.db.batch([
-      this.db.prepare('UPDATE jobs SET status = ?, updated_at = ? WHERE id = ?').bind(status, now, jobId),
+      this.db
+        .prepare('UPDATE jobs SET status = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+        .bind(status, now, jobId, tenantId),
       this.db
         .prepare(
           `UPDATE takes
            SET status = ?, progress = ?, stage = ?, image = COALESCE(?, image), error_message = ?, elapsed_seconds = COALESCE(?, elapsed_seconds), updated_at = ?
-           WHERE id = ?`
+           WHERE id = ? AND tenant_id = ?`
         )
         .bind(
           status,
@@ -248,7 +531,8 @@ export class D1RtiStore implements RtiStore {
           errorMessage || null,
           elapsedSeconds ?? null,
           now,
-          job.take_id
+          job.take_id,
+          tenantId
         )
     ]);
     return true;
@@ -256,6 +540,10 @@ export class D1RtiStore implements RtiStore {
 
   async cancelJobOrTake(id: string, tenantId: string): Promise<boolean> {
     const now = nowSec();
+    const jobRow = await this.db
+      .prepare(`SELECT id, runner_id, take_id FROM jobs WHERE (id = ? OR take_id = ?) AND tenant_id = ? LIMIT 1`)
+      .bind(id, id, tenantId)
+      .first<{ id: string; runner_id: string | null; take_id: string }>();
     const res1 = await this.db
       .prepare(`UPDATE jobs SET status = 'cancelled', updated_at = ? WHERE (id = ? OR take_id = ?) AND tenant_id = ?`)
       .bind(now, id, id, tenantId)
@@ -264,15 +552,32 @@ export class D1RtiStore implements RtiStore {
       .prepare(`UPDATE takes SET status = 'cancelled', stage = 'Cancelled', updated_at = ? WHERE id = ? AND tenant_id = ?`)
       .bind(now, id, tenantId)
       .run();
+    if (jobRow?.runner_id) {
+      await this.enqueueOutboundMessage({
+        tenant_id: tenantId,
+        runner_id: jobRow.runner_id,
+        kind: 'cancel_job',
+        payload: { job_id: jobRow.id, take_id: jobRow.take_id }
+      });
+    }
     return (res1.meta?.changes || 0) + (res2.meta?.changes || 0) > 0;
   }
 
   async upsertProfile(profile: ProfileRecord): Promise<ProfileRecord> {
+    const existing = await this.db
+      .prepare('SELECT tenant_id FROM profiles WHERE id = ?')
+      .bind(profile.id)
+      .first<{ tenant_id: string }>();
+    if (existing && existing.tenant_id !== profile.tenant_id) {
+      throw new Error(`Profile '${profile.id}' belongs to another tenant`);
+    }
+
     await this.db
       .prepare(
         `INSERT INTO profiles (id, tenant_id, name, data_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name, data_json = excluded.data_json, updated_at = excluded.updated_at`
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, data_json = excluded.data_json, updated_at = excluded.updated_at
+         WHERE profiles.tenant_id = excluded.tenant_id`
       )
       .bind(profile.id, profile.tenant_id, profile.name, JSON.stringify(profile.data), profile.created_at, profile.updated_at)
       .run();
@@ -343,7 +648,8 @@ export class D1RtiStore implements RtiStore {
       progress: Number(row.progress || 0),
       image: row.image ? String(row.image) : null,
       error_message: row.error_message ? String(row.error_message) : null,
-      elapsed_seconds: row.elapsed_seconds !== null && row.elapsed_seconds !== undefined ? Number(row.elapsed_seconds) : null,
+      elapsed_seconds:
+        row.elapsed_seconds !== null && row.elapsed_seconds !== undefined ? Number(row.elapsed_seconds) : null,
       metadata: safeJson<Record<string, unknown>>(String(row.metadata_json || '{}'), {}),
       created_at: Number(row.created_at || 0),
       updated_at: Number(row.updated_at || 0)
@@ -355,6 +661,8 @@ export class MemoryRtiStore implements RtiStore {
   private runners = new Map<string, RunnerRecord>();
   private takes = new Map<string, TakeRecord>();
   private jobs = new Map<string, JobRecord>();
+  private outboundMessages = new Map<string, OutboundMessageRecord>();
+  private runnerMessages = new Map<string, RunnerMessageReceiptRecord>();
   private profiles = new Map<string, ProfileRecord>();
   private quotas = new Map<string, number>();
 
@@ -362,25 +670,63 @@ export class MemoryRtiStore implements RtiStore {
     return [...this.runners.values()].filter((r) => r.tenant_id === tenantId);
   }
 
+  async getRunner(id: string, tenantId: string): Promise<RunnerRecord | null> {
+    const r = this.runners.get(id);
+    return r && r.tenant_id === tenantId ? { ...r } : null;
+  }
+
   async upsertRunner(runner: RunnerRecord): Promise<RunnerRecord> {
+    const existing = this.runners.get(runner.id);
+    if (existing && existing.tenant_id !== runner.tenant_id) {
+      throw new Error(`Runner '${runner.id}' belongs to another tenant`);
+    }
     this.runners.set(runner.id, { ...runner });
     return runner;
+  }
+
+  async updateRunner(
+    id: string,
+    tenantId: string,
+    patch: {
+      name?: string;
+      status?: string;
+      capabilities?: Record<string, unknown>;
+      inventory?: Array<Record<string, unknown>>;
+      auto_unload_models?: boolean;
+    }
+  ): Promise<RunnerRecord | null> {
+    const existing = this.runners.get(id);
+    if (!existing || existing.tenant_id !== tenantId) return null;
+    const now = nowSec();
+    const updated: RunnerRecord = {
+      ...existing,
+      name: patch.name ?? existing.name,
+      status: patch.status ?? existing.status,
+      capabilities: patch.capabilities ?? existing.capabilities,
+      inventory: patch.inventory ?? existing.inventory,
+      auto_unload_models: patch.auto_unload_models ?? existing.auto_unload_models,
+      last_seen_at: now,
+      updated_at: now
+    };
+    this.runners.set(id, updated);
+    return { ...updated };
   }
 
   async heartbeatRunner(
     id: string,
     tenantId: string,
     inventory?: Array<Record<string, unknown>>,
-    capabilities?: Record<string, unknown>
-  ): Promise<boolean> {
+    capabilities?: Record<string, unknown>,
+    status = 'online'
+  ): Promise<RunnerRecord | null> {
     const existing = this.runners.get(id);
-    if (!existing || existing.tenant_id !== tenantId) return false;
-    existing.status = 'online';
+    if (!existing || existing.tenant_id !== tenantId) return null;
+    existing.status = status;
     existing.last_seen_at = nowSec();
     existing.updated_at = nowSec();
     if (inventory) existing.inventory = inventory;
     if (capabilities) existing.capabilities = capabilities;
-    return true;
+    return { ...existing };
   }
 
   async createTakeAndJob(take: TakeRecord, job: JobRecord): Promise<void> {
@@ -410,7 +756,7 @@ export class MemoryRtiStore implements RtiStore {
     next.runner_id = runnerId;
     next.updated_at = nowSec();
     const take = this.takes.get(next.take_id);
-    if (take) {
+    if (take && take.tenant_id === tenantId) {
       take.status = 'generating';
       take.stage = 'Claimed by runner';
       take.updated_at = nowSec();
@@ -418,11 +764,146 @@ export class MemoryRtiStore implements RtiStore {
     return { ...next };
   }
 
+  async fetchRunnerInbox(
+    tenantId: string,
+    runnerId: string
+  ): Promise<{ jobs: JobRecord[]; messages: OutboundMessageRecord[] }> {
+    const jobs = [...this.jobs.values()]
+      .filter((j) => j.tenant_id === tenantId && j.status === 'queued' && (!j.runner_id || j.runner_id === runnerId))
+      .sort((a, b) => b.priority - a.priority || a.created_at - b.created_at)
+      .map((j) => ({ ...j }));
+
+    const messages = [...this.outboundMessages.values()]
+      .filter((m) => m.tenant_id === tenantId && m.runner_id === runnerId && !m.acked)
+      .sort((a, b) => a.created_at - b.created_at)
+      .map((m) => ({ ...m }));
+
+    return { jobs, messages };
+  }
+
+  async ackRunnerInbox(
+    tenantId: string,
+    runnerId: string,
+    jobIds: string[],
+    messageIds: string[]
+  ): Promise<{ jobs_acked: number; messages_acked: number }> {
+    let jobsAcked = 0;
+    let messagesAcked = 0;
+    const now = nowSec();
+
+    for (const jobId of jobIds) {
+      const job = this.jobs.get(jobId);
+      if (!job || job.tenant_id !== tenantId || job.status !== 'queued') continue;
+      if (job.runner_id && job.runner_id !== runnerId) continue;
+      job.status = 'running';
+      job.runner_id = runnerId;
+      job.updated_at = now;
+      jobsAcked += 1;
+      const take = this.takes.get(job.take_id);
+      if (take && take.tenant_id === tenantId) {
+        take.status = 'generating';
+        take.stage = 'Starting...';
+        take.updated_at = now;
+      }
+    }
+
+    for (const msgId of messageIds) {
+      const msg = this.outboundMessages.get(msgId);
+      if (msg && msg.tenant_id === tenantId && msg.runner_id === runnerId && !msg.acked) {
+        msg.acked = true;
+        messagesAcked += 1;
+      }
+    }
+
+    return { jobs_acked: jobsAcked, messages_acked: messagesAcked };
+  }
+
+  async enqueueOutboundMessage(params: {
+    tenant_id: string;
+    runner_id: string;
+    kind: string;
+    payload: Record<string, unknown>;
+  }): Promise<OutboundMessageRecord> {
+    const rec: OutboundMessageRecord = {
+      id: crypto.randomUUID(),
+      tenant_id: params.tenant_id,
+      runner_id: params.runner_id,
+      kind: params.kind,
+      payload: params.payload,
+      acked: false,
+      created_at: nowSec()
+    };
+    this.outboundMessages.set(rec.id, rec);
+    return { ...rec };
+  }
+
+  async recordRunnerMessage(params: {
+    tenant_id: string;
+    runner_id: string;
+    client_message_id: string;
+    kind: string;
+    payload: Record<string, unknown>;
+  }): Promise<{ id: string; client_message_id: string; created: boolean }> {
+    const dedupKey = `${params.runner_id}:${params.client_message_id}`;
+    const existing = this.runnerMessages.get(dedupKey);
+    if (existing) {
+      if (existing.tenant_id !== params.tenant_id) {
+        throw new Error(`Runner message '${params.client_message_id}' belongs to another tenant`);
+      }
+      return { id: existing.id, client_message_id: existing.client_message_id, created: false };
+    }
+
+    const rec: RunnerMessageReceiptRecord = {
+      id: crypto.randomUUID(),
+      tenant_id: params.tenant_id,
+      runner_id: params.runner_id,
+      client_message_id: params.client_message_id,
+      kind: params.kind,
+      payload: params.payload,
+      created_at: nowSec()
+    };
+    this.runnerMessages.set(dedupKey, rec);
+    await this.heartbeatRunner(params.runner_id, params.tenant_id);
+
+    const p = params.payload;
+    const jobId = typeof p.job_id === 'string' ? p.job_id : null;
+    if (jobId) {
+      if (params.kind === 'job_progress') {
+        const progress = typeof p.progress === 'number' ? p.progress : 0;
+        const stage = typeof p.stage === 'string' ? p.stage : undefined;
+        await this.updateJobProgress(jobId, params.tenant_id, progress, stage);
+      } else if (params.kind === 'job_complete') {
+        const asset = typeof p.asset_id === 'string' ? p.asset_id : typeof p.image === 'string' ? p.image : undefined;
+        await this.completeJob(
+          jobId,
+          params.tenant_id,
+          'completed',
+          asset,
+          undefined,
+          typeof p.elapsed_seconds === 'number' ? p.elapsed_seconds : undefined
+        );
+      } else if (params.kind === 'job_failed') {
+        const errMsg = typeof p.error === 'string' ? p.error : 'Failed';
+        await this.completeJob(jobId, params.tenant_id, 'failed', undefined, errMsg);
+      }
+    }
+
+    return { id: rec.id, client_message_id: rec.client_message_id, created: true };
+  }
+
+  async listRunnerReceipts(tenantId: string, runnerId: string): Promise<RunnerMessageReceiptRecord[]> {
+    return [...this.runnerMessages.values()]
+      .filter((r) => r.tenant_id === tenantId && r.runner_id === runnerId)
+      .sort((a, b) => b.created_at - a.created_at)
+      .slice(0, 100)
+      .map((r) => ({ ...r }));
+  }
+
   async updateJobProgress(jobId: string, tenantId: string, progress: number, stage?: string): Promise<boolean> {
     const job = this.jobs.get(jobId);
     if (!job || job.tenant_id !== tenantId) return false;
     const take = this.takes.get(job.take_id);
-    if (take) {
+    if (take && take.tenant_id === tenantId) {
       take.progress = progress;
       if (stage) take.stage = stage;
       take.updated_at = nowSec();
@@ -443,7 +924,7 @@ export class MemoryRtiStore implements RtiStore {
     job.status = status;
     job.updated_at = nowSec();
     const take = this.takes.get(job.take_id);
-    if (take) {
+    if (take && take.tenant_id === tenantId) {
       take.status = status;
       take.progress = status === 'completed' ? 100 : 0;
       take.stage = status === 'completed' ? 'Completed' : errorMessage || 'Failed';
@@ -461,6 +942,14 @@ export class MemoryRtiStore implements RtiStore {
       if (j.tenant_id === tenantId && (j.id === id || j.take_id === id)) {
         j.status = 'cancelled';
         changed = true;
+        if (j.runner_id) {
+          await this.enqueueOutboundMessage({
+            tenant_id: tenantId,
+            runner_id: j.runner_id,
+            kind: 'cancel_job',
+            payload: { job_id: j.id, take_id: j.take_id }
+          });
+        }
       }
     }
     const t = this.takes.get(id);
@@ -473,6 +962,10 @@ export class MemoryRtiStore implements RtiStore {
   }
 
   async upsertProfile(profile: ProfileRecord): Promise<ProfileRecord> {
+    const existing = this.profiles.get(profile.id);
+    if (existing && existing.tenant_id !== profile.tenant_id) {
+      throw new Error(`Profile '${profile.id}' belongs to another tenant`);
+    }
     this.profiles.set(profile.id, { ...profile });
     return profile;
   }

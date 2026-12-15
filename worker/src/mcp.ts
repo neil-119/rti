@@ -1,181 +1,39 @@
-import { assertSafetensorsModelId, RTI_MODEL_CATALOG } from './catalog.ts';
+import {
+  MCP_PROTOCOL_VERSION,
+  MCP_TOOLS,
+  type McpToolDefinition,
+  mcpToolError,
+  SAFETENSORS_MODEL_CATALOG,
+  validateSafetensorsModelId,
+  validateSafetensorsPolicy,
+  validateToolArgs
+} from '@rti/protocol';
 import type { AuthContext, JobRecord, ProfileRecord, RtiStore, TakeRecord } from './types.ts';
 
-export const MCP_PROTOCOL_VERSION = '2025-03-26';
+export { MCP_PROTOCOL_VERSION, MCP_TOOLS };
 
-export const MCP_TOOLS = [
-  {
-    name: 'rti_list_runners',
-    description: 'List connected local GPU runners, their online status, and installed .safetensors model inventory.',
-    inputSchema: { type: 'object', properties: {} }
-  },
-  {
-    name: 'rti_get_model_catalog',
-    description: 'List supported RTI .safetensors-only models and recommended GPU-tiered defaults.',
-    inputSchema: { type: 'object', properties: {} }
-  },
-  {
-    name: 'rti_generate_take',
-    description:
-      'Queue a video+audio, voice, or keyframe take on a local GPU runner (pi-H3 4-step DWD, MiniMax-H3, Ming 3.0 TTS). Strictly .safetensors-only.',
-    inputSchema: {
-      type: 'object',
-      required: ['prompt'],
-      properties: {
-        prompt: { type: 'string' },
-        label: { type: 'string' },
-        model_id: { type: 'string' },
-        aspect_ratio: { type: 'string' },
-        duration_sec: { type: 'number' },
-        seed: { type: 'integer' },
-        profile_id: { type: 'string' },
-        first_frame_path: { type: 'string' },
-        last_frame_path: { type: 'string' },
-        reference_image_paths: { type: 'array', items: { type: 'string' } },
-        reference_audio_path: { type: 'string' },
-        runner_id: { type: 'string' }
-      }
-    }
-  },
-  {
-    name: 'rti_generate_image',
-    description: 'Generate a still image via pure-Rust Candle SenseNova-U1.6-8B-MoT (.safetensors-only).',
-    inputSchema: {
-      type: 'object',
-      required: ['prompt'],
-      properties: {
-        prompt: { type: 'string' },
-        label: { type: 'string' },
-        model_id: { type: 'string' },
-        fast_lora: { type: 'string', enum: ['4step', '8step', 'none'] },
-        aspect_ratio: { type: 'string' },
-        width: { type: 'integer' },
-        height: { type: 'integer' },
-        steps: { type: 'integer' },
-        seed: { type: 'integer' },
-        runner_id: { type: 'string' }
-      }
-    }
-  },
-  {
-    name: 'rti_edit_image',
-    description: 'Edit an existing image using SenseNova-U1.6-8B-MoT single or multi-reference conditioning.',
-    inputSchema: {
-      type: 'object',
-      required: ['prompt'],
-      properties: {
-        prompt: { type: 'string' },
-        source_take_id: { type: 'string' },
-        source_asset_id: { type: 'string' },
-        reference_image_paths: { type: 'array', items: { type: 'string' } },
-        model_id: { type: 'string' },
-        fast_lora: { type: 'string', enum: ['4step', '8step', 'none'] },
-        width: { type: 'integer' },
-        height: { type: 'integer' },
-        aspect_ratio: { type: 'string' },
-        label: { type: 'string' },
-        runner_id: { type: 'string' }
-      }
-    }
-  },
-  {
-    name: 'rti_generate_music',
-    description: 'Generate 48 kHz stereo music or film score via ACE-Step 1.5 (.safetensors-only).',
-    inputSchema: {
-      type: 'object',
-      required: ['prompt'],
-      properties: {
-        prompt: { type: 'string' },
-        lyrics: { type: 'string' },
-        duration_sec: { type: 'number' },
-        bpm: { type: 'integer' },
-        keyscale: { type: 'string' },
-        seed: { type: 'integer' },
-        label: { type: 'string' },
-        runner_id: { type: 'string' }
-      }
-    }
-  },
-  {
-    name: 'rti_upscale_take',
-    description:
-      'Upscale and restore a video or image take with pure-Rust + CUDA SeedVR2 (always-on causal temporal VAE slicing). Recommended for video: batch_size=49, temporal_overlap=9, tile_size=1024, color_fix="wavelet".',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        source_take_id: { type: 'string' },
-        source_asset_id: { type: 'string' },
-        model_id: { type: 'string' },
-        target_resolution: { type: 'integer' },
-        aspect_ratio: { type: 'string' },
-        batch_size: { type: 'integer', minimum: 1, maximum: 97 },
-        temporal_overlap: { type: 'integer', minimum: 0, maximum: 32 },
-        tile_size: { type: 'integer', minimum: 256, maximum: 2048 },
-        tile_overlap: { type: 'integer' },
-        color_fix: { type: 'string', enum: ['wavelet', 'adain', 'none'] },
-        steps: { type: 'integer' },
-        label: { type: 'string' },
-        runner_id: { type: 'string' }
-      }
-    }
-  },
-  {
-    name: 'rti_get_job_status',
-    description: 'Inspect status, progress, and output asset URL of a take or job.',
-    inputSchema: {
-      type: 'object',
-      required: ['id'],
-      properties: { id: { type: 'string' } }
-    }
-  },
-  {
-    name: 'rti_list_takes',
-    description: 'List recent generated takes and their asset URLs.',
-    inputSchema: {
-      type: 'object',
-      properties: { limit: { type: 'integer' } }
-    }
-  },
-  {
-    name: 'rti_get_asset',
-    description: 'Return the streamable asset URL for a completed take or filename.',
-    inputSchema: {
-      type: 'object',
-      required: ['asset_id'],
-      properties: { asset_id: { type: 'string' } }
-    }
-  },
-  {
-    name: 'rti_cancel_job',
-    description: 'Cancel a queued or running job/take.',
-    inputSchema: {
-      type: 'object',
-      required: ['id'],
-      properties: { id: { type: 'string' } }
-    }
-  },
-  {
-    name: 'rti_upsert_profile',
-    description: 'Create or update a Continuity Profile (character/set bible, forbidden_terms, audio_policy).',
-    inputSchema: {
-      type: 'object',
-      required: ['name'],
-      properties: {
-        id: { type: 'string' },
-        name: { type: 'string' },
-        character_bible: { type: 'string' },
-        forbidden_terms: { type: 'array', items: { type: 'string' } },
-        audio_policy: { type: 'string' },
-        reference_image_paths: { type: 'array', items: { type: 'string' } }
-      }
-    }
-  },
-  {
-    name: 'rti_list_profiles',
-    description: 'List saved Continuity Profiles.',
-    inputSchema: { type: 'object', properties: {} }
-  }
-];
+const WORKER_SUPPORTED_TOOL_NAMES = new Set([
+  'rti_list_runners',
+  'rti_get_model_catalog',
+  'rti_generate_take',
+  'rti_generate_image',
+  'rti_edit_image',
+  'rti_generate_music',
+  'rti_upscale_take',
+  'rti_get_job_status',
+  'rti_list_takes',
+  'rti_get_asset',
+  'rti_cancel_job',
+  'rti_upsert_profile',
+  'rti_get_profile',
+  'rti_list_profiles'
+]);
+
+export const WORKER_MCP_TOOLS: McpToolDefinition[] = MCP_TOOLS.filter((t) =>
+  WORKER_SUPPORTED_TOOL_NAMES.has(t.name)
+);
+
+const TOOL_SCHEMA_MAP = new Map<string, McpToolDefinition>(MCP_TOOLS.map((t) => [t.name, t]));
 
 function nowSec(): number {
   return Math.floor(Date.now() / 1000);
@@ -188,13 +46,30 @@ export async function executeMcpTool(
   name: string,
   args: Record<string, unknown>
 ): Promise<unknown> {
+  if (!WORKER_SUPPORTED_TOOL_NAMES.has(name)) {
+    const known = TOOL_SCHEMA_MAP.has(name);
+    throw new Error(
+      known
+        ? `Tool '${name}' requires local FFmpeg/HTML control-plane execution and is unavailable on stateless Workers.`
+        : `Unknown MCP tool: ${name}`
+    );
+  }
+
+  const schemaDef = TOOL_SCHEMA_MAP.get(name);
+  if (schemaDef) {
+    const err = validateToolArgs(schemaDef.inputSchema, args);
+    if (err) {
+      throw new Error(err);
+    }
+  }
+
   switch (name) {
     case 'rti_list_runners': {
       const runners = await store.listRunners(auth.tenantId);
       return { runners, count: runners.length };
     }
     case 'rti_get_model_catalog': {
-      return { models: RTI_MODEL_CATALOG, policy: 'strictly_safetensors_only' };
+      return { models: SAFETENSORS_MODEL_CATALOG, policy: 'strictly_safetensors_only' };
     }
     case 'rti_generate_take':
     case 'rti_generate_image':
@@ -204,7 +79,7 @@ export async function executeMcpTool(
       const now = nowSec();
       const takeId = crypto.randomUUID();
       const jobId = crypto.randomUUID();
-      let modelId =
+      const modelId =
         typeof args.model_id === 'string' && args.model_id.trim()
           ? args.model_id.trim()
           : name === 'rti_generate_image' || name === 'rti_edit_image'
@@ -213,9 +88,10 @@ export async function executeMcpTool(
               ? 'ace-music-v1-flash.safetensors'
               : name === 'rti_upscale_take'
                 ? 'seedvr2-3b-int8-convrot.safetensors'
-                : 'minimax-h3-pi-4step-dwd.safetensors';
+                : 'minimax-h3-pi-4step-dwd-int8.safetensors';
 
-      assertSafetensorsModelId(modelId);
+      validateSafetensorsModelId(modelId);
+      validateSafetensorsPolicy({ ...args, model_id: modelId });
 
       let sourceAssetId = typeof args.source_asset_id === 'string' ? args.source_asset_id.trim() : '';
       if (!sourceAssetId && typeof args.source_take_id === 'string' && args.source_take_id.trim()) {
@@ -226,7 +102,11 @@ export async function executeMcpTool(
         sourceAssetId = src.image;
       }
 
-      if ((name === 'rti_edit_image' || name === 'rti_upscale_take') && !sourceAssetId && !Array.isArray(args.reference_image_paths)) {
+      if (
+        (name === 'rti_edit_image' || name === 'rti_upscale_take') &&
+        !sourceAssetId &&
+        !Array.isArray(args.reference_image_paths)
+      ) {
         throw new Error(`${name} requires source_take_id or source_asset_id`);
       }
 
@@ -288,23 +168,23 @@ export async function executeMcpTool(
       const id = String(args.id || '').trim();
       const take = await store.getTake(id, auth.tenantId);
       if (!take) {
-        return { error: `Job or Take not found for ID: ${id}` };
+        throw new Error(`Job or Take not found for ID: ${id}`);
       }
       return {
         take,
-        asset_url: take.image ? `${baseUrl}/assets/${take.image}` : null
+        asset_url: take.image ? `${baseUrl}/assets/${encodeURIComponent(take.image)}` : null
       };
     }
     case 'rti_list_takes': {
       const limit = typeof args.limit === 'number' ? args.limit : 50;
       const takes = await store.listTakes(auth.tenantId, limit);
       return {
-        takes: takes.map((t) => ({ ...t, asset_url: t.image ? `${baseUrl}/assets/${t.image}` : null })),
+        takes: takes.map((t) => ({ ...t, asset_url: t.image ? `${baseUrl}/assets/${encodeURIComponent(t.image)}` : null })),
         count: takes.length
       };
     }
     case 'rti_get_asset': {
-      const assetId = String(args.asset_id || '').trim();
+      const assetId = String(args.asset_id || args.id || '').trim();
       return { asset_id: assetId, url: `${baseUrl}/assets/${encodeURIComponent(assetId)}` };
     }
     case 'rti_cancel_job': {
@@ -318,12 +198,20 @@ export async function executeMcpTool(
       const profile: ProfileRecord = {
         id,
         tenant_id: auth.tenantId,
-        name: String(args.name || 'Untitled Profile').trim(),
+        name: String(args.name || id).trim(),
         data: { ...args, id },
         created_at: now,
         updated_at: now
       };
       await store.upsertProfile(profile);
+      return { profile };
+    }
+    case 'rti_get_profile': {
+      const id = String(args.id || '').trim();
+      const profile = await store.getProfile(id, auth.tenantId);
+      if (!profile) {
+        throw new Error(`Profile '${id}' not found`);
+      }
       return { profile };
     }
     case 'rti_list_profiles': {
@@ -363,7 +251,7 @@ export async function handleMcpJsonRpc(
     }
 
     if (method === 'tools/list') {
-      return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
+      return { jsonrpc: '2.0', id, result: { tools: WORKER_MCP_TOOLS } };
     }
 
     if (method === 'resources/list') {
@@ -384,7 +272,7 @@ export async function handleMcpJsonRpc(
       const uri = String(params.uri || '');
       let data: unknown;
       if (uri === 'rti://runners') data = await store.listRunners(auth.tenantId);
-      else if (uri === 'rti://catalog') data = RTI_MODEL_CATALOG;
+      else if (uri === 'rti://catalog') data = SAFETENSORS_MODEL_CATALOG;
       else if (uri === 'rti://takes') data = await store.listTakes(auth.tenantId);
       else throw new Error(`Unknown resource URI: ${uri}`);
       return {
@@ -404,7 +292,9 @@ export async function handleMcpJsonRpc(
         jsonrpc: '2.0',
         id,
         result: {
-          content: [{ type: 'text', text: JSON.stringify(output, null, 2) }]
+          content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
+          structuredContent: output,
+          isError: false
         }
       };
     }
@@ -419,7 +309,7 @@ export async function handleMcpJsonRpc(
     return {
       jsonrpc: '2.0',
       id,
-      error: { code: -32000, message }
+      result: mcpToolError(message)
     };
   }
 }

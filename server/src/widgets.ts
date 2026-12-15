@@ -1,3 +1,4 @@
+import { SAFETENSORS_MODEL_CATALOG } from '@rti/protocol';
 import { TakeRecord } from './db.js';
 
 export interface TimelineShotItem {
@@ -54,6 +55,43 @@ function escapeHtml(str: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function safeJsonForScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+const VALID_BADGE_STATUSES = new Set(['pending', 'queued', 'generating', 'completed', 'failed', 'cancelled']);
+
+function sanitizeBadgeStatus(status: string | undefined | null): string {
+  const s = String(status || '').trim().toLowerCase();
+  return VALID_BADGE_STATUSES.has(s) ? s : 'pending';
+}
+
+function clampProgressPct(progress: number | undefined | null): number {
+  const n = typeof progress === 'number' && Number.isFinite(progress) ? progress : 0;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function isCatalogModelSelected(modelId: string, defaultModelId: string): boolean {
+  if (modelId === defaultModelId) return true;
+  if (defaultModelId === 'minimax-h3' && modelId === 'minimax-h3-fl2va-int8.safetensors') return true;
+  if (defaultModelId.includes('pi-4step-dwd') && modelId.includes('pi-4step-dwd')) return true;
+  if (
+    (defaultModelId.includes('pi-2step-dwd') ||
+      (defaultModelId.includes('pi-h3') && !defaultModelId.includes('4step'))) &&
+    modelId.includes('pi-2step-dwd')
+  ) {
+    return true;
+  }
+  if (defaultModelId.includes('ref2va') && modelId.includes('ref2va')) return true;
+  if (defaultModelId.includes('fl2va') && modelId.includes('fl2va')) return true;
+  return false;
 }
 
 export function renderTakeConfigWidget(opts: WidgetOptions = {}): string {
@@ -320,22 +358,11 @@ export function renderTakeConfigWidget(opts: WidgetOptions = {}): string {
         <div>
           <label for="preset">Model Checkpoint (.safetensors only)</label>
           <select id="preset" name="preset">
-            <option value="minimax-h3-fl2va-int8.safetensors" ${
-              defaultModelId.includes('fl2va') || defaultModelId === 'minimax-h3' ? 'selected' : ''
-            }>MiniMax H3 Video+Audio (T2VA / FL2VA INT8 ConvRot .safetensors)</option>
-            <option value="minimax-h3-pi-4step-dwd-int8.safetensors" ${
-              defaultModelId.includes('pi-4step-dwd') ? 'selected' : ''
-            }>Lakonik pi-H3 4-Step DWD (High Fidelity, No Video VAE .safetensors)</option>
-            <option value="minimax-h3-pi-2step-dwd-int8.safetensors" ${
-              defaultModelId.includes('pi-2step-dwd') || (defaultModelId.includes('pi-h3') && !defaultModelId.includes('4step')) ? 'selected' : ''
-            }>Lakonik pi-H3 2-Step DWD (10× Faster Draft, No Video VAE .safetensors)</option>
-            <option value="minimax-h3-ref2va-int8.safetensors" ${
-              defaultModelId.includes('ref2va') ? 'selected' : ''
-            }>MiniMax H3 Ref2VA Multi-Reference (.safetensors)</option>
-            <option value="minimax-h3-fastvideo-8step.safetensors">FastVideo FastH3 8-Step Distilled (.safetensors)</option>
-            <option value="wan-2.1-t2v-14b-fp8.safetensors">Wan 2.1 14B Cinema (.safetensors)</option>
-            <option value="ming-3.0-tts-0.5b.safetensors">Ming 3.0 TTS Voice Synth (.safetensors)</option>
-            <option value="sdxl-base-1.0.safetensors">SDXL 1.0 Keyframe Generator (.safetensors)</option>
+            ${SAFETENSORS_MODEL_CATALOG.map((m) => {
+              const selectedAttr = isCatalogModelSelected(m.model_id, defaultModelId) ? ' selected' : '';
+              const recTag = m.recommended ? ' [Recommended]' : '';
+              return `<option value="${escapeHtml(m.model_id)}"${selectedAttr}>${escapeHtml(m.family)}${escapeHtml(recTag)} (.safetensors)</option>`;
+            }).join('\n            ')}
           </select>
         </div>
       </div>
@@ -408,7 +435,7 @@ export function renderTakeConfigWidget(opts: WidgetOptions = {}): string {
   </div>
 
   <script>
-    const BASE_URL = ${JSON.stringify(baseUrl)};
+    const BASE_URL = ${safeJsonForScript(baseUrl)};
 
     // Pills logic
     function setupPillGroup(containerId, hiddenInputId) {
@@ -522,7 +549,13 @@ export function renderTakeConfigWidget(opts: WidgetOptions = {}): string {
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Failed to dispatch take');
 
-        statusBox.innerHTML = '✓ Take queued successfully: <strong>' + data.id + '</strong>. Ask in chat to monitor progress or preview playback.';
+        const strongId = document.createElement('strong');
+        strongId.textContent = String(data.id || '');
+        statusBox.replaceChildren(
+          document.createTextNode('✓ Take queued successfully: '),
+          strongId,
+          document.createTextNode('. Ask in chat to monitor progress or preview playback.')
+        );
       } catch (err) {
         statusBox.textContent = '✕ Error: ' + err.message;
       }
@@ -656,7 +689,7 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
     .progress-bar-fill {
       height: 100%;
       background: linear-gradient(90deg, var(--accent) 0%, var(--cyan) 100%);
-      width: ${take ? take.progress : 0}%;
+      width: ${clampProgressPct(take?.progress)}%;
       transition: width 0.3s ease;
     }
 
@@ -743,7 +776,7 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
           ${take?.stage ? ` • Stage: <strong>${escapeHtml(take.stage)}</strong>` : ''}
         </div>
       </div>
-      <span id="statusBadge" class="status-badge status-${take ? take.status : 'pending'}">${escapeHtml(take ? take.status : 'pending')}</span>
+      <span id="statusBadge" class="status-badge status-${sanitizeBadgeStatus(take?.status)}">${escapeHtml(take ? take.status : 'pending')}</span>
     </div>
 
     <!-- Active Generation Progress Banner -->
@@ -753,11 +786,11 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
           ${isTerminalError ? '✕' : '⚡'} GPU Pipeline: ${escapeHtml(take?.stage || (take?.status ?? 'Pending'))}
         </div>
         <div id="progressPercent" style="font-size:15px;font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;">
-          ${take ? take.progress : 0}%
+          ${clampProgressPct(take?.progress)}%
         </div>
       </div>
       <div class="progress-bar-bg">
-        <div id="progressBar" class="progress-bar-fill" style="width:${take ? take.progress : 0}%;"></div>
+        <div id="progressBar" class="progress-bar-fill" style="width:${clampProgressPct(take?.progress)}%;"></div>
       </div>
       <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;">
         <span id="progressDetail">${escapeHtml(initialDetailText)}</span>
@@ -793,17 +826,24 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
   </div>
 
   <script>
-    const BASE_URL = ${JSON.stringify(baseUrl)};
-    const TAKE_ID = ${JSON.stringify(takeId)};
-    const RUNNER_ID = ${JSON.stringify(runnerId)};
-    let currentStatus = ${JSON.stringify(take ? take.status : 'pending')};
-    let currentAssetId = ${JSON.stringify(assetId)};
-    let takeCreatedAtEpoch = ${JSON.stringify(take ? take.created_at : Math.floor(Date.now() / 1000))};
-    let lastKnownEtaSec = ${JSON.stringify(take && typeof take.eta_seconds === 'number' ? take.eta_seconds : null)};
+    const BASE_URL = ${safeJsonForScript(baseUrl)};
+    const TAKE_ID = ${safeJsonForScript(takeId)};
+    const RUNNER_ID = ${safeJsonForScript(runnerId)};
+    let currentStatus = ${safeJsonForScript(take ? take.status : 'pending')};
+    let currentAssetId = ${safeJsonForScript(assetId)};
+    let takeCreatedAtEpoch = ${safeJsonForScript(take ? take.created_at : Math.floor(Date.now() / 1000))};
+    let lastKnownEtaSec = ${safeJsonForScript(take && typeof take.eta_seconds === 'number' ? take.eta_seconds : null)};
     let lastEtaSyncMs = Date.now();
-    let lastProgressPct = ${JSON.stringify(take ? take.progress : 0)};
+    let lastProgressPct = ${safeJsonForScript(clampProgressPct(take?.progress))};
     let activeBlobUrl = null;
     let loadingAssetId = null;
+
+    window.addEventListener('pagehide', () => {
+      if (activeBlobUrl) {
+        URL.revokeObjectURL(activeBlobUrl);
+        activeBlobUrl = null;
+      }
+    });
 
     function mimeForAsset(id) {
       const lower = String(id || '').toLowerCase();
@@ -922,13 +962,16 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
           if (settled) return;
           settled = true;
           cleanup();
-          resolve(new Blob(chunks, { type: mimeForAsset(assetId) }));
+          const outBlob = new Blob(chunks, { type: mimeForAsset(assetId) });
+          chunks.length = 0;
+          resolve(outBlob);
         }
 
         function finishErr(err) {
           if (settled) return;
           settled = true;
           cleanup();
+          chunks.length = 0;
           reject(err instanceof Error ? err : new Error(String(err)));
         }
 
@@ -1079,13 +1122,8 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
       }
 
       if (!blob) {
-        usedTransport = 'HTTP Fallback';
-        if (streamStatus) streamStatus.textContent = 'Streaming via HTTP fallback...';
-        try {
-          blob = await fetchViaHttpBlob(assetId);
-        } catch (httpErr) {
-          console.warn('HTTP Blob fallback failed, using direct URL:', httpErr);
-        }
+        usedTransport = 'HTTP Range Stream';
+        if (streamStatus) streamStatus.textContent = 'Streaming directly via HTTP Range...';
       }
 
       let mediaUrl = BASE_URL + '/assets/' + encodeURIComponent(assetId);
@@ -1099,8 +1137,8 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
         if (transportTag) transportTag.textContent = 'Transport: ' + usedTransport;
       } else {
         updateDownloadLink(assetId, null);
-        if (streamStatus) streamStatus.textContent = 'Direct stream URL ready';
-        if (transportTag) transportTag.textContent = 'Transport: HTTP Direct';
+        if (streamStatus) streamStatus.textContent = 'Direct HTTP Range stream ready';
+        if (transportTag) transportTag.textContent = 'Transport: HTTP Range Direct';
       }
 
       if (vid) vid.style.display = kind === 'video' ? 'block' : 'none';
@@ -1200,8 +1238,11 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
 
           const badge = document.getElementById('statusBadge');
           if (badge) {
-            badge.className = 'status-badge status-' + t.status;
-            badge.textContent = t.status;
+            const safeStatus = ['pending', 'queued', 'generating', 'completed', 'failed', 'cancelled'].includes(String(t.status))
+              ? String(t.status)
+              : 'pending';
+            badge.className = 'status-badge status-' + safeStatus;
+            badge.textContent = safeStatus;
           }
           const bar = document.getElementById('progressBar');
           if (bar) bar.style.width = pct + '%';
@@ -1266,6 +1307,16 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
       let audioCtx = null;
       let analyser = null;
       let dataArray = null;
+      let rafId = null;
+      let isAnimating = false;
+
+      function stopVisualizer() {
+        isAnimating = false;
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+      }
 
       function setup() {
         if (audioCtx) return;
@@ -1277,14 +1328,17 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
           source.connect(analyser);
           analyser.connect(audioCtx.destination);
           dataArray = new Uint8Array(analyser.frequencyBinCount);
-          draw();
         } catch (e) {
           // Cross-origin audio restrictions or user interaction requirement
         }
       }
 
       function draw() {
-        requestAnimationFrame(draw);
+        if (!isAnimating) {
+          rafId = null;
+          return;
+        }
+        rafId = requestAnimationFrame(draw);
         if (!analyser || !dataArray) return;
         analyser.getByteFrequencyData(dataArray);
 
@@ -1304,7 +1358,14 @@ export function renderTakePlayerWidget(opts: WidgetOptions = {}): string {
       target.addEventListener('play', () => {
         setup();
         if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+        if (!isAnimating) {
+          isAnimating = true;
+          draw();
+        }
       });
+      target.addEventListener('pause', stopVisualizer);
+      target.addEventListener('ended', stopVisualizer);
+      window.addEventListener('pagehide', stopVisualizer);
     }
   </script>
 </body>
@@ -1316,7 +1377,7 @@ export function renderSequenceStitcherWidget(opts: WidgetOptions = {}): string {
   const takes = opts.takes || [];
   const selectedIds = new Set(opts.selectedTakeIds || []);
 
-  const initialTakesJson = JSON.stringify(
+  const initialTakesJson = safeJsonForScript(
     takes.map((t) => ({
       id: t.id,
       label: t.label,
@@ -1569,7 +1630,7 @@ export function renderSequenceStitcherWidget(opts: WidgetOptions = {}): string {
   </div>
 
   <script>
-    const BASE_URL = ${JSON.stringify(baseUrl)};
+    const BASE_URL = ${safeJsonForScript(baseUrl)};
     let clips = ${initialTakesJson};
 
     const clipListEl = document.getElementById('clipList');
@@ -1603,9 +1664,13 @@ export function renderSequenceStitcherWidget(opts: WidgetOptions = {}): string {
 
         const info = document.createElement('div');
         info.className = 'clip-info';
-        info.innerHTML =
-          '<div class="clip-title">' + (idx + 1) + '. ' + (clip.label || clip.id) + '</div>' +
-          '<div class="clip-prompt">' + (clip.image ? clip.image : clip.status) + ' — ' + (clip.prompt || '') + '</div>';
+        const titleDiv = document.createElement('div');
+        titleDiv.className = 'clip-title';
+        titleDiv.textContent = (idx + 1) + '. ' + (clip.label || clip.id);
+        const promptDiv = document.createElement('div');
+        promptDiv.className = 'clip-prompt';
+        promptDiv.textContent = (clip.image ? clip.image : clip.status) + ' — ' + (clip.prompt || '');
+        info.replaceChildren(titleDiv, promptDiv);
 
         const ctrls = document.createElement('div');
         ctrls.className = 'clip-controls';
@@ -1660,18 +1725,32 @@ export function renderSequenceStitcherWidget(opts: WidgetOptions = {}): string {
         // Trim in/out row
         const trimRow = document.createElement('div');
         trimRow.className = 'trim-controls';
-        trimRow.innerHTML =
-          '<div class="trim-input-group">' +
-            '<span>Trim In:</span>' +
-            '<input type="number" min="0" step="0.1" value="' + (clip.trim_start || 0) + '" class="trim-in-input" />s' +
-          '</div>' +
-          '<div class="trim-input-group">' +
-            '<span>Trim Out:</span>' +
-            '<input type="number" min="0" step="0.1" value="' + (clip.trim_end || 0) + '" class="trim-out-input" />s' +
-          '</div>';
 
-        const trimInInput = trimRow.querySelector('.trim-in-input');
-        const trimOutInput = trimRow.querySelector('.trim-out-input');
+        const inGroup = document.createElement('div');
+        inGroup.className = 'trim-input-group';
+        const inLabel = document.createElement('span');
+        inLabel.textContent = 'Trim In:';
+        const trimInInput = document.createElement('input');
+        trimInInput.type = 'number';
+        trimInInput.min = '0';
+        trimInInput.step = '0.1';
+        trimInInput.value = String(clip.trim_start || 0);
+        trimInInput.className = 'trim-in-input';
+        inGroup.append(inLabel, trimInInput, document.createTextNode('s'));
+
+        const outGroup = document.createElement('div');
+        outGroup.className = 'trim-input-group';
+        const outLabel = document.createElement('span');
+        outLabel.textContent = 'Trim Out:';
+        const trimOutInput = document.createElement('input');
+        trimOutInput.type = 'number';
+        trimOutInput.min = '0';
+        trimOutInput.step = '0.1';
+        trimOutInput.value = String(clip.trim_end || 0);
+        trimOutInput.className = 'trim-out-input';
+        outGroup.append(outLabel, trimOutInput, document.createTextNode('s'));
+
+        trimRow.append(inGroup, outGroup);
         trimInInput.addEventListener('change', () => {
           clip.trim_start = parseFloat(trimInInput.value) || 0;
         });
@@ -1719,9 +1798,15 @@ export function renderSequenceStitcherWidget(opts: WidgetOptions = {}): string {
         previewPlayer.src = assetUrl;
         previewPlayer.play().catch(() => {});
         previewCaption.textContent = 'Playing Master: ' + data.take.label;
-        statusBanner.innerHTML = '✓ Master created: <strong>' + data.take.image + '</strong>';
-        downloadContainer.innerHTML =
-          '<a href="' + assetUrl + '" download style="display:inline-block;margin-top:12px;background:var(--emerald);color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none;font-weight:700;font-size:13px;">⬇ Download Master MP4</a>';
+        const strongMaster = document.createElement('strong');
+        strongMaster.textContent = String(data.take.image || '');
+        statusBanner.replaceChildren(document.createTextNode('✓ Master created: '), strongMaster);
+        const dlAnchor = document.createElement('a');
+        dlAnchor.href = assetUrl;
+        dlAnchor.download = String(data.take.image || 'master.mp4');
+        dlAnchor.style.cssText = 'display:inline-block;margin-top:12px;background:var(--emerald);color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none;font-weight:700;font-size:13px;';
+        dlAnchor.textContent = '⬇ Download Master MP4';
+        downloadContainer.replaceChildren(dlAnchor);
       } catch (err) {
         statusBanner.textContent = '✕ Error: ' + err.message;
       }
@@ -1744,7 +1829,7 @@ export function renderTimelineWidget(opts: WidgetOptions = {}): string {
   const shots = opts.timelineShots || [];
   const totalDur = shots.reduce((acc, s) => Math.max(acc, s.end_sec || 0), 0);
 
-  const initialShotsJson = JSON.stringify(
+  const initialShotsJson = safeJsonForScript(
     shots.map((s) => ({
       ...s,
       included: s.status === 'completed' && Boolean(s.image),
@@ -2112,12 +2197,11 @@ export function renderTimelineWidget(opts: WidgetOptions = {}): string {
 
   <script>
     (function () {
-      const BASE_URL = ${JSON.stringify(baseUrl)};
-      const CROSSFADE_SEC = ${JSON.stringify(crossfadeSec)};
+      const BASE_URL = ${safeJsonForScript(baseUrl)};
+      const CROSSFADE_SEC = ${safeJsonForScript(crossfadeSec)};
       let shots = ${initialShotsJson};
       let activeIndex = -1;
       let playingSequence = false;
-      const blobCache = new Map();
 
       const videoEl = document.getElementById('timelineVideo');
       const trackEl = document.getElementById('timelineTrack');
@@ -2173,18 +2257,7 @@ export function renderTimelineWidget(opts: WidgetOptions = {}): string {
 
       async function resolvePlayableSrc(assetName) {
         if (!assetName) return '';
-        if (blobCache.has(assetName)) return blobCache.get(assetName);
-        const url = BASE_URL + '/assets/' + encodeURIComponent(assetName);
-        try {
-          const res = await fetch(url);
-          if (res.ok) {
-            const blob = await res.blob();
-            const objUrl = URL.createObjectURL(blob);
-            blobCache.set(assetName, objUrl);
-            return objUrl;
-          }
-        } catch (_e) {}
-        return url;
+        return BASE_URL + '/assets/' + encodeURIComponent(assetName);
       }
 
       async function playShot(idx, continueSeq) {
@@ -2318,11 +2391,23 @@ export function renderTimelineWidget(opts: WidgetOptions = {}): string {
 
           const trimRow = document.createElement('div');
           trimRow.className = 'trim-row';
-          trimRow.innerHTML =
-            '<span>In</span><input type="number" min="0" step="0.1" value="' + (s.trim_start || 0) + '" class="t-in" />' +
-            '<span>Out</span><input type="number" min="0" step="0.1" value="' + (s.trim_end || 0) + '" class="t-out" />';
-          const inEl = trimRow.querySelector('.t-in');
-          const outEl = trimRow.querySelector('.t-out');
+          const inSpan = document.createElement('span');
+          inSpan.textContent = 'In';
+          const inEl = document.createElement('input');
+          inEl.type = 'number';
+          inEl.min = '0';
+          inEl.step = '0.1';
+          inEl.value = String(s.trim_start || 0);
+          inEl.className = 't-in';
+          const outSpan = document.createElement('span');
+          outSpan.textContent = 'Out';
+          const outEl = document.createElement('input');
+          outEl.type = 'number';
+          outEl.min = '0';
+          outEl.step = '0.1';
+          outEl.value = String(s.trim_end || 0);
+          outEl.className = 't-out';
+          trimRow.append(inSpan, inEl, outSpan, outEl);
           inEl.onchange = () => { s.trim_start = parseFloat(inEl.value) || 0; recomputeTimecodes(); };
           outEl.onchange = () => { s.trim_end = parseFloat(outEl.value) || 0; recomputeTimecodes(); };
           body.appendChild(trimRow);
@@ -2426,12 +2511,15 @@ export function renderTimelineWidget(opts: WidgetOptions = {}): string {
               label: 'Shot ' + nextNum + ' (Continuation)',
               prompt,
               action: 'Generate',
-              model_id: 'minimax-h3-pi-2step-dwd-int8.safetensors',
-              duration_sec: durSec,
-              steps: 2,
-              continuation: true,
-              first_frame: contData.frame_asset_id,
-              reference_audio_tail: contData.audio_tail_asset_id || undefined
+              payload: {
+                model_id: 'minimax-h3-pi-2step-dwd-int8.safetensors',
+                weights_format: 'safetensors',
+                duration_sec: durSec,
+                steps: 2,
+                continuation: true,
+                first_frame_path: contData.frame_asset_id,
+                reference_audio_tail: contData.audio_tail_asset_id || undefined
+              }
             })
           });
           const genData = await genRes.json();
@@ -2507,7 +2595,9 @@ export function renderTimelineWidget(opts: WidgetOptions = {}): string {
           masterDownloadLink.href = dlUrl;
           masterDownloadLink.download = assetName;
           masterDownloadLink.style.display = 'inline-flex';
-          stitchStatusEl.innerHTML = '✓ Stitched master ready: <strong>' + assetName + '</strong>';
+          const strongAsset = document.createElement('strong');
+          strongAsset.textContent = String(assetName || '');
+          stitchStatusEl.replaceChildren(document.createTextNode('✓ Stitched master ready: '), strongAsset);
           playingSequence = false;
           const src = await resolvePlayableSrc(assetName);
           videoEl.src = src;

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { WebSocket } from 'ws';
@@ -15,8 +16,24 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
   let db: RtiDatabase;
   let testTakeId = '';
   let testRunnerId = '';
+  let tempAssetsDir = '';
+  let prevTestAuth: string | undefined;
+  let prevStitchedDir: string | undefined;
+  let prevEnclaveDir: string | undefined;
+  let prevStaticDir: string | undefined;
 
   before(async () => {
+    prevTestAuth = process.env.RTI_ALLOW_TEST_AUTH;
+    prevStitchedDir = process.env.RTI_STITCHED_DIR;
+    prevEnclaveDir = process.env.RTI_ENCLAVE_DIR;
+    prevStaticDir = process.env.RTI_STATIC_ASSETS_DIR;
+
+    tempAssetsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rti-server-test-'));
+    process.env.RTI_ALLOW_TEST_AUTH = 'true';
+    process.env.RTI_STITCHED_DIR = tempAssetsDir;
+    process.env.RTI_ENCLAVE_DIR = tempAssetsDir;
+    process.env.RTI_STATIC_ASSETS_DIR = tempAssetsDir;
+
     db = new RtiDatabase(':memory:');
     const { server } = createRtiServer(db);
     await new Promise<void>((resolve) => {
@@ -33,6 +50,17 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
 
   after(async () => {
     if (closeServer) await closeServer();
+    if (tempAssetsDir) {
+      fs.rmSync(tempAssetsDir, { recursive: true, force: true });
+    }
+    if (prevTestAuth === undefined) delete process.env.RTI_ALLOW_TEST_AUTH;
+    else process.env.RTI_ALLOW_TEST_AUTH = prevTestAuth;
+    if (prevStitchedDir === undefined) delete process.env.RTI_STITCHED_DIR;
+    else process.env.RTI_STITCHED_DIR = prevStitchedDir;
+    if (prevEnclaveDir === undefined) delete process.env.RTI_ENCLAVE_DIR;
+    else process.env.RTI_ENCLAVE_DIR = prevEnclaveDir;
+    if (prevStaticDir === undefined) delete process.env.RTI_STATIC_ASSETS_DIR;
+    else process.env.RTI_STATIC_ASSETS_DIR = prevStaticDir;
   });
 
   it('strictly enforces the .safetensors-only Model Weight File Format Policy', () => {
@@ -1046,7 +1074,7 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
     });
     assert.equal(upRes.status, 201);
     db.recordRunnerMessage({
-      runner_id: 'runner-test',
+      runner_id: testRunnerId,
       client_message_id: `done-${lhBody.result.structuredContent.job.id}`,
       kind: 'job_complete',
       payload: {
@@ -1058,12 +1086,12 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
     });
     const updatedTake = db.getTake(lhBody.result.structuredContent.take.id);
     assert.equal(updatedTake?.latent_tail_asset_id, tailName);
-    const tailPath = path.resolve(process.cwd(), 'static/assets', tailName);
+    const tailPath = path.join(getStitchedOutputDir(), tailName);
     if (fs.existsSync(tailPath)) fs.unlinkSync(tailPath);
   });
 
   it('generates an ordered interactive timeline from takes and optionally stitches via rti_stitch_takes', async () => {
-    const outDir = path.resolve(process.cwd(), 'static/assets');
+    const outDir = getStitchedOutputDir();
     fs.mkdirSync(outDir, { recursive: true });
     const f1 = `tl_clip1_${Date.now()}.mp4`;
     const f2 = `tl_clip2_${Date.now()}.mp4`;
@@ -1664,5 +1692,145 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
     });
     const noRefJson = (await noRefRes.json()) as { error?: { message: string }; result?: { isError?: boolean } };
     assert.ok(noRefJson.error || noRefJson.result?.isError, 'Expected rti_edit_image without reference image to fail');
+  });
+
+  it('fails closed when RTI_ALLOW_TEST_AUTH=false and honors timing-safe RTI_API_KEY', async () => {
+    const prevKey = process.env.RTI_API_KEY;
+    process.env.RTI_ALLOW_TEST_AUTH = 'false';
+    process.env.RTI_API_KEY = 'rti-super-secret-api-key-01';
+    try {
+      assert.equal((await fetch(`${baseUrl}/takes`)).status, 401);
+      assert.equal((await fetch(`${baseUrl}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 401);
+      assert.equal((await fetch(`${baseUrl}/takes`, { headers: { Authorization: 'Bearer wrong-key' } })).status, 401);
+      assert.equal((await fetch(`${baseUrl}/auth/token`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 403);
+      assert.equal((await fetch(`${baseUrl}/auth/runner-exchange`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 403);
+
+      const okRes = await fetch(`${baseUrl}/takes`, {
+        headers: { Authorization: 'Bearer rti-super-secret-api-key-01', 'x-rti-tenant-id': 'tenant-api' }
+      });
+      assert.equal(okRes.status, 200);
+    } finally {
+      process.env.RTI_ALLOW_TEST_AUTH = 'true';
+      if (prevKey === undefined) delete process.env.RTI_API_KEY;
+      else process.env.RTI_API_KEY = prevKey;
+    }
+  });
+
+  it('enforces strict tenant isolation across REST, MCP, profiles, signal, and assets', async () => {
+    const headersA = { 'Content-Type': 'application/json', Authorization: 'Bearer test-token:user-a', 'x-rti-tenant-id': 'tenant-iso-a' };
+    const headersB = { 'Content-Type': 'application/json', Authorization: 'Bearer test-token:user-b', 'x-rti-tenant-id': 'tenant-iso-b' };
+
+    const runnerRes = await fetch(`${baseUrl}/runners/register`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({ name: 'Tenant-A-Runner', inventory: [{ model_id: 'minimax-h3-fl2va-int8.safetensors', quantization: 'int8', size_bytes: 100, status: 'ready' }] })
+    });
+    assert.equal(runnerRes.status, 201);
+    const { runner } = (await runnerRes.json()) as { runner: { id: string } };
+
+    const profRes = await fetch(`${baseUrl}/profiles`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({ id: 'iso-shared-id', name: 'A Bible' })
+    });
+    assert.equal(profRes.status, 201);
+
+    // Tenant B cannot overwrite Tenant A's profile ID
+    const profCol = await fetch(`${baseUrl}/profiles`, {
+      method: 'POST',
+      headers: headersB,
+      body: JSON.stringify({ id: 'iso-shared-id', name: 'Hijack' })
+    });
+    assert.equal(profCol.status, 400);
+
+    const assetName = `iso_secret_${Date.now()}.mp4`;
+    fs.writeFileSync(path.join(tempAssetsDir, assetName), Buffer.from('secret-mp4'));
+    const completedA = db.createCompletedTake({
+      tenant_id: 'tenant-iso-a',
+      label: 'Secret A Take',
+      prompt: 'Secret',
+      action: 'Generate',
+      image: assetName
+    });
+
+    await fetch(`${baseUrl}/signal/messages`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({ from_peer: 'a', to_peer: runner.id, msg_type: 'offer', payload: {} })
+    });
+
+    assert.equal((await (await fetch(`${baseUrl}/runners`, { headers: headersB })).json() as unknown[]).length, 0);
+    assert.equal((await fetch(`${baseUrl}/runners/${runner.id}`, { headers: headersB })).status, 404);
+    assert.equal((await fetch(`${baseUrl}/takes/${completedA.id}`, { headers: headersB })).status, 404);
+    assert.equal((await fetch(`${baseUrl}/profiles/iso-shared-id`, { headers: headersB })).status, 404);
+    assert.equal((await (await fetch(`${baseUrl}/signal/messages`, { headers: headersB })).json() as unknown[]).length, 0);
+    assert.equal((await fetch(`${baseUrl}/assets/${encodeURIComponent(assetName)}`, { headers: headersB })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/assets/${encodeURIComponent(assetName)}`, { headers: headersA })).status, 200);
+
+    const mcpReadRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: headersB,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 700, method: 'resources/read', params: { uri: `rti://takes/${completedA.id}` } })
+    });
+    const mcpRead = (await mcpReadRes.json()) as { result?: { isError?: boolean } };
+    assert.equal(mcpRead.result?.isError, true);
+  });
+
+  it('escapes XSS payloads in widgets, uses dynamic catalog options, nests timeline payload, and wakes targeted runner', async () => {
+    const evilPrompt = '</script><img src=x onerror=alert(1)>';
+    const xssTake = db.createCompletedTake({
+      tenant_id: 'default-tenant',
+      label: 'Evil <b>Label</b>',
+      prompt: evilPrompt,
+      action: 'Generate',
+      image: `xss_${Date.now()}.mp4`
+    });
+    fs.writeFileSync(path.join(tempAssetsDir, xssTake.image!), Buffer.from('mp4'));
+
+    const cfgRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 801, method: 'tools/call', params: { name: 'rti_render_widget', arguments: { widget: 'take-config' } } })
+    });
+    const cfgHtml = ((await cfgRes.json()) as { result: { structuredContent: { html: string } } }).result.structuredContent.html;
+    assert.ok(cfgHtml.includes('ace-music-v1-flash.safetensors'));
+
+    const tlRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 802, method: 'tools/call', params: { name: 'rti_generate_timeline', arguments: { take_ids: [xssTake.id], title: evilPrompt } } })
+    });
+    const tlHtml = ((await tlRes.json()) as { result: { structuredContent: { html: string } } }).result.structuredContent.html;
+    assert.ok(!tlHtml.includes('</script><img'), 'Raw </script> must be escaped inside inline JSON');
+    assert.ok(tlHtml.includes('\\u003c/script\\u003e'));
+    assert.ok(tlHtml.includes('first_frame_path: contData.frame_asset_id'));
+
+    // Strictly reject unsafe continuation extensions & non-safetensors latent paths
+    const badLatentRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 803,
+        method: 'tools/call',
+        params: { name: 'rti_generate_take', arguments: { prompt: 'Test', latent_tail_path: 'bad_tail.pt' } }
+      })
+    });
+    const badLatent = (await badLatentRes.json()) as { result?: { isError?: boolean } };
+    assert.equal(badLatent.result?.isError, true);
+
+    // Targeted inbox listener notification wakes only matching runner
+    let wokeA = 0;
+    let wokeB = 0;
+    const unsubA = db.subscribeRunnerInbox('runner-wake-a', () => { wokeA += 1; });
+    const unsubB = db.subscribeRunnerInbox('runner-wake-b', () => { wokeB += 1; });
+    try {
+      db.notifyRunnerInbox('runner-wake-a');
+      assert.equal(wokeA, 1);
+      assert.equal(wokeB, 0);
+    } finally {
+      unsubA();
+      unsubB();
+    }
   });
 });

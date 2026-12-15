@@ -11,6 +11,7 @@
     "test": "node --no-warnings --test dist/server.test.js"
   },
   "dependencies": {
+    "@rti/protocol": "file:../packages/protocol",
     "express": "^4.21.2",
     "ws": "^8.23.2"
   },

@@ -115,25 +115,26 @@ pub fn build_relative_attention_bias(
 
 pub struct WanT5Encoder {
     config: WanT5Config,
-    weights_path: std::path::PathBuf,
+    weights: SafeTensorsFile,
     device: Device,
     dtype: DType,
 }
 
 impl WanT5Encoder {
-    pub fn new<P: AsRef<Path>>(path: P, device: &Device, dtype: DType) -> Self {
-        Self {
+    pub fn new<P: AsRef<Path>>(path: P, device: &Device, dtype: DType) -> CandleResult<Self> {
+        let weights = SafeTensorsFile::open(path)?;
+        Ok(Self {
             config: WanT5Config::default(),
-            weights_path: path.as_ref().to_path_buf(),
+            weights,
             device: device.clone(),
             dtype,
-        }
+        })
     }
 
     /// Encodes a sequence of token IDs into text conditioning vectors [1, seq_len, 4096]
     pub fn encode(&self, token_ids: &[u32]) -> CandleResult<Tensor> {
         let seq_len = token_ids.len();
-        let sf = SafeTensorsFile::open(&self.weights_path)?;
+        let sf = &self.weights;
 
         // 1. Embedding lookup: shared.weight [256384, 4096]
         let embed_tokens = Tensor::from_vec(token_ids.to_vec(), (seq_len,), &self.device)?.contiguous()?;
@@ -207,5 +208,18 @@ impl WanT5Encoder {
         let final_x = t5_layer_norm(&x, &final_norm_w, 1e-6)?;
 
         Ok(final_x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wan_t5_rejects_non_safetensors_and_computes_rel_bucket() {
+        assert!(WanT5Encoder::new("umt5.bin", &Device::Cpu, DType::F32).is_err());
+        let b0 = relative_position_bucket(0, true, 32, 128);
+        let b1 = relative_position_bucket(4, true, 32, 128);
+        assert_ne!(b0, b1);
     }
 }

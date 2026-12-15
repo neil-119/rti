@@ -1,0 +1,508 @@
+export const VALID_CLIP_TRANSITIONS = [
+    'cut',
+    'dissolve',
+    'wipeleft',
+    'wiperight',
+    'smoothleft',
+    'smoothright',
+    'slideleft',
+    'slideright',
+    'circleopen',
+    'circleclose',
+    'fadeblack'
+];
+export const MCP_RESOURCES = [
+    {
+        uri: 'rti://runners',
+        name: 'Active GPU Runners',
+        description: 'List of active local GPU runners, VRAM metrics, and verified .safetensors model inventory.',
+        mimeType: 'application/json'
+    },
+    {
+        uri: 'rti://takes',
+        name: 'Takes Library',
+        description: 'Flat media library of all generated and in-progress takes, prompts, and output asset links.',
+        mimeType: 'application/json'
+    },
+    {
+        uri: 'rti://catalog',
+        name: 'Model Weights Catalog',
+        description: 'Supported .safetensors model checkpoints and quantization profiles.',
+        mimeType: 'application/json'
+    }
+];
+export const MCP_TOOLS = [
+    {
+        name: 'rti_list_runners',
+        description: 'List registered local GPU desktop runners, their online/offline status, VRAM/GPU capabilities, and verified .safetensors model inventory.',
+        inputSchema: {
+            type: 'object',
+            properties: {}
+        }
+    },
+    {
+        name: 'rti_get_model_catalog',
+        description: 'Return the catalog of supported .safetensors model checkpoints and quantization presets. Strictly enforces the .safetensors-only policy.',
+        inputSchema: {
+            type: 'object',
+            properties: {}
+        }
+    },
+    {
+        name: 'rti_generate_take',
+        description: 'Enqueue a video/audio/keyframe generation take on an available local GPU runner. Automatically validates .safetensors model policy and returns the created take_id and job_id.',
+        inputSchema: {
+            type: 'object',
+            required: ['prompt'],
+            properties: {
+                label: { type: 'string', description: 'Human-readable shot title (e.g., "Shot 1 - Opening Pitch")' },
+                prompt: {
+                    type: 'string',
+                    description: 'Detailed continuous visual & audio prompt describing one coherent camera shot (use separate takes + rti_extract_continuation for multi-shot sequences).'
+                },
+                action: { type: 'string', description: 'Generation action (default: "Generate")' },
+                runner_id: { type: 'string', description: 'Optional specific runner ID' },
+                model_id: {
+                    type: 'string',
+                    description: 'Model checkpoint (.safetensors only, default: minimax-h3-fl2va-int8.safetensors)'
+                },
+                aspect_ratio: {
+                    type: 'string',
+                    enum: ['16:9', '9:16', '1:1', '2.39:1'],
+                    description: 'Aspect ratio framing (default: "16:9")'
+                },
+                camera_movement: {
+                    type: 'string',
+                    enum: ['static', 'pan_right', 'pan_left', 'zoom_in', 'tracking'],
+                    description: 'Camera framing & movement preset (default: "static")'
+                },
+                seed: {
+                    type: 'integer',
+                    description: 'Optional deterministic seed for visual style consistency across chained takes'
+                },
+                reference_image_paths: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Optional character/style reference image filenames or paths'
+                },
+                reference_audio_path: {
+                    type: 'string',
+                    description: 'Optional voice/lip-sync WAV filename or path'
+                },
+                reference_audio_tail_path: {
+                    type: 'string',
+                    description: 'Optional trailing ~0.25s WAV audio tail from previous take for seamless SFX/room-tone continuity'
+                },
+                first_frame_path: {
+                    type: 'string',
+                    description: 'Optional initial frame image/video path for seamless shot continuation'
+                },
+                last_frame_path: {
+                    type: 'string',
+                    description: 'Optional final frame image/video path for first-last-frame-to-video (FL2VA / pi-H3 DWD) conditioning'
+                },
+                context_noise_sigma: {
+                    type: 'number',
+                    description: 'MovieRoll P5 context noise sigma (0.0-0.25) applied to clean visual history latents while pinning AdaLN timestep at 0.999.'
+                },
+                latent_tail_path: {
+                    type: 'string',
+                    description: 'Dual-head zero-roundtrip continuation: `.safetensors` latent tail asset ID from previous take.'
+                },
+                latent_tail_frames: {
+                    type: 'integer',
+                    description: 'Modulo-5 aligned trailing frames to condition from latent_tail_path.'
+                },
+                emit_latent_tail: {
+                    type: 'boolean',
+                    description: 'Save a `.safetensors` dual-head latent tail checkpoint alongside the output MP4.'
+                },
+                sink_frame_path: {
+                    type: 'string',
+                    description: 'MovieRoll Sink+Recent: Shot-0 anchor image or `.safetensors` checkpoint.'
+                },
+                mid_anchor_paths: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'MovieRoll HieraKV: optional mid-anchor images or `.safetensors` checkpoints.'
+                },
+                hierakv_shallow_blocks: {
+                    type: 'integer',
+                    description: 'MovieRoll HieraKV shallow block cutoff (1-49; default 6).'
+                },
+                window_prompts: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Continuous MultiDiffusion: optional ordered per-window event prompts for >15s single-take videos.'
+                },
+                window_overlap_sec: {
+                    type: 'number',
+                    description: 'Continuous MultiDiffusion: raised-cosine overlap duration in seconds (default 2.33s).'
+                },
+                enable_scene_cuts: {
+                    type: 'boolean',
+                    description: 'Allow internal scene cuts on non-continuation takes (default: false)'
+                },
+                duration_sec: {
+                    type: 'number',
+                    description: 'Target clip duration in seconds'
+                },
+                lyrics: { type: 'string', description: 'Optional lyrics for music generation' },
+                bpm: { type: 'integer', description: 'Optional tempo in BPM (30-300)' },
+                keyscale: { type: 'string', description: 'Optional musical key & mode' },
+                timesignature: { type: 'string', description: 'Optional time signature' },
+                vocal_language: { type: 'string', description: 'Optional vocal language code' },
+                shift: { type: 'number', description: 'Optional flow-matching shift' },
+                infer_method: { type: 'string', enum: ['ode', 'sde'], description: 'Optional sampling method' },
+                steps: { type: 'integer', description: 'Optional denoising step count (1-50)' },
+                enable_video: { type: 'boolean', description: 'Generate video frames (default: true; false for TTS)' },
+                enable_speech: { type: 'boolean', description: 'Generate dialogue/speech audio track' },
+                speech_prompt: { type: 'string', description: 'Spoken dialogue text when enable_speech is true' },
+                speech_speed: { type: 'string', enum: ['slow', 'medium', 'fast'] },
+                speed: { type: 'number' },
+                speech_pitch: { type: 'string', enum: ['low', 'medium', 'high'] },
+                speech_volume: { type: 'string', enum: ['low', 'medium', 'high'] },
+                emotion: { type: 'string' },
+                speech_style: { type: 'string' },
+                voice_id: {
+                    type: 'string',
+                    enum: ['US_Emma', 'US_James', 'UK_George', 'UK_Charlotte', 'US_Stella']
+                },
+                reference_text: { type: 'string' },
+                voice_description: { type: 'string' },
+                quant: { type: 'string' },
+                profile_id: { type: 'string' }
+            }
+        }
+    },
+    {
+        name: 'rti_generate_music',
+        description: 'Generate a cohesive 48 kHz stereo soundtrack, cinematic score, or vocal song using pure-Rust Candle ACE Music V1 Flash (`ace-music-v1-flash.safetensors`, default) or ACE-Step 1.5 Turbo (`ace-step-1.5-turbo.safetensors`).',
+        inputSchema: {
+            type: 'object',
+            required: ['prompt'],
+            properties: {
+                label: { type: 'string', description: 'Human-readable track title' },
+                prompt: { type: 'string', description: 'Rich musical caption describing instrumentation and mood' },
+                model_id: { type: 'string', description: 'Optional .safetensors music model ID' },
+                model: { type: 'string', description: 'Alias for model_id' },
+                lyrics: { type: 'string', description: 'Optional lyrics; omit or pass "[Instrumental]"' },
+                duration_sec: { type: 'number', description: 'Target duration in seconds (5.0 to 600.0; default: 60.0)' },
+                duration_seconds: { type: 'number', description: 'Alias for duration_sec' },
+                bpm: { type: 'integer', description: 'Optional tempo in BPM (30 to 300)' },
+                keyscale: { type: 'string', description: 'Optional musical key & scale' },
+                timesignature: { type: 'string', description: 'Optional time signature ("2", "3", "4", "4/4", or "6")' },
+                vocal_language: { type: 'string', description: 'Optional vocal language code' },
+                shift: { type: 'number', description: 'Flow-matching shift' },
+                infer_method: { type: 'string', enum: ['ode', 'sde'] },
+                seed: { type: 'integer', description: 'Optional deterministic seed' },
+                reference_audio_path: { type: 'string', description: 'Optional reference audio WAV filename' },
+                runner_id: { type: 'string', description: 'Optional specific runner ID' }
+            }
+        }
+    },
+    {
+        name: 'rti_upscale_take',
+        description: 'Upscale and restore a generated video or image take using pure-Rust Candle SeedVR2 (.safetensors-only). Recommended for video: batch_size=49, temporal_overlap=9, tile_size=1024, color_fix="wavelet".',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                source_take_id: { type: 'string' },
+                source_asset_id: { type: 'string' },
+                label: { type: 'string' },
+                model_id: { type: 'string' },
+                upscale_factor: { type: 'number' },
+                target_resolution: { type: 'integer' },
+                aspect_ratio: { type: 'string' },
+                tile_size: { type: 'integer', minimum: 256, maximum: 2048 },
+                tile_overlap: { type: 'integer' },
+                color_fix: { type: 'string', enum: ['wavelet', 'adain', 'none'] },
+                batch_size: { type: 'integer', minimum: 1, maximum: 97 },
+                temporal_overlap: { type: 'integer', minimum: 0, maximum: 32 },
+                steps: { type: 'integer' },
+                seed: { type: 'integer' },
+                runner_id: { type: 'string' }
+            }
+        }
+    },
+    {
+        name: 'rti_generate_image',
+        description: 'Generate a still image (up to native 4K) using pure-Rust Candle SenseNova-U1.6-8B-MoT (.safetensors-only).',
+        inputSchema: {
+            type: 'object',
+            required: ['prompt'],
+            properties: {
+                prompt: { type: 'string' },
+                label: { type: 'string' },
+                model_id: { type: 'string' },
+                fast_lora: { type: 'string', enum: ['4step', '8step', 'none'] },
+                lora_strength: { type: 'number' },
+                aspect_ratio: { type: 'string' },
+                width: { type: 'integer' },
+                height: { type: 'integer' },
+                pixel_budget: { type: 'integer' },
+                steps: { type: 'integer' },
+                cfg_scale: { type: 'number' },
+                cfg_norm: { type: 'string', enum: ['none', 'global', 'channel', 'cfg_zero_star'] },
+                timestep_shift: { type: 'number' },
+                seed: { type: 'integer' },
+                runner_id: { type: 'string' }
+            }
+        }
+    },
+    {
+        name: 'rti_edit_image',
+        description: 'Edit an existing image or synthesize a new composition conditioned on 1+ reference images using pure-Rust Candle SenseNova-U1.6-8B-MoT (.safetensors-only).',
+        inputSchema: {
+            type: 'object',
+            required: ['prompt'],
+            properties: {
+                prompt: { type: 'string' },
+                source_take_id: { type: 'string' },
+                source_asset_id: { type: 'string' },
+                reference_image_paths: { type: 'array', items: { type: 'string' } },
+                label: { type: 'string' },
+                model_id: { type: 'string' },
+                fast_lora: { type: 'string', enum: ['4step', '8step', 'none'] },
+                lora_strength: { type: 'number' },
+                aspect_ratio: { type: 'string' },
+                width: { type: 'integer' },
+                height: { type: 'integer' },
+                pixel_budget: { type: 'integer' },
+                steps: { type: 'integer' },
+                cfg_scale: { type: 'number' },
+                img_cfg_scale: { type: 'number' },
+                cfg_norm: { type: 'string', enum: ['none', 'global', 'channel', 'cfg_zero_star'] },
+                timestep_shift: { type: 'number' },
+                seed: { type: 'integer' },
+                runner_id: { type: 'string' }
+            }
+        }
+    },
+    {
+        name: 'rti_upsert_profile',
+        description: 'Create or update a persistent Continuity Profile (character/set bible, forbidden_terms, audio_policy, reference images, voice ref, default seed).',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                id: { type: 'string', description: 'Stable profile slug/ID' },
+                name: { type: 'string', description: 'Human-readable profile title' },
+                character_bible: { type: 'string' },
+                set_bible: { type: 'string' },
+                audio_policy: { type: 'string', enum: ['default', 'diegetic_only'] },
+                forbidden_terms: { type: 'array', items: { type: 'string' } },
+                reference_image_paths: { type: 'array', items: { type: 'string' } },
+                voice_ref_audio: { type: 'string' },
+                default_seed: { type: 'integer' }
+            }
+        }
+    },
+    {
+        name: 'rti_get_profile',
+        description: 'Fetch a Continuity Profile by ID.',
+        inputSchema: {
+            type: 'object',
+            required: ['id'],
+            properties: { id: { type: 'string' } }
+        }
+    },
+    {
+        name: 'rti_list_profiles',
+        description: 'List all saved Continuity Profiles for the workspace.',
+        inputSchema: { type: 'object', properties: {} }
+    },
+    {
+        name: 'rti_get_job_status',
+        description: 'Check live generation progress, current pipeline stage, step/chunk counters, ETA, and output asset_id for a job_id or take_id.',
+        inputSchema: {
+            type: 'object',
+            required: ['id'],
+            properties: { id: { type: 'string' } }
+        }
+    },
+    {
+        name: 'rti_list_takes',
+        description: 'List generated and in-progress takes in the flat media library.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                status: { type: 'string', description: 'Optional status filter' },
+                limit: { type: 'integer', description: 'Optional max take count' }
+            }
+        }
+    },
+    {
+        name: 'rti_get_asset',
+        description: 'Retrieve playback URL and local file path for a completed take or asset_id.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                id: { type: 'string', description: 'A take_id or asset filename' },
+                asset_id: { type: 'string', description: 'Alias for id' }
+            }
+        }
+    },
+    {
+        name: 'rti_stitch_takes',
+        description: 'Stitch an ordered list of preferred take IDs or asset filenames into a single rendered master MP4 via FFmpeg, and return the new master Take and asset URL.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                take_ids: { type: 'array', items: { type: 'string' } },
+                clips: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            take_id: { type: 'string' },
+                            asset_id: { type: 'string' },
+                            trim_start: { type: 'number' },
+                            trim_end: { type: 'number' },
+                            transition: { type: 'string', enum: [...VALID_CLIP_TRANSITIONS] },
+                            transition_duration_sec: { type: 'number' },
+                            dedup_first_frame: { type: 'boolean' },
+                            mute_audio: { type: 'boolean' }
+                        }
+                    }
+                },
+                label: { type: 'string' },
+                transition: { type: 'string', enum: [...VALID_CLIP_TRANSITIONS, 'crossfade'] },
+                crossfade_duration_sec: { type: 'number' },
+                normalize_audio: { type: 'boolean' },
+                audio_micro_fade_sec: { type: 'number' },
+                score_audio_asset_id: { type: 'string' },
+                score_volume_db: { type: 'number' },
+                ducking: { type: 'boolean' },
+                score_mute_ranges: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        required: ['start_sec', 'end_sec'],
+                        properties: {
+                            start_sec: { type: 'number' },
+                            end_sec: { type: 'number' }
+                        }
+                    }
+                },
+                upscale_4k_16_9: { type: 'boolean' },
+                upscale_with_seedvr2: { type: 'boolean' },
+                upscale_model_id: { type: 'string' },
+                upscale_target_resolution: { type: 'integer' },
+                upscale_aspect_ratio: { type: 'string' },
+                upscale_tile_size: { type: 'integer' },
+                upscale_color_fix: { type: 'string', enum: ['wavelet', 'adain', 'none'] },
+                upscale_runner_id: { type: 'string' }
+            }
+        }
+    },
+    {
+        name: 'rti_extract_continuation',
+        description: 'Extract exact final rendered PNG frame and trailing 0.25s 32 kHz stereo audio WAV from a completed take for seamless shot-to-shot continuation.',
+        inputSchema: {
+            type: 'object',
+            required: ['take_id'],
+            properties: {
+                take_id: { type: 'string' },
+                tail_audio_sec: { type: 'number' }
+            }
+        }
+    },
+    {
+        name: 'rti_cancel_job',
+        description: 'Cancel a queued or running generation job or take.',
+        inputSchema: {
+            type: 'object',
+            required: ['id'],
+            properties: { id: { type: 'string' } }
+        }
+    },
+    {
+        name: 'rti_generate_timeline',
+        description: 'Generate an ordered interactive timeline from an ordered list of take IDs or asset filenames.',
+        inputSchema: {
+            type: 'object',
+            required: ['take_ids'],
+            properties: {
+                take_ids: { type: 'array', items: { type: 'string' } },
+                title: { type: 'string' },
+                transition: { type: 'string', enum: ['cut', 'crossfade'] },
+                crossfade_duration_sec: { type: 'number' }
+            }
+        }
+    },
+    {
+        name: 'rti_render_widget',
+        description: 'Render a self-contained HTML5 Generative UI widget (take-config, take-player, sequence-stitcher, or timeline).',
+        inputSchema: {
+            type: 'object',
+            required: ['widget'],
+            properties: {
+                widget: { type: 'string', enum: ['take-config', 'take-player', 'sequence-stitcher', 'timeline'] },
+                take_id: { type: 'string' },
+                take_ids: { type: 'array', items: { type: 'string' } },
+                title: { type: 'string' },
+                default_prompt: { type: 'string' },
+                first_frame_path: { type: 'string' }
+            }
+        }
+    }
+];
+function checkSchemaType(value, expected, path) {
+    if (expected === 'string' && typeof value !== 'string')
+        return `${path} must be a string`;
+    if (expected === 'boolean' && typeof value !== 'boolean')
+        return `${path} must be a boolean`;
+    if (expected === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) {
+        return `${path} must be a finite number`;
+    }
+    if (expected === 'integer' && (typeof value !== 'number' || !Number.isInteger(value))) {
+        return `${path} must be an integer`;
+    }
+    if (expected === 'array' && !Array.isArray(value))
+        return `${path} must be an array`;
+    if (expected === 'object' && (typeof value !== 'object' || value === null || Array.isArray(value))) {
+        return `${path} must be an object`;
+    }
+    return null;
+}
+/**
+ * Lightweight schema validator driven by each tool's JSON Schema in `MCP_TOOLS`.
+ */
+export function validateToolArgs(schema, args) {
+    const required = Array.isArray(schema.required) ? schema.required : [];
+    for (const key of required) {
+        const val = args[key];
+        if (val === undefined || val === null || (typeof val === 'string' && !val.trim())) {
+            return `Missing required argument '${key}'`;
+        }
+    }
+    const properties = (schema.properties ?? {});
+    for (const [key, propSchema] of Object.entries(properties)) {
+        const val = args[key];
+        if (val === undefined || val === null)
+            continue;
+        const typeErr = checkSchemaType(val, propSchema.type, key);
+        if (typeErr)
+            return typeErr;
+        if (Array.isArray(propSchema.enum) && !propSchema.enum.includes(val)) {
+            return `${key} must be one of: ${propSchema.enum.join(', ')}`;
+        }
+        if (typeof val === 'number') {
+            if (typeof propSchema.minimum === 'number' && val < propSchema.minimum) {
+                return `${key} must be >= ${propSchema.minimum}`;
+            }
+            if (typeof propSchema.maximum === 'number' && val > propSchema.maximum) {
+                return `${key} must be <= ${propSchema.maximum}`;
+            }
+        }
+        if (Array.isArray(val) && propSchema.items && typeof propSchema.items === 'object') {
+            const itemSchema = propSchema.items;
+            for (let i = 0; i < val.length; i += 1) {
+                const itemErr = checkSchemaType(val[i], itemSchema.type, `${key}[${i}]`);
+                if (itemErr)
+                    return itemErr;
+            }
+        }
+    }
+    return null;
+}

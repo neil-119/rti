@@ -55,6 +55,7 @@ fn extract_first_frame(video_path: &Path, output_frame: &Path) {
     assert!(output_frame.exists(), "extracted first frame must exist");
 }
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_all_models_text_and_continuation() {
     let out_dir = PathBuf::from(r"C:\repos\rti\sample_output");

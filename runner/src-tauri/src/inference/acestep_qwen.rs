@@ -352,6 +352,9 @@ impl AceStepQwenTextEncoder {
         dtype: DType,
         use_flash_attn: bool,
     ) -> CandleResult<Self> {
+        crate::model_store::ModelStore::validate_safetensors_extension(path)
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        // SAFETY: Validated read-only `.safetensors` file mmap'd for immutable tensor reads.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[path], dtype, device)? };
         Self::load(config, vb, use_flash_attn)
     }
@@ -575,10 +578,13 @@ mod tests {
 
     #[test]
     fn test_real_acestep_tokenizer_encodes_endoftext_if_present() {
-        let tok_path = std::path::Path::new(r"c:\repos\rti\models\ace-step-1.5\tokenizer.json");
-        if !tok_path.is_file() {
+        let Some(tok_path) = crate::model_store::ModelStore::resolve_model_dir_candidates("ace-step-1.5")
+            .into_iter()
+            .map(|d| d.join("tokenizer.json"))
+            .find(|p| p.is_file())
+        else {
             return;
-        }
+        };
         let tokenizer = Tokenizer::from_file(tok_path).expect("load real ACE-Step tokenizer.json");
         let lyr = format_lyrics_prompt(None, None);
         let ids = tokenize_acestep_prompt(&tokenizer, &lyr, ACESTEP_LYRIC_MAX_LEN).unwrap();

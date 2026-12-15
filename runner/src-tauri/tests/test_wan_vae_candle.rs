@@ -2,6 +2,7 @@ use candle_core::{Device, Result, Tensor};
 use rti_runner::inference::wan_vae::WanVaeDecoder;
 use std::path::Path;
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_wan_vae_native_candle_decode() -> Result<()> {
     let path = Path::new(r"c:\repos\rti\models\wan-2.1\wan_2.1_vae.safetensors");

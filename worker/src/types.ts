@@ -1,3 +1,7 @@
+import type { AuthContext } from '@rti/protocol';
+
+export type { AuthContext };
+
 export interface Env {
   ASSETS?: { fetch(request: Request): Promise<Response> };
   RTI_DB?: D1Database;
@@ -18,11 +22,6 @@ export interface QuotaResult {
   count: number;
   limit: number;
   remaining: number;
-}
-
-export interface AuthContext {
-  uid: string;
-  tenantId: string;
 }
 
 export interface RunnerRecord {
@@ -70,6 +69,26 @@ export interface JobRecord {
   updated_at: number;
 }
 
+export interface OutboundMessageRecord {
+  id: string;
+  tenant_id: string;
+  runner_id: string;
+  kind: string;
+  payload: Record<string, unknown>;
+  acked: boolean;
+  created_at: number;
+}
+
+export interface RunnerMessageReceiptRecord {
+  id: string;
+  tenant_id: string;
+  runner_id: string;
+  client_message_id: string;
+  kind: string;
+  payload: Record<string, unknown>;
+  created_at: number;
+}
+
 export interface ProfileRecord {
   id: string;
   tenant_id: string;
@@ -81,14 +100,63 @@ export interface ProfileRecord {
 
 export interface RtiStore {
   listRunners(tenantId: string): Promise<RunnerRecord[]>;
+  getRunner(id: string, tenantId: string): Promise<RunnerRecord | null>;
   upsertRunner(runner: RunnerRecord): Promise<RunnerRecord>;
-  heartbeatRunner(id: string, tenantId: string, inventory?: Array<Record<string, unknown>>, capabilities?: Record<string, unknown>): Promise<boolean>;
+  updateRunner(
+    id: string,
+    tenantId: string,
+    patch: {
+      name?: string;
+      status?: string;
+      capabilities?: Record<string, unknown>;
+      inventory?: Array<Record<string, unknown>>;
+      auto_unload_models?: boolean;
+    }
+  ): Promise<RunnerRecord | null>;
+  heartbeatRunner(
+    id: string,
+    tenantId: string,
+    inventory?: Array<Record<string, unknown>>,
+    capabilities?: Record<string, unknown>,
+    status?: string
+  ): Promise<RunnerRecord | null>;
   createTakeAndJob(take: TakeRecord, job: JobRecord): Promise<void>;
   getTake(id: string, tenantId: string): Promise<TakeRecord | null>;
   listTakes(tenantId: string, limit?: number): Promise<TakeRecord[]>;
   pollJobForRunner(tenantId: string, runnerId: string): Promise<JobRecord | null>;
+  fetchRunnerInbox(
+    tenantId: string,
+    runnerId: string
+  ): Promise<{ jobs: JobRecord[]; messages: OutboundMessageRecord[] }>;
+  ackRunnerInbox(
+    tenantId: string,
+    runnerId: string,
+    jobIds: string[],
+    messageIds: string[]
+  ): Promise<{ jobs_acked: number; messages_acked: number }>;
+  enqueueOutboundMessage(params: {
+    tenant_id: string;
+    runner_id: string;
+    kind: string;
+    payload: Record<string, unknown>;
+  }): Promise<OutboundMessageRecord>;
+  recordRunnerMessage(params: {
+    tenant_id: string;
+    runner_id: string;
+    client_message_id: string;
+    kind: string;
+    payload: Record<string, unknown>;
+  }): Promise<{ id: string; client_message_id: string; created: boolean }>;
+  listRunnerReceipts(tenantId: string, runnerId: string): Promise<RunnerMessageReceiptRecord[]>;
   updateJobProgress(jobId: string, tenantId: string, progress: number, stage?: string): Promise<boolean>;
-  completeJob(jobId: string, tenantId: string, status: 'completed' | 'failed', asset?: string, errorMessage?: string, elapsedSeconds?: number): Promise<boolean>;
+  completeJob(
+    jobId: string,
+    tenantId: string,
+    status: 'completed' | 'failed',
+    asset?: string,
+    errorMessage?: string,
+    elapsedSeconds?: number
+  ): Promise<boolean>;
   cancelJobOrTake(id: string, tenantId: string): Promise<boolean>;
   upsertProfile(profile: ProfileRecord): Promise<ProfileRecord>;
   getProfile(id: string, tenantId: string): Promise<ProfileRecord | null>;

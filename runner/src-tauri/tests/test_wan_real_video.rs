@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use candle_core::{DType, Device};
 use rti_runner::inference::wan_pipeline::Wan2_1RealPipeline;
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_wan_real_video_generation() {
     #[cfg(feature = "cuda")]

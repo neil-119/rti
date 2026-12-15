@@ -1,3 +1,4 @@
+import { validateAssetFilename, validateSafetensorsPolicy } from '@rti/protocol';
 import { RunnerHubDO } from './hub.ts';
 import { handleMcpJsonRpc } from './mcp.ts';
 import { D1RtiStore, MemoryRtiStore } from './store.ts';
@@ -20,8 +21,9 @@ const FALLBACK_STORE = new MemoryRtiStore();
 function corsHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept, x-rti-tenant-id, Mcp-Session-Id',
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept, Range, x-rti-tenant-id, Mcp-Session-Id',
+    'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length, ETag',
     ...extra
   };
 }
@@ -66,11 +68,18 @@ const FIREBASE_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 let cachedJwks: { keys: Array<JsonWebKey & { kid?: string }>; expiresAt: number } | null = null;
 
-function timingSafeEqualStr(a: string, b: string): boolean {
+export function clearWorkerJwksCacheForTest(): void {
+  cachedJwks = null;
+}
+
+async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
   const enc = new TextEncoder();
-  const ab = enc.encode(a);
-  const bb = enc.encode(b);
-  if (ab.length !== bb.length) return false;
+  const [haBuf, hbBuf] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(a)),
+    crypto.subtle.digest('SHA-256', enc.encode(b))
+  ]);
+  const ab = new Uint8Array(haBuf);
+  const bb = new Uint8Array(hbBuf);
   let diff = 0;
   for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
   return diff === 0;
@@ -84,9 +93,9 @@ function base64UrlToBytes(input: string): Uint8Array {
   return out;
 }
 
-async function getFirebaseJwks(): Promise<Array<JsonWebKey & { kid?: string }>> {
+async function getFirebaseJwks(forceRefresh = false): Promise<Array<JsonWebKey & { kid?: string }>> {
   const now = Date.now();
-  if (cachedJwks && cachedJwks.expiresAt > now) {
+  if (!forceRefresh && cachedJwks && cachedJwks.expiresAt > now) {
     return cachedJwks.keys;
   }
   const res = await fetch(FIREBASE_JWKS_URL);
@@ -117,9 +126,14 @@ async function verifyFirebaseIdToken(token: string, projectId: string): Promise<
     if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
     if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
 
-    const keys = await getFirebaseJwks();
-    const jwk = keys.find((k) => k.kid === header.kid);
+    let keys = await getFirebaseJwks(false);
+    let jwk = keys.find((k) => k.kid === header.kid);
+    if (!jwk) {
+      keys = await getFirebaseJwks(true);
+      jwk = keys.find((k) => k.kid === header.kid);
+    }
     if (!jwk) return null;
+
     const key = await crypto.subtle.importKey(
       'jwk',
       jwk,
@@ -144,16 +158,19 @@ async function verifyFirebaseIdToken(token: string, projectId: string): Promise<
 async function resolveAuth(req: Request, env: Env): Promise<AuthContext | Response> {
   const requestedTenant = (req.headers.get('x-rti-tenant-id') || 'default-tenant').trim() || 'default-tenant';
   const authHeader = (req.headers.get('authorization') || '').trim();
-  const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  const url = new URL(req.url);
+  const queryToken = url.pathname.startsWith('/assets/') ? (url.searchParams.get('token') || '').trim() : '';
+  const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : queryToken;
 
   if (env.RTI_API_KEY && env.RTI_API_KEY.trim().length > 0 && bearer) {
-    if (timingSafeEqualStr(bearer, env.RTI_API_KEY.trim())) {
-      return { uid: 'api-key-user', tenantId: requestedTenant };
+    if (await timingSafeEqualStr(bearer, env.RTI_API_KEY.trim())) {
+      return { uid: 'api-key-user', tenantId: requestedTenant, isTestAuth: false };
     }
   }
 
   if (env.RTI_ALLOW_TEST_AUTH === 'true') {
-    return { uid: bearer || 'local-user', tenantId: requestedTenant };
+    const uid = bearer.startsWith('test-token:') ? bearer.slice(11).trim() || 'local-user' : bearer || 'local-user';
+    return { uid, tenantId: requestedTenant, isTestAuth: true };
   }
 
   if (!bearer) {
@@ -165,7 +182,7 @@ async function resolveAuth(req: Request, env: Env): Promise<AuthContext | Respon
     const verified = await verifyFirebaseIdToken(bearer, fbProject);
     if (verified) {
       // Scope tenant to verified Firebase UID (prevents cross-tenant spoofing via x-rti-tenant-id)
-      return { uid: verified.uid, tenantId: `user:${verified.uid}` };
+      return { uid: verified.uid, tenantId: `user:${verified.uid}`, isTestAuth: false };
     }
   }
 
@@ -182,6 +199,37 @@ function getBaseUrl(req: Request, env: Env): string {
   }
   const url = new URL(req.url);
   return `${url.protocol}//${url.host}`;
+}
+
+function parseByteRange(
+  rangeHeader: string,
+  size: number
+): { kind: 'valid'; offset: number; length: number; end: number } | { kind: 'invalid' } {
+  if (!rangeHeader.startsWith('bytes=')) return { kind: 'invalid' };
+  const spec = rangeHeader.slice('bytes='.length).trim();
+  if (!spec || spec.includes(',')) return { kind: 'invalid' };
+  const dashIdx = spec.indexOf('-');
+  if (dashIdx < 0) return { kind: 'invalid' };
+  const startRaw = spec.slice(0, dashIdx).trim();
+  const endRaw = spec.slice(dashIdx + 1).trim();
+
+  let start: number;
+  let end: number;
+  if (startRaw === '') {
+    const suffixLen = Number.parseInt(endRaw, 10);
+    if (!Number.isFinite(suffixLen) || suffixLen <= 0 || size <= 0) return { kind: 'invalid' };
+    start = Math.max(0, size - suffixLen);
+    end = size - 1;
+  } else {
+    start = Number.parseInt(startRaw, 10);
+    end = endRaw === '' ? size - 1 : Number.parseInt(endRaw, 10);
+  }
+
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= size || start > end) {
+    return { kind: 'invalid' };
+  }
+  end = Math.min(end, size - 1);
+  return { kind: 'valid', offset: start, length: end - start + 1, end };
 }
 
 export async function handleRequest(req: Request, env: Env, storeOverride?: RtiStore): Promise<Response> {
@@ -228,23 +276,64 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
     });
   }
 
-  // Public byte-range streaming for completed R2 assets
-  if (req.method === 'GET' && path.startsWith('/assets/')) {
-    if (!env.RTI_ASSETS) {
-      return jsonResponse({ error: 'R2 asset bucket not bound' }, 503);
-    }
-    const key = decodeURIComponent(path.slice('/assets/'.length));
-    const obj = await env.RTI_ASSETS.get(key);
-    if (!obj) return jsonResponse({ error: 'Asset not found' }, 404);
-    const headers = new Headers(corsHeaders());
-    obj.writeHttpMetadata(headers);
-    headers.set('etag', obj.httpEtag);
-    return new Response(obj.body, { headers });
-  }
-
   const authOrErr = await resolveAuth(req, env);
   if (authOrErr instanceof Response) return authOrErr;
   const auth = authOrErr;
+
+  // Authenticated tenant-prefixed R2 asset GET/HEAD with RFC 7233 Byte-Range support
+  if ((req.method === 'GET' || req.method === 'HEAD') && path.startsWith('/assets/')) {
+    if (!env.RTI_ASSETS) {
+      return jsonResponse({ error: 'R2 asset bucket not bound' }, 503);
+    }
+    let safeName: string;
+    try {
+      safeName = validateAssetFilename(decodeURIComponent(path.slice('/assets/'.length)));
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+
+    let r2Key = `${auth.tenantId}/${safeName}`;
+    let headObj = await env.RTI_ASSETS.head(r2Key);
+    if (!headObj && env.RTI_ALLOW_TEST_AUTH === 'true') {
+      r2Key = safeName;
+      headObj = await env.RTI_ASSETS.head(r2Key);
+    }
+    if (!headObj) {
+      return jsonResponse({ error: 'Asset not found' }, 404);
+    }
+
+    const headers = new Headers(corsHeaders());
+    headObj.writeHttpMetadata(headers);
+    headers.set('Accept-Ranges', 'bytes');
+    if (headObj.httpEtag) headers.set('ETag', headObj.httpEtag);
+
+    const rangeHeader = req.headers.get('range');
+    if (rangeHeader) {
+      const parsedRange = parseByteRange(rangeHeader, headObj.size);
+      if (parsedRange.kind === 'invalid') {
+        headers.set('Content-Range', `bytes */${headObj.size}`);
+        return new Response(null, { status: 416, headers });
+      }
+      headers.set('Content-Range', `bytes ${parsedRange.offset}-${parsedRange.end}/${headObj.size}`);
+      headers.set('Content-Length', String(parsedRange.length));
+      if (req.method === 'HEAD') {
+        return new Response(null, { status: 206, headers });
+      }
+      const obj = await env.RTI_ASSETS.get(r2Key, {
+        range: { offset: parsedRange.offset, length: parsedRange.length }
+      });
+      if (!obj) return jsonResponse({ error: 'Asset not found' }, 404);
+      return new Response(obj.body, { status: 206, headers });
+    }
+
+    headers.set('Content-Length', String(headObj.size));
+    if (req.method === 'HEAD') {
+      return new Response(null, { status: 200, headers });
+    }
+    const obj = await env.RTI_ASSETS.get(r2Key);
+    if (!obj) return jsonResponse({ error: 'Asset not found' }, 404);
+    return new Response(obj.body, { status: 200, headers });
+  }
 
   // Streamable HTTP MCP JSON-RPC endpoint (with per-user daily rate limit)
   if (path === '/mcp' && req.method === 'POST') {
@@ -268,7 +357,6 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
     const body = (await req.json()) as Record<string, unknown>;
     const rpcRes = await handleMcpJsonRpc(store, auth, baseUrl, body);
 
-    // Wake connected runners via hibernating WebSocket when a generation/upscale tool enqueues a job
     if (body.method === 'tools/call') {
       const params = (body.params as Record<string, unknown> | undefined) || {};
       const toolName = String(params.name || '');
@@ -288,33 +376,90 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
   }
 
   if (path === '/runners/register' && req.method === 'POST') {
-    const body = (await req.json()) as Record<string, unknown>;
-    const now = Math.floor(Date.now() / 1000);
-    const runner = await store.upsertRunner({
-      id: typeof body.id === 'string' && body.id.trim() ? body.id.trim() : crypto.randomUUID(),
-      tenant_id: auth.tenantId,
-      uid: auth.uid,
-      name: String(body.name || 'gpu-runner'),
-      status: 'online',
-      capabilities: (body.capabilities as Record<string, unknown>) || {},
-      inventory: Array.isArray(body.inventory) ? (body.inventory as Array<Record<string, unknown>>) : [],
-      auto_unload_models: Boolean(body.auto_unload_models),
-      last_seen_at: now,
-      created_at: now,
-      updated_at: now
-    });
-    return jsonResponse(runner, 201);
+    try {
+      const body = (await req.json()) as Record<string, unknown>;
+      const inventory = Array.isArray(body.inventory) ? (body.inventory as Array<Record<string, unknown>>) : [];
+      validateSafetensorsPolicy({ inventory });
+      const now = Math.floor(Date.now() / 1000);
+      const runner = await store.upsertRunner({
+        id: typeof body.id === 'string' && body.id.trim() ? body.id.trim() : crypto.randomUUID(),
+        tenant_id: auth.tenantId,
+        uid: auth.uid,
+        name: String(body.name || 'gpu-runner'),
+        status: 'online',
+        capabilities: (body.capabilities as Record<string, unknown>) || {},
+        inventory,
+        auto_unload_models: Boolean(body.auto_unload_models),
+        last_seen_at: now,
+        created_at: now,
+        updated_at: now
+      });
+      return jsonResponse({ runner }, 201);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes('another tenant') ? 403 : 400;
+      return jsonResponse({ error: msg }, status);
+    }
   }
 
   if (path === '/runners/heartbeat' && req.method === 'POST') {
-    const body = (await req.json()) as Record<string, unknown>;
-    const ok = await store.heartbeatRunner(
-      String(body.runner_id || body.id || ''),
-      auth.tenantId,
-      Array.isArray(body.inventory) ? (body.inventory as Array<Record<string, unknown>>) : undefined,
-      (body.capabilities as Record<string, unknown>) || undefined
-    );
-    return jsonResponse({ ok }, ok ? 200 : 404);
+    try {
+      const body = (await req.json()) as Record<string, unknown>;
+      const inventory = Array.isArray(body.inventory) ? (body.inventory as Array<Record<string, unknown>>) : undefined;
+      if (inventory) validateSafetensorsPolicy({ inventory });
+      const updated = await store.heartbeatRunner(
+        String(body.runner_id || body.id || ''),
+        auth.tenantId,
+        inventory,
+        (body.capabilities as Record<string, unknown>) || undefined
+      );
+      return jsonResponse({ ok: Boolean(updated), runner: updated }, updated ? 200 : 404);
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  }
+
+  const runnerItemMatch = path.match(/^\/runners\/([^/]+)$/);
+  if (runnerItemMatch && req.method === 'GET') {
+    const runner = await store.getRunner(decodeURIComponent(runnerItemMatch[1]), auth.tenantId);
+    return runner ? jsonResponse(runner) : jsonResponse({ error: 'Runner not found' }, 404);
+  }
+  if (runnerItemMatch && req.method === 'PATCH') {
+    try {
+      const body = (await req.json()) as Record<string, unknown>;
+      const inventory = Array.isArray(body.inventory) ? (body.inventory as Array<Record<string, unknown>>) : undefined;
+      if (inventory) validateSafetensorsPolicy({ inventory });
+      const updated = await store.updateRunner(decodeURIComponent(runnerItemMatch[1]), auth.tenantId, {
+        name: typeof body.name === 'string' ? body.name : undefined,
+        status: typeof body.status === 'string' ? body.status : undefined,
+        capabilities: body.capabilities && typeof body.capabilities === 'object' ? (body.capabilities as Record<string, unknown>) : undefined,
+        inventory,
+        auto_unload_models: typeof body.auto_unload_models === 'boolean' ? body.auto_unload_models : undefined
+      });
+      return updated ? jsonResponse(updated) : jsonResponse({ error: 'Runner not found' }, 404);
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  }
+
+  const hbMatch = path.match(/^\/runners\/([^/]+)\/heartbeat$/);
+  if (hbMatch && req.method === 'POST') {
+    try {
+      const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+      const inventory = Array.isArray(body.inventory) ? (body.inventory as Array<Record<string, unknown>>) : undefined;
+      if (inventory) validateSafetensorsPolicy({ inventory });
+      const status = typeof body.status === 'string' ? body.status : 'online';
+      const updated = await store.heartbeatRunner(
+        decodeURIComponent(hbMatch[1]),
+        auth.tenantId,
+        inventory,
+        body.capabilities && typeof body.capabilities === 'object' ? (body.capabilities as Record<string, unknown>) : undefined,
+        status
+      );
+      return updated ? jsonResponse(updated) : jsonResponse({ error: 'Runner not found' }, 404);
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
   }
 
   const wsMatch = path.match(/^\/runners\/([^/]+)\/ws$/);
@@ -333,15 +478,62 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
 
   const inboxMatch = path.match(/^\/runners\/([^/]+)\/inbox$/);
   if (inboxMatch && req.method === 'GET') {
-    const job = await store.pollJobForRunner(auth.tenantId, decodeURIComponent(inboxMatch[1]));
-    if (!job) {
+    const runnerId = decodeURIComponent(inboxMatch[1]);
+    const shouldClaim = url.searchParams.get('claim') === 'true';
+    if (shouldClaim) {
+      const job = await store.pollJobForRunner(auth.tenantId, runnerId);
+      if (!job) {
+        return jsonResponse(
+          { jobs: [], messages: [], job: null, retry_after_ms: IDLE_POLL_RETRY_AFTER_MS },
+          200,
+          { 'Retry-After': String(Math.ceil(IDLE_POLL_RETRY_AFTER_MS / 1000)) }
+        );
+      }
+      return jsonResponse({ jobs: [job], messages: [], job, retry_after_ms: 0 });
+    }
+
+    const inbox = await store.fetchRunnerInbox(auth.tenantId, runnerId);
+    const firstJob = inbox.jobs[0] ?? null;
+    if (inbox.jobs.length === 0 && inbox.messages.length === 0) {
       return jsonResponse(
-        { job: null, retry_after_ms: IDLE_POLL_RETRY_AFTER_MS },
+        { jobs: [], messages: [], job: null, retry_after_ms: IDLE_POLL_RETRY_AFTER_MS },
         200,
         { 'Retry-After': String(Math.ceil(IDLE_POLL_RETRY_AFTER_MS / 1000)) }
       );
     }
-    return jsonResponse({ job, retry_after_ms: 0 });
+    return jsonResponse({ ...inbox, job: firstJob, retry_after_ms: 0 });
+  }
+
+  const ackMatch = path.match(/^\/runners\/([^/]+)\/ack$/);
+  if (ackMatch && req.method === 'POST') {
+    const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+    const jobIds = Array.isArray(body.job_ids) ? body.job_ids.map(String) : [];
+    const messageIds = Array.isArray(body.message_ids) ? body.message_ids.map(String) : [];
+    const result = await store.ackRunnerInbox(auth.tenantId, decodeURIComponent(ackMatch[1]), jobIds, messageIds);
+    return jsonResponse(result);
+  }
+
+  const msgMatch = path.match(/^\/runners\/([^/]+)\/messages$/);
+  if (msgMatch && req.method === 'POST') {
+    try {
+      const body = (await req.json()) as Record<string, unknown>;
+      const receipt = await store.recordRunnerMessage({
+        tenant_id: auth.tenantId,
+        runner_id: decodeURIComponent(msgMatch[1]),
+        client_message_id: String(body.client_message_id || crypto.randomUUID()),
+        kind: String(body.kind || 'status'),
+        payload: body.payload && typeof body.payload === 'object' ? (body.payload as Record<string, unknown>) : {}
+      });
+      return jsonResponse(receipt, 201);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return jsonResponse({ error: msg }, msg.includes('another tenant') ? 403 : 400);
+    }
+  }
+
+  const receiptsMatch = path.match(/^\/runners\/([^/]+)\/receipts$/);
+  if (receiptsMatch && req.method === 'GET') {
+    return jsonResponse(await store.listRunnerReceipts(auth.tenantId, decodeURIComponent(receiptsMatch[1])));
   }
 
   const progMatch = path.match(/^\/jobs\/([^/]+)\/progress$/);
@@ -381,7 +573,8 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
     return take ? jsonResponse(take) : jsonResponse({ error: 'Take not found' }, 404);
   }
 
-  if (req.method === 'PUT' && path.startsWith('/assets/')) {
+  const runnerAssetPutMatch = path.match(/^\/runners\/([^/]+)\/assets\/(.+)$/);
+  if (req.method === 'PUT' && (path.startsWith('/assets/') || runnerAssetPutMatch)) {
     if (env.RTI_ALLOW_CLOUD_MEDIA_UPLOAD !== 'true') {
       return jsonResponse(
         {
@@ -394,11 +587,31 @@ export async function handleRequest(req: Request, env: Env, storeOverride?: RtiS
     if (!env.RTI_ASSETS) {
       return jsonResponse({ error: 'R2 asset bucket not bound' }, 503);
     }
-    const key = decodeURIComponent(path.slice('/assets/'.length));
-    await env.RTI_ASSETS.put(key, req.body, {
+    if (runnerAssetPutMatch) {
+      const runnerId = decodeURIComponent(runnerAssetPutMatch[1]);
+      if (runnerId !== 'local') {
+        const runner = await store.getRunner(runnerId, auth.tenantId);
+        if (!runner) {
+          return jsonResponse({ error: 'Runner not found' }, 404);
+        }
+      }
+    }
+
+    const rawAssetName = runnerAssetPutMatch
+      ? decodeURIComponent(runnerAssetPutMatch[2])
+      : decodeURIComponent(path.slice('/assets/'.length));
+    let safeName: string;
+    try {
+      safeName = validateAssetFilename(rawAssetName);
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+
+    const r2Key = `${auth.tenantId}/${safeName}`;
+    await env.RTI_ASSETS.put(r2Key, req.body, {
       httpMetadata: { contentType: req.headers.get('content-type') || 'application/octet-stream' }
     });
-    return jsonResponse({ ok: true, key, url: `${baseUrl}/assets/${encodeURIComponent(key)}` }, 201);
+    return jsonResponse({ ok: true, key: safeName, url: `${baseUrl}/assets/${encodeURIComponent(safeName)}` }, 201);
   }
 
   return jsonResponse({ error: `Not found: ${req.method} ${path}` }, 404);

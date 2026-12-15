@@ -2,9 +2,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::header::{HeaderName, AUTHORIZATION};
-use reqwest::Client;
+use futures_util::StreamExt;
+use reqwest::header::{HeaderName, AUTHORIZATION, CONTENT_LENGTH};
+use reqwest::{Body, Client};
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
 use url::Url;
 
 use crate::auth::TokenProvider;
@@ -30,6 +33,41 @@ pub enum ControlError {
     InvalidMetadata(String),
     #[error("runner inbox could not be stored durably")]
     Persistence,
+}
+
+const MAX_ASSET_BYTES: u64 = 250 * 1024 * 1024;
+
+#[async_trait]
+pub trait DataPlane: Send + Sync {
+    async fn download_asset(
+        &self,
+        asset_ref: &str,
+        dest_dir: &std::path::Path,
+    ) -> Result<std::path::PathBuf, ControlError>;
+    async fn upload_asset(
+        &self,
+        local_path: &std::path::Path,
+        asset_id: &str,
+    ) -> Result<(), ControlError>;
+}
+
+#[async_trait]
+impl DataPlane for HttpControlPlane {
+    async fn download_asset(
+        &self,
+        asset_ref: &str,
+        dest_dir: &std::path::Path,
+    ) -> Result<std::path::PathBuf, ControlError> {
+        <Self as ControlPlane>::download_asset(self, asset_ref, dest_dir).await
+    }
+
+    async fn upload_asset(
+        &self,
+        local_path: &std::path::Path,
+        asset_id: &str,
+    ) -> Result<(), ControlError> {
+        <Self as ControlPlane>::upload_asset(self, local_path, asset_id).await
+    }
 }
 
 #[async_trait]
@@ -243,17 +281,54 @@ impl ControlPlane for HttpControlPlane {
             .await
             .map_err(|_| ControlError::Request)?;
         let ok_resp = Self::response_ok(response).await?;
-        let bytes = ok_resp.bytes().await.map_err(|_| ControlError::Response)?;
-        if bytes.is_empty() || bytes.len() > 250 * 1024 * 1024 {
-            return Err(ControlError::Response);
+        if let Some(len) = ok_resp.content_length() {
+            if len == 0 || len > MAX_ASSET_BYTES {
+                return Err(ControlError::Response);
+            }
         }
 
         let tmp_name = format!(".dl_{}_{}", uuid::Uuid::new_v4().simple(), raw_file_name);
         let tmp_path = crate::enclave::resolve_safe_path(dest_dir, &tmp_name)
             .map_err(|e| ControlError::InvalidMetadata(e.to_string()))?;
-        std::fs::write(&tmp_path, &bytes).map_err(|_| ControlError::Persistence)?;
-        if std::fs::rename(&tmp_path, &dest_path).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
+
+        let stream_result: Result<u64, ControlError> = async {
+            let mut file = tokio::fs::File::create(&tmp_path)
+                .await
+                .map_err(|_| ControlError::Persistence)?;
+            let mut stream = ok_resp.bytes_stream();
+            let mut total_bytes: u64 = 0;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|_| ControlError::Response)?;
+                total_bytes = total_bytes
+                    .checked_add(chunk.len() as u64)
+                    .ok_or(ControlError::Response)?;
+                if total_bytes > MAX_ASSET_BYTES {
+                    return Err(ControlError::Response);
+                }
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|_| ControlError::Persistence)?;
+            }
+            file.flush().await.map_err(|_| ControlError::Persistence)?;
+            Ok(total_bytes)
+        }
+        .await;
+
+        let total_bytes = match stream_result {
+            Ok(n) if n > 0 => n,
+            Ok(_) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(ControlError::Response);
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(err);
+            }
+        };
+        let _ = total_bytes;
+
+        if tokio::fs::rename(&tmp_path, &dest_path).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err(ControlError::Persistence);
         }
         Ok(dest_path)
@@ -288,15 +363,22 @@ impl ControlPlane for HttpControlPlane {
             segs.push(safe_name);
         }
 
-        let bytes = tokio::fs::read(local_path)
+        let meta = tokio::fs::metadata(local_path)
             .await
             .map_err(|_| ControlError::Persistence)?;
-        if bytes.is_empty() || bytes.len() > 250 * 1024 * 1024 {
+        let file_len = meta.len();
+        if file_len == 0 || file_len > MAX_ASSET_BYTES {
             return Err(ControlError::InvalidMetadata(format!(
                 "Asset size out of bounds ({} bytes) for upload",
-                bytes.len()
+                file_len
             )));
         }
+
+        let file = tokio::fs::File::open(local_path)
+            .await
+            .map_err(|_| ControlError::Persistence)?;
+        let stream = ReaderStream::new(file);
+        let body = Body::wrap_stream(stream);
 
         let token = self.bearer().await?;
         let response = self
@@ -308,7 +390,8 @@ impl ControlPlane for HttpControlPlane {
                 self.tenant_id.as_str(),
             )
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(bytes)
+            .header(CONTENT_LENGTH, file_len)
+            .body(body)
             .timeout(Duration::from_secs(120))
             .send()
             .await

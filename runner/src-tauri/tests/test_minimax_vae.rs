@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use candle_core::{DType, Device, Tensor};
 use rti_runner::inference::minimax_vae::MiniMaxH3VideoVAE;
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_minimax_vae_cuda_decode() {
     let device = Device::new_cuda(0).expect("NVIDIA CUDA device required for RTX 5090 inference");

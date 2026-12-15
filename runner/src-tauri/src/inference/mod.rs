@@ -7,6 +7,7 @@ pub mod acestep_dit;
 pub mod acestep_oobleck;
 pub mod acestep_pipeline;
 pub mod acestep_qwen;
+pub mod ffmpeg;
 pub mod hadamard;
 pub mod ltx_video;
 pub mod ming_tts;
@@ -26,6 +27,8 @@ pub mod seedvr2_pipeline;
 pub mod seedvr2_vae;
 pub mod sensenova_mot;
 pub mod sensenova_pipeline;
+pub mod vram_manager;
+pub use vram_manager::vram_manager;
 pub mod wan2_1;
 pub mod wan_dit;
 pub mod wan_pipeline;
@@ -222,32 +225,7 @@ pub fn resolve_authorized_media_list(
 
 /// Probes actual media duration in seconds via `ffprobe`, falling back gracefully if unavailable.
 pub fn probe_media_duration_secs(media_path: &std::path::Path) -> Option<f64> {
-    let ffprobe_bin = if std::path::Path::new(r"C:\bin\ffprobe.exe").exists() {
-        r"C:\bin\ffprobe.exe"
-    } else {
-        "ffprobe"
-    };
-    let out = std::process::Command::new(ffprobe_bin)
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            media_path.to_str()?,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok()?;
-    if val.is_finite() && val > 0.0 {
-        Some(val)
-    } else {
-        None
-    }
+    ffmpeg::probe_media_duration_secs(media_path)
 }
 
 /// Detailed inference progress update carrying step, chunk, and stage metrics.

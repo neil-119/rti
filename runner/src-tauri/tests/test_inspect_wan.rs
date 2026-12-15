@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use rti_runner::inference::safetensors_loader::SafeTensorsFile;
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_inspect_wan_models() {
     let base = PathBuf::from(r"c:\repos\rti\models\wan-2.1");

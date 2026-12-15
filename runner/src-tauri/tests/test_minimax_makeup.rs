@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use rti_runner::inference::minimax_pipeline::generate_minimax_h3_video;
 
+#[ignore = "requires local model weights/GPU"]
 #[test]
 fn test_minimax_makeup_video() {
     let model_dir = PathBuf::from("C:\\repos\\rti\\models\\minimax-h3");

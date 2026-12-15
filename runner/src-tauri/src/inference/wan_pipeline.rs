@@ -33,10 +33,10 @@ impl Wan2_1RealPipeline {
             .map_err(|e| candle_core::Error::Msg(format!("Tokenizer error: {}", e)))?;
 
         println!("[Wan 2.1 Pipeline] Initializing UMT5 XXL Encoder from {:?}", t5_path);
-        let t5 = WanT5Encoder::new(&t5_path, device, dtype);
+        let t5 = WanT5Encoder::new(&t5_path, device, dtype)?;
 
         println!("[Wan 2.1 Pipeline] Initializing Wan 2.1 1.3B DiT from {:?}", dit_path);
-        let dit = WanDiT::new(&dit_path, device, dtype);
+        let dit = WanDiT::new(&dit_path, device, dtype)?;
 
         println!("[Wan 2.1 Pipeline] Loading 3D Causal Video VAE from {:?}", vae_path);
         let vae = WanVaeDecoder::load_from_safetensors(&vae_path, device)?;
@@ -204,18 +204,15 @@ impl Wan2_1RealPipeline {
         let height_out = lat_h * 8;
         let size_arg = format!("{}x{}", width_out, height_out);
 
-        let ffmpeg_bin = if Path::new(r"C:\bin\ffmpeg.exe").exists() {
-            r"C:\bin\ffmpeg.exe"
-        } else {
-            "ffmpeg"
-        };
-
         if let Some(parent) = output_mp4.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        let mut child = std::process::Command::new(ffmpeg_bin)
-            .args(&[
+        let out_str = output_mp4.to_str().ok_or_else(|| {
+            candle_core::Error::Msg(format!("Non-UTF8 output path: {:?}", output_mp4))
+        })?;
+        super::ffmpeg::run_ffmpeg_with_stdin(
+            &[
                 "-y",
                 "-f", "rawvideo",
                 "-vcodec", "rawvideo",
@@ -226,21 +223,11 @@ impl Wan2_1RealPipeline {
                 "-c:v", "libx264",
                 "-crf", "16",
                 "-pix_fmt", "yuv420p",
-                output_mp4.to_str().unwrap_or("output.mp4"),
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| candle_core::Error::Msg(format!("FFmpeg spawn error: {}", e)))?;
-
-        {
-            use std::io::Write;
-            let mut stdin = child.stdin.take().unwrap();
-            stdin.write_all(&rgb_bytes)
-                .map_err(|e| candle_core::Error::Msg(format!("FFmpeg write error: {}", e)))?;
-        }
-        let _ = child.wait_with_output();
+                out_str,
+            ],
+            &rgb_bytes,
+        )
+        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
 
         println!(
             "[Wan 2.1 Pipeline] SUCCESS! Video written to {:?} (Total elapsed: {:.2?})",
@@ -261,5 +248,17 @@ impl Wan2_1RealPipeline {
             prompt: prompt.to_string(),
             latent_tail_filename: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wan_real_pipeline_fails_closed_on_missing_safetensors() {
+        let missing = std::env::temp_dir().join("rti_nonexistent_wan21_dir");
+        let res = Wan2_1RealPipeline::load(&missing, &Device::Cpu, DType::F32);
+        assert!(res.is_err());
     }
 }
