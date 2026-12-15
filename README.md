@@ -87,7 +87,7 @@ Browse what RTI can generate 100% locally on your own GPUs:
 
 | Example | Modality | Models Used | Links |
 | :--- | :--- | :--- | :--- |
-| ***THE LAST ORBIT*** *(2m26s Sci-Fi Short Film)* | Video + Synced Audio + 4K Upscale + Score | `pi-H3`, `SeedVR2`, `SenseNova-U1.6`, `ACE Music V1 Flash` | [Walkthrough & Prompts](examples/the-last-orbit/README.md) · [Watch MP4](examples/the-last-orbit/the_last_orbit.mp4) |
+| ***THE LAST ORBIT*** *(2m23s Sci-Fi Short Film)* | Video + Synced Audio + 4K Upscale + Score | `pi-H3`, `SeedVR2`, `SenseNova-U1.6`, `ACE Music V1 Flash` | [Walkthrough & Prompts](examples/the-last-orbit/README.md) · [Watch MP4](examples/the-last-orbit/the_last_orbit.mp4) |
 | ***D-Minor Cinematic Symphony*** *(60s Orchestral Score)* | 48 kHz Stereo Music | `ACE Music V1 Flash` | [Walkthrough & Prompt](examples/d-minor-symphony/README.md) · [Listen MP3](examples/d-minor-symphony/d_minor_symphony.mp3) |
 | **Keyframe Generation & Editing** | Text-to-Image + Instruction Edit | `SenseNova-U1.6-8B-MoT` | [See Workflow](examples/the-last-orbit/README.md#2-generate--edit-keyframes-rti_generate_image--rti_edit_image) |
 
