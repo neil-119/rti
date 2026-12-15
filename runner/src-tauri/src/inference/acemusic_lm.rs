@@ -244,29 +244,36 @@ impl AceMusicFlashLm {
             lyrics.trim()
         };
 
-        // Construct exact Flash chat prompt + explicit CoT plan matching target duration/BPM/key
-        let user_prompt = format!("# Caption\n{}\n\n# Lyric\n{}\n", caption.trim(), norm_lyrics);
-        let mut cot_lines = vec![format!("caption: {}", caption.trim())];
+        // Construct exact Flash chat prompt + explicit CoT plan matching upstream stages.py:
+        // PLAN_FIELDS = ("bpm", "caption", "duration", "keyscale", "language", "timesignature")
+        let user_prompt = format!(
+            "# Caption\n{}\n\n# Lyric\n{}\n\n\n# Reference\nnone\nuse_abc: false",
+            caption.trim(),
+            norm_lyrics
+        );
+        let mut cot_lines = Vec::new();
         if let Some(b) = bpm {
             cot_lines.push(format!("bpm: {b}"));
         }
+        cot_lines.push(format!("caption: {}", caption.trim()));
+        cot_lines.push(format!("duration: {}", duration_seconds.ceil() as u64));
         if let Some(ks) = keyscale {
             if !ks.trim().is_empty() {
                 cot_lines.push(format!("keyscale: {}", ks.trim()));
             }
         }
-        if let Some(ts) = timesignature {
-            if !ts.trim().is_empty() {
-                cot_lines.push(format!("timesignature: {}", ts.trim()));
-            }
-        }
-        cot_lines.push(format!("duration: {}", duration_seconds.ceil() as u64));
         if norm_lyrics == "[Instrumental]" {
             cot_lines.push("language: zxx".to_string());
         }
+        if let Some(ts) = timesignature {
+            if !ts.trim().is_empty() {
+                let ts_clean = ts.split('/').next().unwrap_or(ts).trim();
+                cot_lines.push(format!("timesignature: {ts_clean}"));
+            }
+        }
 
         let full_prefix = format!(
-            "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n{}\n</think>\n",
+            "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n{}\n</think>\n\n",
             user_prompt,
             cot_lines.join("\n")
         );
@@ -288,19 +295,43 @@ impl AceMusicFlashLm {
 
         let mut rng = DeterministicRng::new(seed);
         let mut codes: Vec<u32> = Vec::with_capacity(target_tokens);
-        let temperature = 0.85f32;
-        let top_p = 0.92f32;
+        // Upstream Flash SAMPLING_DEFAULTS["music"]:
+        // temperature=1.0, top_k=100, top_p=0.95, penalty=1.2, window=50
+        let temperature = 1.0f32;
+        let top_k = 100usize;
+        let top_p = 0.95f32;
+        let rep_penalty = 1.2f32;
+        let rep_window = 50usize;
 
         for step in 0..target_tokens {
             if step % 25 == 0 || step + 1 == target_tokens {
                 on_progress(step + 1, target_tokens);
             }
             // Fast restricted LM head: [1, 2048] @ [2048, 32769]
-            let logits = last_h
+            let mut logits = last_h
                 .matmul(&self.music_head.transpose(0, 1)?)?
                 .squeeze(0)?
                 .to_dtype(DType::F32)?
                 .to_vec1::<f32>()?;
+
+            // Frequency-powered window repetition penalty matching upstream lm_window_penalty.py
+            if rep_window > 0 && rep_penalty > 1.0 && !codes.is_empty() {
+                let win_start = codes.len().saturating_sub(rep_window);
+                let mut counts: std::collections::HashMap<usize, i32> = std::collections::HashMap::new();
+                for &c in &codes[win_start..] {
+                    *counts.entry(c as usize).or_insert(0) += 1;
+                }
+                for (tok, count) in counts {
+                    if tok < logits.len() {
+                        let factor = rep_penalty.powi(count);
+                        if logits[tok] < 0.0 {
+                            logits[tok] *= factor;
+                        } else {
+                            logits[tok] /= factor;
+                        }
+                    }
+                }
+            }
 
             // Sample from music tokens 0..32768 (allow stop only after 85% of requested duration)
             let allow_stop = step >= (target_tokens * 85) / 100;
@@ -309,7 +340,7 @@ impl AceMusicFlashLm {
             } else {
                 MUSIC_TOKEN_VOCAB
             };
-            let picked = sample_top_p(&logits[..sample_len], temperature, top_p, &mut rng);
+            let picked = sample_top_k_top_p(&logits[..sample_len], temperature, top_k, top_p, &mut rng);
             if picked == MUSIC_TOKEN_VOCAB {
                 break;
             }
@@ -327,7 +358,13 @@ impl AceMusicFlashLm {
     }
 }
 
-fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng: &mut DeterministicRng) -> usize {
+fn sample_top_k_top_p(
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    rng: &mut DeterministicRng,
+) -> usize {
     let inv_t = 1.0 / temperature.max(1e-4);
     let mut max_v = f32::NEG_INFINITY;
     for &v in logits {
@@ -348,9 +385,9 @@ fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng: &mut Determin
         })
         .collect();
 
-    // Partial sort / top-256 truncation for fast O(N) nucleus sampling
+    // Sort descending and apply top_k truncation (upstream default top_k=100)
     indexed.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    indexed.truncate(256);
+    indexed.truncate(top_k.max(1));
 
     let total: f32 = indexed.iter().map(|(_, p)| *p).sum();
     if total <= 0.0 || !total.is_finite() {

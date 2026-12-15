@@ -400,11 +400,54 @@ impl AceMusicSpecDecoder {
         })
     }
 
+    fn run_output_conv_tiled(&self, z: &Tensor) -> Result<Tensor> {
+        // `output_conv` is a 7x7 Conv2d (padding=3) on [1, 128, 512, 2048].
+        // Running it un-tiled creates a 128*49*512*2048 = 6.57B-element im2col buffer,
+        // which overflows Candle CUDA's 32-bit im2col indexing (> i32::MAX) and corrupts
+        // frames >= 167 into NaN/zeros. Tiling along T in 64-frame slabs with a 3-frame
+        // halo is mathematically identical to full Conv2d(padding=3) and keeps im2col < 0.9B.
+        const TILE_T: usize = 64;
+        const PAD: usize = 3;
+        let (b, c, total_t, f) = z.dims4()?;
+        if total_t <= TILE_T {
+            return self.output_conv.forward(z);
+        }
+        let mut tiles: Vec<Tensor> = Vec::with_capacity((total_t + TILE_T - 1) / TILE_T);
+        let mut t0 = 0usize;
+        while t0 < total_t {
+            let t1 = (t0 + TILE_T).min(total_t);
+            let ctx_start = t0.saturating_sub(PAD);
+            let ctx_end = (t1 + PAD).min(total_t);
+            let mut slab = z.narrow(2, ctx_start, ctx_end - ctx_start)?.contiguous()?;
+
+            // Zero-pad boundaries only if the halo wasn't available on the left/right
+            let pad_left = PAD - (t0 - ctx_start);
+            let pad_right = PAD - (ctx_end - t1);
+            if pad_left > 0 {
+                let zp = Tensor::zeros((b, c, pad_left, f), slab.dtype(), slab.device())?;
+                slab = Tensor::cat(&[&zp, &slab], 2)?;
+            }
+            if pad_right > 0 {
+                let zp = Tensor::zeros((b, c, pad_right, f), slab.dtype(), slab.device())?;
+                slab = Tensor::cat(&[&slab, &zp], 2)?;
+            }
+
+            // `output_conv` has padding=3 on both T and F, so its output has the same T as `slab`.
+            // Discard the `PAD` halo frames on each side to recover exact [t0..t1].
+            let out_slab = self.output_conv.forward(&slab)?;
+            let valid = out_slab.narrow(2, PAD, t1 - t0)?;
+            tiles.push(valid);
+            t0 = t1;
+        }
+        let refs: Vec<&Tensor> = tiles.iter().collect();
+        Tensor::cat(&refs, 2)
+    }
+
     fn run_branch(&self, mut z: Tensor) -> Result<Tensor> {
         for block in &self.decoder_stream {
             z = block.forward(&z)?;
         }
-        self.output_conv.forward(&z)
+        self.run_output_conv_tiled(&z)
     }
 
     /// Decode a single latent chunk `[T_frames, 128]` into interleaved stereo `(left, right)` PCM.
