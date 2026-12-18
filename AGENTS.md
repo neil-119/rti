@@ -2,9 +2,9 @@
 
 ## Delegation
 
-Do not use Local Engineer workers for this repository. Implement directly by default. When a small, bounded implementation task benefits from delegation, use Luna agents with Max reasoning.
+Do not use Local Engineer workers for this repository. Implement directly by default. When a small, bounded implementation task benefits from delegation, use the strongest available reasoning model.
 
-Security and code reviews must always be performed by GPT-6.1 Sol with High or Max reasoning. The primary agent may perform the review itself when running that model and reasoning level; a separate reviewer is not required. Luna reviews do not satisfy this requirement.
+Security and code reviews must always be performed by the strongest available cyber/security-capable reasoning model (highest available model and reasoning tier in the harness). The primary agent may perform the review itself when running at that tier; a separate reviewer is not required. Lightweight or fast-tier model reviews do not satisfy this requirement.
 
 ## Local Docker deployment
 
