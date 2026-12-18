@@ -625,6 +625,45 @@
       color: #ffc2c9;
     }
 
+    .terms-agreement-box {
+      margin: 0.9rem 0 1rem;
+      padding: 0.85rem;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: rgba(7, 10, 17, 0.72);
+    }
+    .terms-scroll {
+      max-height: 132px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.72rem;
+      line-height: 1.48;
+      color: #b7c3d8;
+      padding-right: 0.4rem;
+      margin-bottom: 0.75rem;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+      padding-bottom: 0.65rem;
+    }
+    .terms-check-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.6rem;
+      margin: 0;
+      font-size: 0.8rem;
+      line-height: 1.42;
+      color: #dce5f5;
+      cursor: pointer;
+    }
+    .terms-check-row input[type="checkbox"] {
+      width: auto;
+      height: 16px;
+      margin: 0.15rem 0 0;
+      padding: 0;
+      flex-shrink: 0;
+      accent-color: var(--amber);
+    }
+
     /* Patreon Card */
     .patreon-banner {
       padding: 2.25rem;
@@ -928,45 +967,89 @@
             </div>
 
             <div id="auth-card">
-              <div style="display: flex; gap: 0.5rem; margin-bottom: 1.15rem;">
-                <button class="btn btn-primary" id="tab-signup" type="button" style="flex: 1; padding: 0.55rem;">Create Account</button>
-                <button class="btn btn-ghost" id="tab-signin" type="button" style="flex: 1; padding: 0.55rem;">Sign In</button>
-              </div>
-
-              <button class="btn btn-ghost" id="google-auth-btn" type="button" style="width: 100%; padding: 0.78rem; margin-bottom: 1rem;">
-                Continue with Google (Firebase Auth)
-              </button>
-
-              <div style="text-align: center; color: var(--muted); font-size: 0.78rem; margin-bottom: 1rem; font-family: 'JetBrains Mono', monospace;">
-                OR USE EMAIL &amp; PASSWORD
-              </div>
-
-              <form id="signup-form" novalidate>
-                <div class="form-group" id="name-group">
-                  <label for="display-name">Display Name</label>
-                  <input id="display-name" name="name" type="text" placeholder="Alex Mercer" autocomplete="name" />
+              <div id="pre-auth-panel">
+                <div style="display: flex; gap: 0.5rem; margin-bottom: 1.15rem;">
+                  <button class="btn btn-primary" id="tab-signup" type="button" style="flex: 1; padding: 0.55rem;">Create Account</button>
+                  <button class="btn btn-ghost" id="tab-signin" type="button" style="flex: 1; padding: 0.55rem;">Sign In</button>
                 </div>
-                <div class="form-group">
-                  <label for="email">Email Address</label>
-                  <input id="email" name="email" type="email" placeholder="you@domain.com" required autocomplete="email" />
+
+                <div class="terms-agreement-box" id="terms-box-main">
+                  <div style="font-size: 0.78rem; font-weight: 600; color: #f6c978; margin-bottom: 0.45rem;">
+                    Terms of Service &amp; Zero-Liability Waiver (<span id="terms-version-label">v2026-12-17-v1</span>)
+                  </div>
+                  <div class="terms-scroll" id="terms-text-preview">REAL-TIME IMAGINATION (RTI) COMMUNITY CLOUD SERVICE AGREEMENT (v2026-12-17-v1)
+
+Provided strictly on a voluntary, free, best-effort community basis with NO SLA.
+
+MIT / APACHE-2.0 "AS IS" DISCLAIMER &amp; ZERO LIABILITY:
+THE SOFTWARE, CLOUD MCP SERVER (mcp.rti.ai), AUTHENTICATION, AND ALL SERVICES ARE PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTY OF ANY KIND (EXPRESS OR IMPLIED, INCLUDING MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AVAILABILITY, SECURITY, OR NONINFRINGEMENT).
+
+IN NO EVENT SHALL THE AUTHORS, CONTRIBUTORS, OR MAINTAINERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR LIABILITY WHATSOEVER — INCLUDING DOWNTIME, AVAILABILITY ISSUES, DATA BREACHES, UNAUTHORIZED ACCESS, DATA LOSS, OR THIRD-PARTY INFRASTRUCTURE FAILURES (CLOUDFLARE / GOOGLE / FIREBASE). MAXIMUM LIABILITY: $0.00.</div>
+                  <label class="terms-check-row" for="terms-checkbox">
+                    <input id="terms-checkbox" type="checkbox" />
+                    <span>I have read and agree to the <strong>AS-IS Warranty Disclaimer &amp; Zero-Liability Agreement</strong> (best-effort community service; zero liability for outages or data breaches).</span>
+                  </label>
                 </div>
-                <div class="form-group">
-                  <label for="password">Password (min 8 characters)</label>
-                  <input id="password" name="password" type="password" placeholder="Enter your password" minlength="8" required autocomplete="new-password" />
-                </div>
-                <button class="btn btn-primary" id="signup-submit" type="submit" style="width: 100%; padding: 0.85rem;">
-                  Create Free RTI Account
+
+                <button class="btn btn-ghost" id="google-auth-btn" type="button" style="width: 100%; padding: 0.78rem; margin-bottom: 1rem;">
+                  Continue with Google (Firebase Auth)
                 </button>
-                <div class="form-status" id="signup-status" role="status" aria-live="polite"></div>
-              </form>
+
+                <div style="text-align: center; color: var(--muted); font-size: 0.78rem; margin-bottom: 1rem; font-family: 'JetBrains Mono', monospace;">
+                  OR USE EMAIL &amp; PASSWORD
+                </div>
+
+                <form id="signup-form" novalidate>
+                  <div class="form-group" id="name-group">
+                    <label for="display-name">Display Name</label>
+                    <input id="display-name" name="name" type="text" placeholder="Alex Mercer" autocomplete="name" />
+                  </div>
+                  <div class="form-group">
+                    <label for="email">Email Address</label>
+                    <input id="email" name="email" type="email" placeholder="you@domain.com" required autocomplete="email" />
+                  </div>
+                  <div class="form-group">
+                    <label for="password">Password (min 8 characters)</label>
+                    <input id="password" name="password" type="password" placeholder="Enter your password" minlength="8" required autocomplete="new-password" />
+                  </div>
+                  <button class="btn btn-primary" id="signup-submit" type="submit" style="width: 100%; padding: 0.85rem;">
+                    Create Free RTI Account
+                  </button>
+                  <div class="form-status" id="signup-status" role="status" aria-live="polite"></div>
+                </form>
+              </div>
+
+              <div id="terms-gate-panel" style="display: none; padding: 1.1rem; border-radius: 14px; border: 1px solid rgba(255, 180, 84, 0.38); background: rgba(255, 180, 84, 0.08);">
+                <div style="font-family: 'JetBrains Mono', monospace; font-size: 0.76rem; color: var(--amber); margin-bottom: 0.4rem;">AGREEMENT REQUIRED BEFORE ACTIVATION</div>
+                <p style="font-size: 0.86rem; color: #dbe3f3; margin: 0 0 0.75rem;">
+                  Please accept the RTI Cloud Service Terms &amp; Zero-Liability Waiver below so we can record your timestamp and enable your account.
+                </p>
+                <div class="terms-agreement-box" style="margin-top: 0;">
+                  <div class="terms-scroll" id="gate-terms-text"></div>
+                  <label class="terms-check-row" for="gate-terms-checkbox">
+                    <input id="gate-terms-checkbox" type="checkbox" />
+                    <span>I accept the Terms &amp; Zero-Liability Agreement (v2026-12-17-v1).</span>
+                  </label>
+                </div>
+                <button class="btn btn-primary" id="gate-accept-btn" type="button" style="width: 100%; margin-bottom: 0.6rem;">
+                  Agree &amp; Activate RTI Account
+                </button>
+                <button class="btn btn-ghost" id="gate-signout-btn" type="button" style="width: 100%;">Sign Out</button>
+                <div class="form-status" id="gate-status" role="status" aria-live="polite"></div>
+              </div>
 
               <div id="signed-in-panel" style="display: none; padding: 1.25rem; border-radius: 14px; border: 1px solid rgba(56, 229, 157, 0.35); background: rgba(56, 229, 157, 0.08);">
                 <div style="font-family: 'JetBrains Mono', monospace; font-size: 0.76rem; color: var(--ok); margin-bottom: 0.4rem;">SIGNED IN VIA FIREBASE AUTH</div>
                 <div id="user-summary" style="font-weight: 600; margin-bottom: 0.35rem;"></div>
-                <div id="user-uid" style="font-family: 'JetBrains Mono', monospace; font-size: 0.78rem; color: var(--muted); margin-bottom: 1rem;"></div>
-                <p style="font-size: 0.88rem; color: #c7d1e3; margin-bottom: 1rem;">
-                  This same Firebase account works with your local RTI Runner (<code>rti-runner login</code>) and your AI chat agent.
+                <div id="user-uid" style="font-family: 'JetBrains Mono', monospace; font-size: 0.78rem; color: var(--muted); margin-bottom: 0.35rem;"></div>
+                <div id="terms-accepted-info" style="font-family: 'JetBrains Mono', monospace; font-size: 0.74rem; color: #9eeac9; margin-bottom: 0.9rem;"></div>
+                <p style="font-size: 0.88rem; color: #c7d1e3; margin-bottom: 0.85rem;">
+                  Connect your AI chat agent via MCP OAuth 2.1 to <code>https://mcp.rti.ai/mcp</code>, or run <code>rti-runner login</code> on your GPU machine.
                 </p>
+                <div id="runner-handoff-box" style="display: none; padding: 0.85rem; border-radius: 10px; border: 1px solid rgba(105, 168, 255, 0.35); background: rgba(105, 168, 255, 0.1); margin-bottom: 0.9rem;">
+                  <div style="font-size: 0.84rem; color: #d8e7ff; margin-bottom: 0.55rem;" id="runner-handoff-text">Authorizing your local RTI Runner...</div>
+                  <a id="runner-handoff-btn" class="btn btn-primary" href="#" style="width: 100%; display: none;">Approve &amp; Connect Local Runner</a>
+                </div>
                 <button class="btn btn-ghost" id="signout-btn" type="button" style="width: 100%;">Sign Out</button>
               </div>
             </div>
@@ -1128,18 +1211,35 @@
     }
     range.addEventListener('input', (e) => updateSlider(e.target.value));
 
-    // 5. Firebase Auth Sign-Up / Sign-In (matches RTI Runner Firebase Auth)
+    // 5. Firebase Auth Sign-Up / Sign-In + Terms Enforcement + Runner Handoff
+    let CURRENT_TERMS_VERSION = '2026-12-17-v1';
     let authMode = 'signup';
+    let activeUser = null;
+    const preAuthPanel = document.getElementById('pre-auth-panel');
     const tabSignup = document.getElementById('tab-signup');
     const tabSignin = document.getElementById('tab-signin');
     const nameGroup = document.getElementById('name-group');
+    const termsBoxMain = document.getElementById('terms-box-main');
+    const termsTextPreview = document.getElementById('terms-text-preview');
+    const termsVersionLabel = document.getElementById('terms-version-label');
+    const termsCheckbox = document.getElementById('terms-checkbox');
     const form = document.getElementById('signup-form');
     const statusBox = document.getElementById('signup-status');
     const submitBtn = document.getElementById('signup-submit');
     const googleBtn = document.getElementById('google-auth-btn');
+    const termsGatePanel = document.getElementById('terms-gate-panel');
+    const gateTermsText = document.getElementById('gate-terms-text');
+    const gateTermsCheckbox = document.getElementById('gate-terms-checkbox');
+    const gateAcceptBtn = document.getElementById('gate-accept-btn');
+    const gateSignoutBtn = document.getElementById('gate-signout-btn');
+    const gateStatusBox = document.getElementById('gate-status');
     const signedInPanel = document.getElementById('signed-in-panel');
     const userSummary = document.getElementById('user-summary');
     const userUid = document.getElementById('user-uid');
+    const termsAcceptedInfo = document.getElementById('terms-accepted-info');
+    const runnerHandoffBox = document.getElementById('runner-handoff-box');
+    const runnerHandoffText = document.getElementById('runner-handoff-text');
+    const runnerHandoffBtn = document.getElementById('runner-handoff-btn');
     const signoutBtn = document.getElementById('signout-btn');
 
     function setAuthMode(mode) {
@@ -1148,6 +1248,8 @@
       tabSignup.className = isSignup ? 'btn btn-primary' : 'btn btn-ghost';
       tabSignin.className = isSignup ? 'btn btn-ghost' : 'btn btn-primary';
       nameGroup.style.display = isSignup ? 'block' : 'none';
+      termsBoxMain.style.display = isSignup ? 'block' : 'none';
+      if (!isSignup) termsCheckbox.checked = false;
       submitBtn.textContent = isSignup ? 'Create Free RTI Account' : 'Sign In to RTI';
       statusBox.className = 'form-status';
       statusBox.textContent = '';
@@ -1158,6 +1260,141 @@
     function showStatus(kind, msg) {
       statusBox.className = `form-status ${kind}`;
       statusBox.textContent = msg;
+    }
+
+    function showGateStatus(kind, msg) {
+      gateStatusBox.className = `form-status ${kind}`;
+      gateStatusBox.textContent = msg;
+    }
+
+    fetch('/api/terms')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((t) => {
+        if (t && t.version && t.text) {
+          CURRENT_TERMS_VERSION = t.version;
+          termsVersionLabel.textContent = `v${t.version}`;
+          termsTextPreview.textContent = t.text;
+          gateTermsText.textContent = t.text;
+        }
+      })
+      .catch(() => {
+        gateTermsText.textContent = termsTextPreview.textContent;
+      });
+    gateTermsText.textContent = termsTextPreview.textContent;
+
+    function parseSafeRunnerCallback(raw) {
+      if (!raw || raw.length > 512) return '';
+      try {
+        const parsed = new URL(raw);
+        const isLoopback =
+          parsed.protocol === 'http:' &&
+          (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]') &&
+          parsed.pathname === '/auth/callback' &&
+          !parsed.username &&
+          !parsed.password &&
+          !parsed.hash;
+        return isLoopback ? parsed.toString() : '';
+      } catch {
+        return '';
+      }
+    }
+
+    let runnerClickHandler = null;
+    async function maybeStartRunnerHandoff(user) {
+      const qs = new URLSearchParams(window.location.search);
+      const safeCb = parseSafeRunnerCallback((qs.get('runner_callback') || '').trim());
+      const codeChallenge = (qs.get('code_challenge') || '').trim();
+      const state = (qs.get('state') || '').trim();
+      if (!safeCb || !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge) || !state || state.length > 256 || !user.refreshToken) {
+        runnerHandoffBox.style.display = 'none';
+        return;
+      }
+      const cbPreview = new URL(safeCb);
+      runnerHandoffBox.style.display = 'block';
+      runnerHandoffText.textContent = `A local RTI Runner is requesting sign-in via ${cbPreview.origin}${cbPreview.pathname}. Click below only if you initiated "rti-runner login".`;
+      runnerHandoffBtn.href = '#approve-runner';
+      runnerHandoffBtn.style.display = 'inline-flex';
+      if (runnerClickHandler) {
+        runnerHandoffBtn.removeEventListener('click', runnerClickHandler);
+      }
+      runnerClickHandler = async (ev) => {
+        ev.preventDefault();
+        runnerHandoffText.textContent = 'Minting single-use authorization code for your local RTI Runner...';
+        try {
+          const freshIdToken = await user.getIdToken(true);
+          const res = await fetch('/auth/runner-code', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${freshIdToken}`
+            },
+            body: JSON.stringify({
+              code_challenge: codeChallenge,
+              state,
+              refresh_token: user.refreshToken
+            })
+          });
+          const data = await res.json();
+          if (!res.ok || !data.code) {
+            throw new Error(data.error || 'Failed to authorize runner.');
+          }
+          const cbUrl = new URL(safeCb);
+          cbUrl.searchParams.set('code', data.code);
+          cbUrl.searchParams.set('state', state);
+          window.location.href = cbUrl.toString();
+        } catch (err) {
+          runnerHandoffText.textContent = err.message || 'Runner handoff failed.';
+        }
+      };
+      runnerHandoffBtn.addEventListener('click', runnerClickHandler);
+    }
+
+    async function acceptTermsOnBackend(user) {
+      const idToken = await user.getIdToken(true);
+      const res = await fetch('/api/terms/accept', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({ accepted: true, terms_version: CURRENT_TERMS_VERSION })
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.accepted) {
+        throw new Error(json.error || 'Backend rejected terms acceptance.');
+      }
+      return json;
+    }
+
+    async function syncSignedInState(user) {
+      activeUser = user;
+      if (!user) {
+        preAuthPanel.style.display = 'block';
+        termsGatePanel.style.display = 'none';
+        signedInPanel.style.display = 'none';
+        return;
+      }
+      preAuthPanel.style.display = 'none';
+      const idToken = await user.getIdToken();
+      let stJson = null;
+      try {
+        const stRes = await fetch('/api/terms/status', {
+          headers: { Authorization: `Bearer ${idToken}` }
+        });
+        stJson = stRes.ok ? await stRes.json() : null;
+      } catch {}
+
+      if (stJson && stJson.accepted && stJson.acceptance) {
+        termsGatePanel.style.display = 'none';
+        signedInPanel.style.display = 'block';
+        userSummary.textContent = `${user.displayName || 'RTI Creator'} (${user.email || 'no-email'})`;
+        userUid.textContent = `UID: ${user.uid}`;
+        termsAcceptedInfo.textContent = `Terms v${stJson.acceptance.terms_version} accepted: ${stJson.acceptance.accepted_at_iso}`;
+        await maybeStartRunnerHandoff(user);
+      } else {
+        signedInPanel.style.display = 'none';
+        termsGatePanel.style.display = 'block';
+      }
     }
 
     let fbAuthPromise = null;
@@ -1182,17 +1419,7 @@
         const app = initializeApp(cfg);
         const auth = authMod.getAuth(app);
         authMod.onAuthStateChanged(auth, (user) => {
-          if (user) {
-            form.style.display = 'none';
-            googleBtn.style.display = 'none';
-            signedInPanel.style.display = 'block';
-            userSummary.textContent = `${user.displayName || 'RTI Creator'} (${user.email})`;
-            userUid.textContent = `UID: ${user.uid}`;
-          } else {
-            form.style.display = 'block';
-            googleBtn.style.display = 'inline-flex';
-            signedInPanel.style.display = 'none';
-          }
+          syncSignedInState(user).catch((err) => showGateStatus('err', err.message || 'Session sync error.'));
         });
         return { auth, authMod };
       })();
@@ -1204,22 +1431,50 @@
 
     googleBtn.addEventListener('click', async () => {
       statusBox.className = 'form-status';
+      if (authMode === 'signup' && !termsCheckbox.checked) {
+        showStatus('err', 'Please check the Zero-Liability Agreement box before creating an account.');
+        return;
+      }
       try {
         const { auth, authMod } = await loadFirebaseAuth();
         const provider = new authMod.GoogleAuthProvider();
-        await authMod.signInWithPopup(auth, provider);
+        const cred = await authMod.signInWithPopup(auth, provider);
+        if (termsCheckbox.checked && cred && cred.user) {
+          await acceptTermsOnBackend(cred.user);
+          await syncSignedInState(cred.user);
+        }
       } catch (err) {
         fbAuthPromise = null;
         showStatus('err', err.message || 'Google sign-in failed.');
       }
     });
 
-    signoutBtn.addEventListener('click', async () => {
+    gateAcceptBtn.addEventListener('click', async () => {
+      gateStatusBox.className = 'form-status';
+      if (!activeUser) return;
+      if (!gateTermsCheckbox.checked) {
+        showGateStatus('err', 'Please check the Zero-Liability Agreement box to continue.');
+        return;
+      }
+      gateAcceptBtn.disabled = true;
+      try {
+        await acceptTermsOnBackend(activeUser);
+        await syncSignedInState(activeUser);
+      } catch (err) {
+        showGateStatus('err', err.message || 'Failed to record terms acceptance.');
+      } finally {
+        gateAcceptBtn.disabled = false;
+      }
+    });
+
+    async function doSignOut() {
       try {
         const { auth, authMod } = await loadFirebaseAuth();
         await authMod.signOut(auth);
       } catch {}
-    });
+    }
+    signoutBtn.addEventListener('click', doSignOut);
+    gateSignoutBtn.addEventListener('click', doSignOut);
 
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -1230,6 +1485,10 @@
       const email = document.getElementById('email').value.trim();
       const password = document.getElementById('password').value;
 
+      if (authMode === 'signup' && !termsCheckbox.checked) {
+        showStatus('err', 'Please read and accept the Terms & Zero-Liability Agreement before creating an account.');
+        return;
+      }
       if (!email || !email.includes('@')) {
         showStatus('err', 'Please enter a valid email address.');
         return;
@@ -1249,9 +1508,15 @@
           if (name) {
             await authMod.updateProfile(cred.user, { displayName: name });
           }
-          showStatus('ok', `Account created for ${email}! You can now sign in with this same account on your RTI Runner.`);
+          await acceptTermsOnBackend(cred.user);
+          await syncSignedInState(cred.user);
+          showStatus('ok', `Account created for ${email} and agreement recorded!`);
         } else {
-          await authMod.signInWithEmailAndPassword(auth, email, password);
+          const cred = await authMod.signInWithEmailAndPassword(auth, email, password);
+          if (termsCheckbox.checked && cred && cred.user) {
+            await acceptTermsOnBackend(cred.user).catch(() => {});
+          }
+          await syncSignedInState(cred.user);
           showStatus('ok', `Signed in as ${email}.`);
         }
         form.reset();

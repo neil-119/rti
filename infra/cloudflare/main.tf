@@ -105,7 +105,8 @@ resource "cloudflare_workers_script" "rti_mcp" {
   assets = {
     directory = abspath(var.website_assets_dir)
     config = {
-      run_worker_first = ["/healthz", "/mcp", "/api/*", "/runners/*", "/jobs/*", "/takes/*"]
+      headers          = file("${abspath(var.website_assets_dir)}/_headers")
+      run_worker_first = ["/healthz", "/mcp", "/api/*", "/.well-known/*", "/oauth/*", "/auth/*", "/login", "/runners/*", "/jobs/*", "/takes/*"]
     }
   }
 

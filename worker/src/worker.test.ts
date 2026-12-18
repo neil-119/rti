@@ -2,8 +2,14 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
 import { RunnerHubDO } from './hub.ts';
-import { clearWorkerJwksCacheForTest, handleRequest } from './index.ts';
+import {
+  clearWorkerJwksCacheForTest,
+  handleRequest,
+  setJwksForceRefreshCooldownForTest
+} from './index.ts';
+import { sha256Hex } from './oauth.ts';
 import { D1RtiStore, MemoryRtiStore } from './store.ts';
+import { CURRENT_TERMS_VERSION } from './terms.ts';
 import type { Env } from './types.ts';
 
 const testEnv: Env = {
@@ -269,6 +275,30 @@ test('auth: supports length-safe RTI_API_KEY and Firebase RS256 JWT with JWKS ro
   }) as typeof fetch;
 
   try {
+    // Before accepting Terms & Zero-Liability Agreement, Firebase JWT is blocked with 403
+    const r0 = await handleRequest(
+      new Request('https://mcp.rti.example/takes', {
+        headers: { Authorization: `Bearer ${k1.jwt}`, 'x-rti-tenant-id': 'spoofed-tenant' }
+      }),
+      { RTI_ALLOW_TEST_AUTH: 'false', RTI_FIREBASE_PROJECT_ID: 'rti-proj-1' },
+      store
+    );
+    assert.equal(r0.status, 403);
+    const r0Json = (await r0.json()) as { code: string };
+    assert.equal(r0Json.code, 'terms_not_accepted');
+
+    // Accept Terms
+    const accRes = await handleRequest(
+      new Request('https://mcp.rti.example/api/terms/accept', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${k1.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accepted: true, terms_version: CURRENT_TERMS_VERSION })
+      }),
+      { RTI_ALLOW_TEST_AUTH: 'false', RTI_FIREBASE_PROJECT_ID: 'rti-proj-1' },
+      store
+    );
+    assert.equal(accRes.status, 200);
+
     const r1 = await handleRequest(
       new Request('https://mcp.rti.example/takes', {
         headers: { Authorization: `Bearer ${k1.jwt}`, 'x-rti-tenant-id': 'spoofed-tenant' }
@@ -278,8 +308,9 @@ test('auth: supports length-safe RTI_API_KEY and Firebase RS256 JWT with JWKS ro
     );
     assert.equal(r1.status, 200);
 
-    // Rotate server JWKS to kid-2 while cache still holds kid-1; worker must refresh & verify kid-2
+    // Rotate server JWKS to kid-2 while cache still holds kid-1; test immediate refresh with cooldown 0
     activeKey = k2.pubJwk;
+    setJwksForceRefreshCooldownForTest(0);
     const r2 = await handleRequest(
       new Request('https://mcp.rti.example/takes', { headers: { Authorization: `Bearer ${k2.jwt}` } }),
       { RTI_ALLOW_TEST_AUTH: 'false', RTI_FIREBASE_PROJECT_ID: 'rti-proj-1' },
@@ -289,6 +320,7 @@ test('auth: supports length-safe RTI_API_KEY and Firebase RS256 JWT with JWKS ro
   } finally {
     globalThis.fetch = origFetch;
     clearWorkerJwksCacheForTest();
+    setJwksForceRefreshCooldownForTest(60_000);
   }
 });
 
@@ -622,4 +654,695 @@ test('runner REST parity, safetensors allowlist, D1 CAS retry, and RunnerHubDO w
   assert.equal(notifyRes.status, 200);
   hub.webSocketError(fakeWs, new Error('reset'));
   assert.equal(closedCode, 1011);
+});
+
+async function setupFirebaseMock(projectId: string, uid: string, email: string) {
+  const kp = await crypto.webcrypto.subtle.generateKey(
+    { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+    true,
+    ['sign', 'verify']
+  );
+  const kid = `kid-${uid}`;
+  const pubJwk = (await crypto.webcrypto.subtle.exportKey('jwk', kp.publicKey)) as JsonWebKey & { kid?: string };
+  pubJwk.kid = kid;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const b64u = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  const unsigned = `${b64u({ alg: 'RS256', kid })}.${b64u({
+    aud: projectId,
+    iss: `https://securetoken.google.com/${projectId}`,
+    sub: uid,
+    email,
+    iat: nowSec - 5,
+    exp: nowSec + 600
+  })}`;
+  const sigBuf = await crypto.webcrypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    kp.privateKey,
+    new TextEncoder().encode(unsigned)
+  );
+  const jwt = `${unsigned}.${Buffer.from(sigBuf).toString('base64url')}`;
+  const origFetch = globalThis.fetch;
+  clearWorkerJwksCacheForTest();
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const target = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (target.includes('securetoken@system.gserviceaccount.com')) {
+      return new Response(JSON.stringify({ keys: [pubJwk] }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch in test: ${target}`);
+  }) as typeof fetch;
+
+  return {
+    jwt,
+    env: {
+      RTI_ALLOW_TEST_AUTH: 'false',
+      RTI_FIREBASE_PROJECT_ID: projectId,
+      RTI_PUBLIC_BASE_URL: 'https://mcp.rti.example'
+    } satisfies Env,
+    restore: () => {
+      globalThis.fetch = origFetch;
+      clearWorkerJwksCacheForTest();
+    }
+  };
+}
+
+test('terms acceptance validates payload, stores timestamp idempotently, and gates MCP', async () => {
+  const store = new MemoryRtiStore();
+  const fb = await setupFirebaseMock('rti-proj-terms', 'uid-terms-1', 'creator@rti.example');
+  try {
+    // Public /api/terms returns waiver metadata
+    const termsRes = await handleRequest(new Request('https://mcp.rti.example/api/terms'), fb.env, store);
+    assert.equal(termsRes.status, 200);
+    const termsJson = (await termsRes.json()) as { version: string; text: string };
+    assert.equal(termsJson.version, CURRENT_TERMS_VERSION);
+    assert.ok(termsJson.text.includes('ZERO LIABILITY'));
+
+    // Before accepting: /mcp blocked with 403 terms_not_accepted
+    const mcpBlocked = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(mcpBlocked.status, 403);
+    assert.equal(((await mcpBlocked.json()) as { code: string }).code, 'terms_not_accepted');
+
+    // Reject accepted: false and mismatched version
+    const badAcc1 = await handleRequest(
+      new Request('https://mcp.rti.example/api/terms/accept', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accepted: false, terms_version: CURRENT_TERMS_VERSION })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(badAcc1.status, 400);
+
+    const badAcc2 = await handleRequest(
+      new Request('https://mcp.rti.example/api/terms/accept', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accepted: true, terms_version: 'old-version' })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(badAcc2.status, 400);
+
+    // Accept Terms -> records timestamp & IP hash
+    const okAcc = await handleRequest(
+      new Request('https://mcp.rti.example/api/terms/accept', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${fb.jwt}`,
+          'Content-Type': 'application/json',
+          'cf-connecting-ip': '203.0.113.10',
+          'user-agent': 'RTI-Test/1.0'
+        },
+        body: JSON.stringify({ accepted: true, terms_version: CURRENT_TERMS_VERSION })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(okAcc.status, 200);
+    const accJson = (await okAcc.json()) as {
+      accepted: boolean;
+      accepted_at: number;
+      accepted_at_iso: string;
+      terms_version: string;
+    };
+    assert.equal(accJson.accepted, true);
+    assert.equal(accJson.terms_version, CURRENT_TERMS_VERSION);
+    assert.ok(accJson.accepted_at > 0);
+    assert.ok(accJson.accepted_at_iso.endsWith('Z'));
+
+    // Re-accept preserves initial timestamp idempotently
+    const statusRes = await handleRequest(
+      new Request('https://mcp.rti.example/api/terms/status', {
+        headers: { Authorization: `Bearer ${fb.jwt}` }
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as { accepted: boolean; acceptance: { accepted_at: number } };
+    assert.equal(statusJson.accepted, true);
+    assert.equal(statusJson.acceptance.accepted_at, accJson.accepted_at);
+
+    // Now /mcp succeeds
+    const mcpOk = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(mcpOk.status, 200);
+  } finally {
+    fb.restore();
+  }
+});
+
+test('MCP OAuth 2.1 end-to-end: discovery, dynamic register, authorize, PKCE token, MCP call, refresh rotation & revoke', async () => {
+  const store = new MemoryRtiStore();
+  const fb = await setupFirebaseMock('rti-proj-oauth', 'uid-oauth-1', 'oauth@rti.example');
+  try {
+    // 1. Unauthenticated /mcp returns 401 with WWW-Authenticate resource_metadata
+    const unauth = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(unauth.status, 401);
+    const wwwAuth = unauth.headers.get('WWW-Authenticate') || '';
+    assert.ok(wwwAuth.includes('resource_metadata="https://mcp.rti.example/.well-known/oauth-protected-resource"'));
+
+    // 2. OAuth metadata endpoints
+    const prRes = await handleRequest(
+      new Request('https://mcp.rti.example/.well-known/oauth-protected-resource'),
+      fb.env,
+      store
+    );
+    assert.equal(prRes.status, 200);
+    const prJson = (await prRes.json()) as { resource: string; authorization_servers: string[] };
+    assert.equal(prJson.resource, 'https://mcp.rti.example/mcp');
+    assert.deepEqual(prJson.authorization_servers, ['https://mcp.rti.example']);
+
+    const asRes = await handleRequest(
+      new Request('https://mcp.rti.example/.well-known/oauth-authorization-server'),
+      fb.env,
+      store
+    );
+    assert.equal(asRes.status, 200);
+    const asJson = (await asRes.json()) as {
+      authorization_endpoint: string;
+      token_endpoint: string;
+      registration_endpoint: string;
+      code_challenge_methods_supported: string[];
+    };
+    assert.equal(asJson.authorization_endpoint, 'https://mcp.rti.example/oauth/authorize');
+    assert.deepEqual(asJson.code_challenge_methods_supported, ['S256']);
+
+    // 3. Reject unsafe redirect_uris on dynamic registration
+    const badReg = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_name: 'Bad', redirect_uris: ['javascript:alert(1)'] })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(badReg.status, 400);
+
+    const regRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_name: 'Codex <Test>',
+          redirect_uris: ['http://127.0.0.1:43210/callback']
+        })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(regRes.status, 201);
+    const client = (await regRes.json()) as { client_id: string };
+    assert.ok(client.client_id.startsWith('rti_client_'));
+
+    // 4. PKCE S256 challenge & GET /oauth/authorize consent HTML (escaped)
+    const verifier = 'verifier-secret-random-string-0123456789abcdef';
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+
+    const authPageRes = await handleRequest(
+      new Request(
+        `https://mcp.rti.example/oauth/authorize?response_type=code&client_id=${encodeURIComponent(
+          client.client_id
+        )}&redirect_uri=${encodeURIComponent('http://127.0.0.1:43210/callback')}&code_challenge=${encodeURIComponent(
+          challenge
+        )}&code_challenge_method=S256&state=st_123`
+      ),
+      fb.env,
+      store
+    );
+    assert.equal(authPageRes.status, 200);
+    const authHtml = await authPageRes.text();
+    assert.ok(authHtml.includes('Codex &lt;Test&gt;'));
+
+    // 5. POST /oauth/approve blocked until Terms accepted
+    const approvePayload = {
+      client_id: client.client_id,
+      redirect_uri: 'http://127.0.0.1:43210/callback',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state: 'st_123'
+    };
+    const appBeforeTerms = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/approve', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(approvePayload)
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(appBeforeTerms.status, 403);
+
+    // Accept Terms, then approve
+    await handleRequest(
+      new Request('https://mcp.rti.example/api/terms/accept', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accepted: true, terms_version: CURRENT_TERMS_VERSION })
+      }),
+      fb.env,
+      store
+    );
+    const appRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/approve', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(approvePayload)
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(appRes.status, 200);
+    const { redirect_url } = (await appRes.json()) as { redirect_url: string };
+    const parsedCb = new URL(redirect_url);
+    const code = parsedCb.searchParams.get('code') || '';
+    assert.ok(code.startsWith('rti_code_'));
+    assert.equal(parsedCb.searchParams.get('state'), 'st_123');
+
+    // 6. Exchange with wrong PKCE verifier fails (and consumes single-use code!)
+    const badTok = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          code_verifier: 'wrong-verifier',
+          client_id: client.client_id,
+          redirect_uri: 'http://127.0.0.1:43210/callback'
+        }).toString()
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(badTok.status, 400);
+
+    // Approve fresh code and exchange with valid PKCE verifier
+    const appRes2 = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/approve', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(approvePayload)
+      }),
+      fb.env,
+      store
+    );
+    const code2 = new URL(((await appRes2.json()) as { redirect_url: string }).redirect_url).searchParams.get('code') || '';
+
+    const tokRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: code2,
+          code_verifier: verifier,
+          client_id: client.client_id,
+          redirect_uri: 'http://127.0.0.1:43210/callback'
+        }).toString()
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(tokRes.status, 200);
+    const tokJson = (await tokRes.json()) as { access_token: string; refresh_token: string; expires_in: number };
+    assert.ok(tokJson.access_token.startsWith('rti_at_'));
+    assert.ok(tokJson.refresh_token.startsWith('rti_rt_'));
+
+    // Replaying code2 fails
+    const replay = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: code2,
+          code_verifier: verifier,
+          client_id: client.client_id,
+          redirect_uri: 'http://127.0.0.1:43210/callback'
+        }).toString()
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(replay.status, 400);
+
+    // 7. Call /mcp with OAuth access token
+    const mcpRes = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokJson.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(mcpRes.status, 200);
+    const mcpBody = (await mcpRes.json()) as { result: { tools: Array<{ name: string }> } };
+    assert.equal(mcpBody.result.tools.length, 14);
+    assert.ok(mcpBody.result.tools.some((t) => t.name === 'rti_generate_take'));
+
+    // 8. Refresh token rotation invalidates old refresh token
+    const refRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          refresh_token: tokJson.refresh_token,
+          client_id: client.client_id
+        })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(refRes.status, 200);
+    const refJson = (await refRes.json()) as { access_token: string; refresh_token: string };
+    assert.notEqual(refJson.refresh_token, tokJson.refresh_token);
+
+    const oldRefReplay = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          refresh_token: tokJson.refresh_token,
+          client_id: client.client_id
+        })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(oldRefReplay.status, 400);
+
+    // 9. Revoke new access token -> 401 on /mcp
+    const revRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token: refJson.access_token }).toString()
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(revRes.status, 200);
+
+    const postRevoke = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${refJson.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(postRevoke.status, 401);
+  } finally {
+    fb.restore();
+  }
+});
+
+test('Runner PKCE login redirect, session check, code minting, and exchange', async () => {
+  const store = new MemoryRtiStore();
+  const fb = await setupFirebaseMock('rti-proj-runner', 'uid-runner-1', 'runner@rti.example');
+  try {
+    const verifier = 'runner-pkce-verifier-0123456789abcdef';
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    const loginRes = await handleRequest(
+      new Request(
+        `https://mcp.rti.example/login?runner_callback=http%3A%2F%2F127.0.0.1%3A13337%2Fauth%2Fcallback&code_challenge=${encodeURIComponent(challenge)}&state=st_r1`
+      ),
+      fb.env,
+      store
+    );
+    assert.equal(loginRes.status, 302);
+    const loginLoc = loginRes.headers.get('location') || '';
+    assert.ok(loginLoc.includes('runner_callback='));
+    assert.ok(loginLoc.includes('code_challenge='));
+
+    await handleRequest(
+      new Request('https://mcp.rti.example/api/terms/accept', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accepted: true, terms_version: CURRENT_TERMS_VERSION })
+      }),
+      fb.env,
+      store
+    );
+
+    const sessRes = await handleRequest(
+      new Request('https://mcp.rti.example/auth/session', {
+        headers: { Authorization: `Bearer ${fb.jwt}` }
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(sessRes.status, 200);
+    const sessJson = (await sessRes.json()) as { uid: string; terms_accepted: boolean; memberships: Array<{ tenant_id: string }> };
+    assert.equal(sessJson.uid, 'uid-runner-1');
+    assert.equal(sessJson.terms_accepted, true);
+    assert.equal(sessJson.memberships[0].tenant_id, 'user:uid-runner-1');
+
+    const codeRes = await handleRequest(
+      new Request('https://mcp.rti.example/auth/runner-code', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code_challenge: challenge, state: 'st_r1', refresh_token: 'fb-refresh-xyz' })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(codeRes.status, 200);
+    const { code } = (await codeRes.json()) as { code: string };
+    assert.ok(code.startsWith('rti_rc_'));
+
+    // Verify stored runner auth code encrypts tokens with AES-GCM (never plaintext)
+    const rawMap = (store as unknown as { runnerAuthCodes: Map<string, { id_token: string; refresh_token: string }> }).runnerAuthCodes;
+    const storedCodeRec = rawMap.get(await sha256Hex(code));
+    assert.ok(storedCodeRec);
+    assert.ok(storedCodeRec.id_token.startsWith('v1:'));
+    assert.ok(storedCodeRec.refresh_token.startsWith('v1:'));
+    assert.notEqual(storedCodeRec.id_token, fb.jwt);
+    assert.notEqual(storedCodeRec.refresh_token, 'fb-refresh-xyz');
+
+    const exRes = await handleRequest(
+      new Request('https://mcp.rti.example/auth/runner-exchange', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, code_verifier: verifier, state: 'st_r1' })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(exRes.status, 200);
+    const exJson = (await exRes.json()) as {
+      id_token: string;
+      refresh_token: string;
+      user_uid: string;
+      tenant_id: string;
+    };
+    assert.equal(exJson.id_token, fb.jwt);
+    assert.equal(exJson.refresh_token, 'fb-refresh-xyz');
+    assert.equal(exJson.user_uid, 'uid-runner-1');
+    assert.equal(exJson.tenant_id, 'user:uid-runner-1');
+    assert.equal(rawMap.has(await sha256Hex(code)), false);
+
+    // Replaying runner code must fail
+    const replay = await handleRequest(
+      new Request('https://mcp.rti.example/auth/runner-exchange', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, code_verifier: verifier, state: 'st_r1' })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(replay.status, 401);
+  } finally {
+    fb.restore();
+  }
+});
+
+test('security regressions: concurrent refresh race, OAuth Terms bypass, security headers, DCR validation, JWKS flood & body limits', async () => {
+  const store = new MemoryRtiStore();
+  const fb = await setupFirebaseMock('rti-proj-sec', 'uid-sec-1', 'sec@rti.example');
+  try {
+    // 1. Userinfo in redirect_uri rejected, oversized registration body -> 413
+    const userinfoReg = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ redirect_uris: ['https://trusted.example@evil.example/cb'] })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(userinfoReg.status, 400);
+
+    const bigReg = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_name: 'x'.repeat(20_000), redirect_uris: ['http://127.0.0.1:4100/cb'] })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(bigReg.status, 413);
+
+    // Register clean client
+    const okReg = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_name: 'SecTest', redirect_uris: ['http://127.0.0.1:4100/cb'] })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(okReg.status, 201);
+    const { client_id: clientId } = (await okReg.json()) as { client_id: string };
+
+    // 2. /oauth/authorize enforces strict framing, CSP, Referrer-Policy, full redirect URI, and omits ACAO: *
+    const verifier = 'sec-pkce-verifier-0123456789abcdef';
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    const authRes = await handleRequest(
+      new Request(
+        `https://mcp.rti.example/oauth/authorize?response_type=code&client_id=${encodeURIComponent(
+          clientId
+        )}&redirect_uri=${encodeURIComponent('http://127.0.0.1:4100/cb')}&code_challenge=${encodeURIComponent(
+          challenge
+        )}&code_challenge_method=S256&state=st_sec`
+      ),
+      fb.env,
+      store
+    );
+    assert.equal(authRes.status, 200);
+    assert.equal(authRes.headers.get('X-Frame-Options'), 'DENY');
+    assert.equal(authRes.headers.get('Referrer-Policy'), 'no-referrer');
+    assert.equal(authRes.headers.get('Access-Control-Allow-Origin'), null);
+    assert.ok((authRes.headers.get('Content-Security-Policy') || '').includes("frame-ancestors 'none'"));
+    const authBody = await authRes.text();
+    assert.ok(authBody.includes('http://127.0.0.1:4100/cb'));
+
+    // 3. Accept Terms via Firebase -> approve OAuth -> issue token pair -> block OAuth token on /api/terms/accept
+    await handleRequest(
+      new Request('https://mcp.rti.example/api/terms/accept', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accepted: true, terms_version: CURRENT_TERMS_VERSION })
+      }),
+      fb.env,
+      store
+    );
+    const appRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/approve', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${fb.jwt}`,
+          'Content-Type': 'application/json',
+          Origin: 'https://evil.example'
+        },
+        body: JSON.stringify({
+          client_id: clientId,
+          redirect_uri: 'http://127.0.0.1:4100/cb',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          state: 'st_sec'
+        })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(appRes.status, 200);
+    assert.equal(appRes.headers.get('Access-Control-Allow-Origin'), null);
+    const code = new URL(((await appRes.json()) as { redirect_url: string }).redirect_url).searchParams.get('code') || '';
+
+    const tokRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'authorization_code',
+          code,
+          code_verifier: verifier,
+          client_id: clientId,
+          redirect_uri: 'http://127.0.0.1:4100/cb'
+        })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(tokRes.status, 200);
+    const { access_token: at, refresh_token: rt } = (await tokRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+    };
+
+    const oauthAcceptTerms = await handleRequest(
+      new Request('https://mcp.rti.example/api/terms/accept', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${at}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accepted: true, terms_version: CURRENT_TERMS_VERSION })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(oauthAcceptTerms.status, 403);
+
+    // 4. Concurrent refresh token rotation race: strictly ONE wins
+    const refReq = () =>
+      handleRequest(
+        new Request('https://mcp.rti.example/oauth/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: rt, client_id: clientId })
+        }),
+        fb.env,
+        store
+      );
+    const [rA, rB] = await Promise.all([refReq(), refReq()]);
+    const statuses = [rA.status, rB.status].sort((x, y) => x - y);
+    assert.deepEqual(statuses, [200, 400]);
+
+    // 5. Invalid bearer on /mcp returns error="invalid_token" in WWW-Authenticate
+    const badBearerMcp = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer rti_at_invalid_bogus', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+      }),
+      fb.env,
+      store
+    );
+    assert.equal(badBearerMcp.status, 401);
+    assert.ok((badBearerMcp.headers.get('WWW-Authenticate') || '').includes('error="invalid_token"'));
+  } finally {
+    fb.restore();
+  }
 });

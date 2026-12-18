@@ -2,6 +2,11 @@ import type { AuthContext } from '@rti/protocol';
 
 export type { AuthContext };
 
+export interface WorkerAuthContext extends AuthContext {
+  email?: string;
+  authMethod?: 'test' | 'api_key' | 'firebase' | 'oauth';
+}
+
 export interface Env {
   ASSETS?: { fetch(request: Request): Promise<Response> };
   RTI_DB?: D1Database;
@@ -98,6 +103,68 @@ export interface ProfileRecord {
   updated_at: number;
 }
 
+export interface TermsAcceptanceRecord {
+  uid: string;
+  terms_version: string;
+  email: string | null;
+  accepted_at: number;
+  accepted_at_iso: string;
+  user_agent: string | null;
+  ip_hash: string | null;
+}
+
+export interface OAuthClientRecord {
+  client_id: string;
+  client_name: string;
+  redirect_uris: string[];
+  grant_types: string[];
+  response_types: string[];
+  token_endpoint_auth_method: string;
+  created_at: number;
+}
+
+export interface OAuthCodeRecord {
+  code_hash: string;
+  client_id: string;
+  uid: string;
+  tenant_id: string;
+  redirect_uri: string;
+  code_challenge: string;
+  code_challenge_method: string;
+  scope: string;
+  resource: string | null;
+  state: string | null;
+  expires_at: number;
+  used_at: number | null;
+  created_at: number;
+}
+
+export interface OAuthTokenRecord {
+  token_hash: string;
+  token_type: 'access' | 'refresh';
+  client_id: string;
+  uid: string;
+  tenant_id: string;
+  scope: string;
+  resource: string | null;
+  expires_at: number;
+  revoked_at: number | null;
+  created_at: number;
+}
+
+export interface RunnerAuthCodeRecord {
+  code_hash: string;
+  uid: string;
+  tenant_id: string;
+  id_token: string;
+  refresh_token: string;
+  code_challenge: string;
+  state: string | null;
+  expires_at: number;
+  used_at: number | null;
+  created_at: number;
+}
+
 export interface RtiStore {
   listRunners(tenantId: string): Promise<RunnerRecord[]>;
   getRunner(id: string, tenantId: string): Promise<RunnerRecord | null>;
@@ -162,4 +229,16 @@ export interface RtiStore {
   getProfile(id: string, tenantId: string): Promise<ProfileRecord | null>;
   listProfiles(tenantId: string): Promise<ProfileRecord[]>;
   incrementDailyQuota(key: string, limit: number): Promise<QuotaResult>;
+  recordTermsAcceptance(rec: TermsAcceptanceRecord): Promise<TermsAcceptanceRecord>;
+  getTermsAcceptance(uid: string, termsVersion: string): Promise<TermsAcceptanceRecord | null>;
+  createOAuthClient(client: OAuthClientRecord): Promise<OAuthClientRecord>;
+  getOAuthClient(clientId: string): Promise<OAuthClientRecord | null>;
+  createOAuthCode(code: OAuthCodeRecord): Promise<void>;
+  consumeOAuthCode(codeHash: string): Promise<OAuthCodeRecord | null>;
+  createOAuthToken(token: OAuthTokenRecord): Promise<void>;
+  getActiveOAuthToken(tokenHash: string, expectedType?: 'access' | 'refresh'): Promise<OAuthTokenRecord | null>;
+  consumeRefreshToken(tokenHash: string, clientId: string): Promise<OAuthTokenRecord | null>;
+  revokeOAuthToken(tokenHash: string): Promise<boolean>;
+  createRunnerAuthCode(code: RunnerAuthCodeRecord): Promise<void>;
+  consumeRunnerAuthCode(codeHash: string): Promise<RunnerAuthCodeRecord | null>;
 }

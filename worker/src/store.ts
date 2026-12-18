@@ -1,12 +1,17 @@
 import type {
   JobRecord,
+  OAuthClientRecord,
+  OAuthCodeRecord,
+  OAuthTokenRecord,
   OutboundMessageRecord,
   ProfileRecord,
   QuotaResult,
   RtiStore,
+  RunnerAuthCodeRecord,
   RunnerMessageReceiptRecord,
   RunnerRecord,
-  TakeRecord
+  TakeRecord,
+  TermsAcceptanceRecord
 } from './types.ts';
 
 const RUNNER_ONLINE_TTL_SEC = 90;
@@ -415,15 +420,22 @@ export class D1RtiStore implements RtiStore {
     kind: string;
     payload: Record<string, unknown>;
   }): Promise<{ id: string; client_message_id: string; created: boolean }> {
+    const ownedRunner = await this.db
+      .prepare('SELECT id FROM runners WHERE id = ? AND tenant_id = ?')
+      .bind(params.runner_id, params.tenant_id)
+      .first<{ id: string }>();
+    if (!ownedRunner) {
+      throw new Error('Runner not found');
+    }
+
     const existing = await this.db
-      .prepare(`SELECT id, client_message_id, tenant_id FROM runner_messages WHERE runner_id = ? AND client_message_id = ?`)
-      .bind(params.runner_id, params.client_message_id)
+      .prepare(
+        `SELECT id, client_message_id, tenant_id FROM runner_messages WHERE runner_id = ? AND tenant_id = ? AND client_message_id = ?`
+      )
+      .bind(params.runner_id, params.tenant_id, params.client_message_id)
       .first<{ id: string; client_message_id: string; tenant_id: string }>();
 
     if (existing) {
-      if (existing.tenant_id !== params.tenant_id) {
-        throw new Error(`Runner message '${params.client_message_id}' belongs to another tenant`);
-      }
       return { id: existing.id, client_message_id: existing.client_message_id, created: false };
     }
 
@@ -635,6 +647,273 @@ export class D1RtiStore implements RtiStore {
     };
   }
 
+  async recordTermsAcceptance(rec: TermsAcceptanceRecord): Promise<TermsAcceptanceRecord> {
+    const existing = await this.getTermsAcceptance(rec.uid, rec.terms_version);
+    if (existing) {
+      return existing;
+    }
+    await this.db
+      .prepare(
+        `INSERT INTO user_terms_acceptances (uid, terms_version, email, accepted_at, accepted_at_iso, user_agent, ip_hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(uid, terms_version) DO NOTHING`
+      )
+      .bind(
+        rec.uid,
+        rec.terms_version,
+        rec.email,
+        rec.accepted_at,
+        rec.accepted_at_iso,
+        rec.user_agent,
+        rec.ip_hash
+      )
+      .run();
+    return (await this.getTermsAcceptance(rec.uid, rec.terms_version)) || rec;
+  }
+
+  async getTermsAcceptance(uid: string, termsVersion: string): Promise<TermsAcceptanceRecord | null> {
+    const row = await this.db
+      .prepare('SELECT * FROM user_terms_acceptances WHERE uid = ? AND terms_version = ?')
+      .bind(uid, termsVersion)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      uid: String(row.uid),
+      terms_version: String(row.terms_version),
+      email: row.email ? String(row.email) : null,
+      accepted_at: Number(row.accepted_at || 0),
+      accepted_at_iso: String(row.accepted_at_iso || ''),
+      user_agent: row.user_agent ? String(row.user_agent) : null,
+      ip_hash: row.ip_hash ? String(row.ip_hash) : null
+    };
+  }
+
+  async createOAuthClient(client: OAuthClientRecord): Promise<OAuthClientRecord> {
+    await this.db
+      .prepare(
+        `INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        client.client_id,
+        client.client_name,
+        JSON.stringify(client.redirect_uris),
+        JSON.stringify(client.grant_types),
+        JSON.stringify(client.response_types),
+        client.token_endpoint_auth_method,
+        client.created_at
+      )
+      .run();
+    return client;
+  }
+
+  async getOAuthClient(clientId: string): Promise<OAuthClientRecord | null> {
+    const row = await this.db
+      .prepare('SELECT * FROM oauth_clients WHERE client_id = ?')
+      .bind(clientId)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      client_id: String(row.client_id),
+      client_name: String(row.client_name),
+      redirect_uris: safeJson<string[]>(String(row.redirect_uris_json || '[]'), []),
+      grant_types: safeJson<string[]>(String(row.grant_types_json || '[]'), []),
+      response_types: safeJson<string[]>(String(row.response_types_json || '[]'), []),
+      token_endpoint_auth_method: String(row.token_endpoint_auth_method || 'none'),
+      created_at: Number(row.created_at || 0)
+    };
+  }
+
+  async createOAuthCode(code: OAuthCodeRecord): Promise<void> {
+    const now = nowSec();
+    await this.db.batch([
+      this.db.prepare('DELETE FROM oauth_codes WHERE expires_at <= ? OR used_at IS NOT NULL').bind(now),
+      this.db
+        .prepare(
+          `INSERT INTO oauth_codes (code_hash, client_id, uid, tenant_id, redirect_uri, code_challenge, code_challenge_method, scope, resource, state, expires_at, used_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          code.code_hash,
+          code.client_id,
+          code.uid,
+          code.tenant_id,
+          code.redirect_uri,
+          code.code_challenge,
+          code.code_challenge_method,
+          code.scope,
+          code.resource,
+          code.state,
+          code.expires_at,
+          code.used_at,
+          code.created_at
+        )
+    ]);
+  }
+
+  async consumeOAuthCode(codeHash: string): Promise<OAuthCodeRecord | null> {
+    const now = nowSec();
+    const row = await this.db
+      .prepare('SELECT * FROM oauth_codes WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?')
+      .bind(codeHash, now)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    const upd = await this.db
+      .prepare('UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?')
+      .bind(now, codeHash, now)
+      .run();
+    if ((upd.meta?.changes || 0) !== 1) return null;
+    return {
+      code_hash: String(row.code_hash),
+      client_id: String(row.client_id),
+      uid: String(row.uid),
+      tenant_id: String(row.tenant_id),
+      redirect_uri: String(row.redirect_uri),
+      code_challenge: String(row.code_challenge),
+      code_challenge_method: String(row.code_challenge_method),
+      scope: String(row.scope),
+      resource: row.resource ? String(row.resource) : null,
+      state: row.state ? String(row.state) : null,
+      expires_at: Number(row.expires_at || 0),
+      used_at: now,
+      created_at: Number(row.created_at || 0)
+    };
+  }
+
+  async createOAuthToken(token: OAuthTokenRecord): Promise<void> {
+    const now = nowSec();
+    await this.db.batch([
+      this.db.prepare('DELETE FROM oauth_tokens WHERE expires_at <= ?').bind(now),
+      this.db
+        .prepare(
+          `INSERT INTO oauth_tokens (token_hash, token_type, client_id, uid, tenant_id, scope, resource, expires_at, revoked_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          token.token_hash,
+          token.token_type,
+          token.client_id,
+          token.uid,
+          token.tenant_id,
+          token.scope,
+          token.resource,
+          token.expires_at,
+          token.revoked_at,
+          token.created_at
+        )
+    ]);
+  }
+
+  async consumeRefreshToken(tokenHash: string, clientId: string): Promise<OAuthTokenRecord | null> {
+    const now = nowSec();
+    const row = await this.db
+      .prepare(
+        `UPDATE oauth_tokens
+         SET revoked_at = ?
+         WHERE token_hash = ? AND token_type = 'refresh' AND client_id = ? AND revoked_at IS NULL AND expires_at > ?
+         RETURNING *`
+      )
+      .bind(now, tokenHash, clientId, now)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      token_hash: String(row.token_hash),
+      token_type: 'refresh',
+      client_id: String(row.client_id),
+      uid: String(row.uid),
+      tenant_id: String(row.tenant_id),
+      scope: String(row.scope),
+      resource: row.resource ? String(row.resource) : null,
+      expires_at: Number(row.expires_at || 0),
+      revoked_at: now,
+      created_at: Number(row.created_at || 0)
+    };
+  }
+
+  async getActiveOAuthToken(tokenHash: string, expectedType?: 'access' | 'refresh'): Promise<OAuthTokenRecord | null> {
+    const now = nowSec();
+    const row = expectedType
+      ? await this.db
+          .prepare(
+            'SELECT * FROM oauth_tokens WHERE token_hash = ? AND token_type = ? AND revoked_at IS NULL AND expires_at > ?'
+          )
+          .bind(tokenHash, expectedType, now)
+          .first<Record<string, unknown>>()
+      : await this.db
+          .prepare('SELECT * FROM oauth_tokens WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?')
+          .bind(tokenHash, now)
+          .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      token_hash: String(row.token_hash),
+      token_type: String(row.token_type) as 'access' | 'refresh',
+      client_id: String(row.client_id),
+      uid: String(row.uid),
+      tenant_id: String(row.tenant_id),
+      scope: String(row.scope),
+      resource: row.resource ? String(row.resource) : null,
+      expires_at: Number(row.expires_at || 0),
+      revoked_at: row.revoked_at !== null && row.revoked_at !== undefined ? Number(row.revoked_at) : null,
+      created_at: Number(row.created_at || 0)
+    };
+  }
+
+  async revokeOAuthToken(tokenHash: string): Promise<boolean> {
+    const now = nowSec();
+    const res = await this.db
+      .prepare('UPDATE oauth_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL')
+      .bind(now, tokenHash)
+      .run();
+    return (res.meta?.changes || 0) > 0;
+  }
+
+  async createRunnerAuthCode(code: RunnerAuthCodeRecord): Promise<void> {
+    const now = nowSec();
+    await this.db.batch([
+      this.db.prepare('DELETE FROM runner_auth_codes WHERE expires_at <= ? OR used_at IS NOT NULL').bind(now),
+      this.db
+        .prepare(
+          `INSERT INTO runner_auth_codes (code_hash, uid, tenant_id, id_token, refresh_token, code_challenge, state, expires_at, used_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          code.code_hash,
+          code.uid,
+          code.tenant_id,
+          code.id_token,
+          code.refresh_token,
+          code.code_challenge,
+          code.state,
+          code.expires_at,
+          code.used_at,
+          code.created_at
+        )
+    ]);
+  }
+
+  async consumeRunnerAuthCode(codeHash: string): Promise<RunnerAuthCodeRecord | null> {
+    const now = nowSec();
+    const row = await this.db
+      .prepare(
+        'DELETE FROM runner_auth_codes WHERE code_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING *'
+      )
+      .bind(codeHash, now)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      code_hash: String(row.code_hash),
+      uid: String(row.uid),
+      tenant_id: String(row.tenant_id),
+      id_token: String(row.id_token),
+      refresh_token: String(row.refresh_token),
+      code_challenge: String(row.code_challenge),
+      state: row.state ? String(row.state) : null,
+      expires_at: Number(row.expires_at || 0),
+      used_at: now,
+      created_at: Number(row.created_at || 0)
+    };
+  }
+
   private mapTake(row: Record<string, unknown>): TakeRecord {
     return {
       id: String(row.id),
@@ -665,6 +944,11 @@ export class MemoryRtiStore implements RtiStore {
   private runnerMessages = new Map<string, RunnerMessageReceiptRecord>();
   private profiles = new Map<string, ProfileRecord>();
   private quotas = new Map<string, number>();
+  private termsAcceptances = new Map<string, TermsAcceptanceRecord>();
+  private oauthClients = new Map<string, OAuthClientRecord>();
+  private oauthCodes = new Map<string, OAuthCodeRecord>();
+  private oauthTokens = new Map<string, OAuthTokenRecord>();
+  private runnerAuthCodes = new Map<string, RunnerAuthCodeRecord>();
 
   async listRunners(tenantId: string): Promise<RunnerRecord[]> {
     return [...this.runners.values()].filter((r) => r.tenant_id === tenantId);
@@ -844,12 +1128,13 @@ export class MemoryRtiStore implements RtiStore {
     kind: string;
     payload: Record<string, unknown>;
   }): Promise<{ id: string; client_message_id: string; created: boolean }> {
-    const dedupKey = `${params.runner_id}:${params.client_message_id}`;
+    const runner = this.runners.get(params.runner_id);
+    if (!runner || runner.tenant_id !== params.tenant_id) {
+      throw new Error('Runner not found');
+    }
+    const dedupKey = `${params.tenant_id}:${params.runner_id}:${params.client_message_id}`;
     const existing = this.runnerMessages.get(dedupKey);
     if (existing) {
-      if (existing.tenant_id !== params.tenant_id) {
-        throw new Error(`Runner message '${params.client_message_id}' belongs to another tenant`);
-      }
       return { id: existing.id, client_message_id: existing.client_message_id, created: false };
     }
 
@@ -988,5 +1273,102 @@ export class MemoryRtiStore implements RtiStore {
       limit,
       remaining: Math.max(0, limit - count)
     };
+  }
+
+  async recordTermsAcceptance(rec: TermsAcceptanceRecord): Promise<TermsAcceptanceRecord> {
+    const k = `${rec.uid}:${rec.terms_version}`;
+    const existing = this.termsAcceptances.get(k);
+    if (existing) return { ...existing };
+    const copy = { ...rec };
+    this.termsAcceptances.set(k, copy);
+    return { ...copy };
+  }
+
+  async getTermsAcceptance(uid: string, termsVersion: string): Promise<TermsAcceptanceRecord | null> {
+    const rec = this.termsAcceptances.get(`${uid}:${termsVersion}`);
+    return rec ? { ...rec } : null;
+  }
+
+  async createOAuthClient(client: OAuthClientRecord): Promise<OAuthClientRecord> {
+    const copy: OAuthClientRecord = {
+      ...client,
+      redirect_uris: [...client.redirect_uris],
+      grant_types: [...client.grant_types],
+      response_types: [...client.response_types]
+    };
+    this.oauthClients.set(client.client_id, copy);
+    return copy;
+  }
+
+  async getOAuthClient(clientId: string): Promise<OAuthClientRecord | null> {
+    const client = this.oauthClients.get(clientId);
+    if (!client) return null;
+    return {
+      ...client,
+      redirect_uris: [...client.redirect_uris],
+      grant_types: [...client.grant_types],
+      response_types: [...client.response_types]
+    };
+  }
+
+  async createOAuthCode(code: OAuthCodeRecord): Promise<void> {
+    this.oauthCodes.set(code.code_hash, { ...code });
+  }
+
+  async consumeOAuthCode(codeHash: string): Promise<OAuthCodeRecord | null> {
+    const now = nowSec();
+    const rec = this.oauthCodes.get(codeHash);
+    if (!rec || rec.used_at !== null || rec.expires_at <= now) {
+      return null;
+    }
+    rec.used_at = now;
+    return { ...rec };
+  }
+
+  async createOAuthToken(token: OAuthTokenRecord): Promise<void> {
+    this.oauthTokens.set(token.token_hash, { ...token });
+  }
+
+  async getActiveOAuthToken(tokenHash: string, expectedType?: 'access' | 'refresh'): Promise<OAuthTokenRecord | null> {
+    const now = nowSec();
+    const rec = this.oauthTokens.get(tokenHash);
+    if (!rec || rec.revoked_at !== null || rec.expires_at <= now) return null;
+    if (expectedType && rec.token_type !== expectedType) return null;
+    return { ...rec };
+  }
+
+  async consumeRefreshToken(tokenHash: string, clientId: string): Promise<OAuthTokenRecord | null> {
+    const now = nowSec();
+    const rec = this.oauthTokens.get(tokenHash);
+    if (!rec || rec.token_type !== 'refresh' || rec.client_id !== clientId || rec.revoked_at !== null || rec.expires_at <= now) {
+      return null;
+    }
+    rec.revoked_at = now;
+    return { ...rec };
+  }
+
+  async revokeOAuthToken(tokenHash: string): Promise<boolean> {
+    const rec = this.oauthTokens.get(tokenHash);
+    if (!rec || rec.revoked_at !== null) return false;
+    rec.revoked_at = nowSec();
+    return true;
+  }
+
+  async createRunnerAuthCode(code: RunnerAuthCodeRecord): Promise<void> {
+    const now = nowSec();
+    for (const [k, v] of this.runnerAuthCodes.entries()) {
+      if (v.expires_at <= now || v.used_at !== null) this.runnerAuthCodes.delete(k);
+    }
+    this.runnerAuthCodes.set(code.code_hash, { ...code });
+  }
+
+  async consumeRunnerAuthCode(codeHash: string): Promise<RunnerAuthCodeRecord | null> {
+    const now = nowSec();
+    const rec = this.runnerAuthCodes.get(codeHash);
+    if (!rec || rec.used_at !== null || rec.expires_at <= now) {
+      return null;
+    }
+    this.runnerAuthCodes.delete(codeHash);
+    return { ...rec, used_at: now };
   }
 }

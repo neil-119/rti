@@ -35,7 +35,7 @@ flowchart LR
 The easiest way to set up RTI is to **point your AI agent at this repository** (`https://github.com/neil-119/rti`) and ask it to install RTI for you.
 
 #### Option 1 — Use the RTI Cloud MCP Server *(Recommended)*
-Fastest way to get started. Free and community-funded (through Patreon) — responsible use applies. With this option, you don't need to self-host the MCP server:
+Fastest way to get started. Free and **community-funded** — responsible use applies. If you use the cloud MCP server, please consider [supporting me on Patreon](#support) to help pay for hosting and ongoing development. With this option, you don't need to self-host the MCP server:
 1. Install the **RTI Runner** from GitHub Releases (or build it from `runner/`).
 2. Create an account on RTI.
 3. Sign in on both your **runner** and your **AI chat agent** (connecting the MCP server and installing [`skills/rti-mcp/SKILL.md`](skills/rti-mcp/SKILL.md) + [`skills/rti-director/SKILL.md`](skills/rti-director/SKILL.md)).
@@ -120,7 +120,7 @@ Generated in `19s` and edited in `9s` locally via `rti_generate_image` and `rti_
 
 ## Support
 
-If you find RTI useful, please consider supporting me through **Patreon**. Supporters get **access to new models and features two weeks before others** and **priority feature requests** (where feasible) — and your support directly helps fund the free community MCP server for everyone.
+If you find RTI useful, please consider supporting me on **Patreon** to help pay for **cloud MCP server hosting and ongoing development**. Supporters get **access to new models and features two weeks before others** and **priority feature requests** (where feasible) — and your support keeps the free community cloud MCP server running for everyone.
 
 ---
 

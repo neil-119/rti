@@ -261,7 +261,16 @@ pub async fn login_via_browser_internal(
 
     let (lease, cancel_token) = state.lifecycle.begin_login().await;
 
-    let listener = match TcpListener::bind("0.0.0.0:13337").await {
+    let bind_all = std::env::var("RTI_RUNNER_CALLBACK_BIND_ALL")
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    let bind_addr = if bind_all {
+        "0.0.0.0:13337"
+    } else {
+        "127.0.0.1:13337"
+    };
+
+    let listener = match TcpListener::bind(bind_addr).await {
         Ok(l) => l,
         Err(e) => return Err(format!("Could not bind auth callback port 13337: {}", e)),
     };
@@ -290,17 +299,56 @@ pub async fn login_via_browser_internal(
     let frontend_url = config::validate_secure_base_url(&frontend_url_raw, "RTI_FRONTEND_URL")
         .map_err(|e| format!("Invalid RTI_FRONTEND_URL: {}", e))?;
 
-    let default_callback = if let Some(h) = frontend_url.host_str() {
-        if h != "localhost" && h != "127.0.0.1" {
-            format!("http://{}:13337/auth/callback", h)
-        } else {
-            "http://127.0.0.1:13337/auth/callback".to_string()
+    let default_callback = if frontend_url.scheme() == "http" {
+        match frontend_url.host_str() {
+            Some(h) if h != "localhost" && h != "127.0.0.1" && h != "::1" && h != "[::1]" => {
+                if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+                    match ip {
+                        std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => {
+                            format!("http://{}:13337/auth/callback", h)
+                        }
+                        _ => "http://127.0.0.1:13337/auth/callback".to_string(),
+                    }
+                } else {
+                    "http://127.0.0.1:13337/auth/callback".to_string()
+                }
+            }
+            _ => "http://127.0.0.1:13337/auth/callback".to_string(),
         }
     } else {
         "http://127.0.0.1:13337/auth/callback".to_string()
     };
 
-    let callback_raw = std::env::var("RTI_RUNNER_CALLBACK_URL").unwrap_or(default_callback);
+    let callback_raw = match std::env::var("RTI_RUNNER_CALLBACK_URL") {
+        Ok(custom) if !custom.trim().is_empty() => {
+            let parsed = url::Url::parse(custom.trim())
+                .map_err(|e| format!("Invalid RTI_RUNNER_CALLBACK_URL: {}", e))?;
+            if parsed.scheme() != "http"
+                || parsed.path() != "/auth/callback"
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err("RTI_RUNNER_CALLBACK_URL must be an http://.../auth/callback URL without credentials or fragments".to_string());
+            }
+            let host = parsed.host_str().unwrap_or("");
+            let allowed_host = if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
+                true
+            } else if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                match ip {
+                    std::net::IpAddr::V4(v4) => v4.is_loopback() || (bind_all && v4.is_private()),
+                    std::net::IpAddr::V6(v6) => v6.is_loopback(),
+                }
+            } else {
+                false
+            };
+            if !allowed_host {
+                return Err("RTI_RUNNER_CALLBACK_URL host must be loopback (or RFC 1918 private IP when RTI_RUNNER_CALLBACK_BIND_ALL=true)".to_string());
+            }
+            parsed.to_string()
+        }
+        _ => default_callback,
+    };
     let callback_param = url::form_urlencoded::byte_serialize(callback_raw.as_bytes()).collect::<String>();
     let url = format!(
         "{}/login?runner_callback={}&code_challenge={}&state={}",
@@ -408,14 +456,30 @@ pub async fn login_via_browser_internal(
             continue;
         }
         let host_val = host_headers[0][5..].trim();
-        let host_name = host_val.split(':').next().unwrap_or(host_val);
-        let host_port = host_val.split(':').nth(1).unwrap_or("13337");
-        let is_valid_host = (host_name == "127.0.0.1"
-            || host_name == "localhost"
-            || host_name.starts_with("192.168.")
-            || host_name.starts_with("10.")
-            || host_name.starts_with("172."))
-            && host_port == "13337";
+        let (host_name, host_port_opt) = if let Some(rest) = host_val.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((ip, after)) => {
+                    let port = after.strip_prefix(':');
+                    (ip, port)
+                }
+                None => ("", None),
+            }
+        } else if let Some((h, p)) = host_val.split_once(':') {
+            (h, Some(p))
+        } else {
+            (host_val, None)
+        };
+        let host_ip_ok = if host_name.eq_ignore_ascii_case("localhost") {
+            true
+        } else if let Ok(ip) = host_name.parse::<std::net::IpAddr>() {
+            match ip {
+                std::net::IpAddr::V4(v4) => v4.is_loopback() || (bind_all && v4.is_private()),
+                std::net::IpAddr::V6(v6) => v6.is_loopback(),
+            }
+        } else {
+            false
+        };
+        let is_valid_host = host_ip_ok && host_port_opt == Some("13337");
         if !is_valid_host {
             let err_resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nInvalid Host Header";
             let _ = stream.write_all(err_resp.as_bytes()).await;
@@ -436,18 +500,17 @@ pub async fn login_via_browser_internal(
         let mut req_state = String::new();
 
         if let Some(query) = url_path.split('?').nth(1) {
-            for pair in query.split('&') {
-                let mut kv = pair.split('=');
-                if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
-                    if !seen_keys.insert(k.to_string()) {
-                        duplicate_key = true;
-                        break;
-                    }
-                    if k == "code" {
-                        req_code = v.to_string();
-                    } else if k == "state" {
-                        req_state = v.to_string();
-                    }
+            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+                let k_str = k.into_owned();
+                let v_str = v.into_owned();
+                if !seen_keys.insert(k_str.clone()) {
+                    duplicate_key = true;
+                    break;
+                }
+                if k_str == "code" {
+                    req_code = v_str;
+                } else if k_str == "state" {
+                    req_state = v_str;
                 }
             }
         }
@@ -674,7 +737,12 @@ pub async fn login_via_browser_internal(
         }
     };
 
-    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><head><style>body{background:#0b0f1c;color:#fff;font-family:sans-serif;display:grid;place-items:center;height:100vh;margin:0;}h2{color:#8f4dff;}</style></head><body><h2>Login successful!</h2><p>You can close this tab and return to the runner.</p><script>setTimeout(()=>window.close(), 2000);</script></body></html>";
+    let response_body = "<html><head><style>body{background:#0b0f1c;color:#fff;font-family:sans-serif;display:grid;place-items:center;height:100vh;margin:0;}h2{color:#8f4dff;}</style></head><body><h2>Login successful!</h2><p>You can close this tab and return to the runner.</p><script>setTimeout(()=>window.close(), 2000);</script></body></html>";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\n\r\n{}",
+        response_body.len(),
+        response_body
+    );
     let _ = stream.write_all(response.as_bytes()).await;
 
     println!("\n[Auth] Authentication successful! Credentials stored in OS keyring.");
