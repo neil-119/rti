@@ -34,30 +34,30 @@ env:
   IMAGE_NAME: ${{ github.repository_owner }}/rti-runner
 
 jobs:
-  build-and-push:
-    name: Build ${{ matrix.variant }} (${{ matrix.platforms }})
+  build:
+    name: Build ${{ matrix.variant }} (${{ matrix.platform }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - variant: cli
             dockerfile: runner/Dockerfile.cli
-            platforms: linux/amd64,linux/arm64
-            tags: |
-              type=raw,value=latest,enable={{is_default_branch}}
-              type=raw,value=cli,enable={{is_default_branch}}
-              type=semver,pattern={{version}}
-              type=semver,pattern={{major}}.{{minor}}
-              type=sha,prefix=sha-
+            platform: linux/amd64
+            arch: amd64
+          - variant: cli
+            dockerfile: runner/Dockerfile.cli
+            platform: linux/arm64
+            arch: arm64
           - variant: cuda
             dockerfile: runner/Dockerfile.cuda
-            platforms: linux/amd64,linux/arm64
-            tags: |
-              type=raw,value=cuda,enable={{is_default_branch}}
-              type=semver,pattern=cuda-{{version}}
-              type=semver,pattern=cuda-{{major}}.{{minor}}
-              type=sha,prefix=cuda-sha-
+            platform: linux/amd64
+            arch: amd64
+          - variant: cuda
+            dockerfile: runner/Dockerfile.cuda
+            platform: linux/arm64
+            arch: arm64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -70,13 +70,98 @@ jobs:
           df -h /
 
       - name: Set up QEMU (for arm64 runtime layer)
+        if: matrix.arch == 'arm64'
         uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image (push by digest)
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push)
+        id: build-push
+        uses: docker/build-push-action@v6
+        with:
+          context: runner
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=rti-runner-${{ matrix.variant }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=min,scope=rti-runner-${{ matrix.variant }}-${{ matrix.arch }}
+          provenance: false
+
+      - name: Build image (no push)
+        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.push)
+        uses: docker/build-push-action@v6
+        with:
+          context: runner
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          push: false
+          cache-from: type=gha,scope=rti-runner-${{ matrix.variant }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=min,scope=rti-runner-${{ matrix.variant }}-${{ matrix.arch }}
+          provenance: false
+
+      - name: Export image digest
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push)
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build-push.outputs.digest }}"
+          echo "Exported digest for ${{ matrix.variant }} (${{ matrix.platform }}): $digest"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload image digest artifact
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push)
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.variant }}-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifests:
+    name: Merge ${{ matrix.variant }} manifest
+    needs: build
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cli
+            tags: |
+              type=raw,value=latest,enable={{is_default_branch}}
+              type=raw,value=cli,enable={{is_default_branch}}
+              type=semver,pattern={{version}}
+              type=semver,pattern={{major}}.{{minor}}
+              type=sha,prefix=sha-
+          - variant: cuda
+            tags: |
+              type=raw,value=cuda,enable={{is_default_branch}}
+              type=semver,pattern=cuda-{{version}}
+              type=semver,pattern=cuda-{{major}}.{{minor}}
+              type=sha,prefix=cuda-sha-
+    steps:
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-${{ matrix.variant }}-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -91,15 +176,20 @@ jobs:
           flavor: latest=false
           tags: ${{ matrix.tags }}
 
-      - name: Build and push image
-        uses: docker/build-push-action@v6
-        with:
-          context: runner
-          file: ${{ matrix.dockerfile }}
-          platforms: ${{ matrix.platforms }}
-          push: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push) }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=rti-runner-${{ matrix.variant }}
-          cache-to: type=gha,mode=min,scope=rti-runner-${{ matrix.variant }}
-          provenance: false
+      - name: Create and push multi-arch manifest
+        working-directory: /tmp/digests
+        env:
+          META_JSON: ${{ steps.meta.outputs.json }}
+        run: |
+          ls -la
+          tags_args=()
+          while IFS= read -r t; do
+            tags_args+=(-t "$t")
+          done < <(jq -r '.tags[]' <<< "$META_JSON")
+          refs=()
+          for f in *; do
+            refs+=("${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:${f}")
+          done
+          docker buildx imagetools create "${tags_args[@]}" "${refs[@]}"
+          first_tag="$(jq -r '.tags[0]' <<< "$META_JSON")"
+          docker buildx imagetools inspect "$first_tag"
