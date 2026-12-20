@@ -1,0 +1,501 @@
+name: Release RTI Runner (GitHub Releases + GHCR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Semver bump type (ignored if custom_version is set)
+        required: true
+        default: patch
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      custom_version:
+        description: Optional explicit version (e.g. 0.2.0 or 1.0.0-rc.1); leave blank for auto bump
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: Mark as pre-release (skips moving GHCR :latest/:cli/:cuda tags)
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: Build all targets without creating a tag, GitHub Release, or pushing to GHCR
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-rti-runner
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/rti-runner
+
+jobs:
+  prepare-version:
+    name: Compute Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      major_minor: ${{ steps.ver.outputs.major_minor }}
+      sha_short: ${{ steps.ver.outputs.sha_short }}
+    steps:
+      - name: Checkout repository with full tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve next release version
+        id: ver
+        env:
+          BUMP: ${{ inputs.bump }}
+          CUSTOM_VERSION: ${{ inputs.custom_version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          sha_short="$(git rev-parse --short HEAD)"
+
+          if [[ -n "$CUSTOM_VERSION" ]]; then
+            version="${CUSTOM_VERSION#v}"
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid custom_version '$CUSTOM_VERSION'. Expected semver like 0.2.0 or 1.0.0-rc.1." >&2
+              exit 1
+            fi
+            core="${version%%-*}"
+            IFS='.' read -r major minor patch <<< "$core"
+          else
+            latest_tag="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1 || true)"
+            if [[ -z "$latest_tag" ]]; then
+              base="$(grep -m1 '^version = ' runner/src-tauri/Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
+              base="${base:-0.1.0}"
+              core="${base%%-*}"
+              IFS='.' read -r major minor patch <<< "$core"
+              case "$BUMP" in
+                patch) version="${major}.${minor}.${patch}" ;;
+                minor) minor=$((minor + 1)); patch=0; version="${major}.${minor}.${patch}" ;;
+                major) major=$((major + 1)); minor=0; patch=0; version="${major}.${minor}.${patch}" ;;
+                *) echo "Unsupported bump: $BUMP" >&2; exit 1 ;;
+              esac
+            else
+              base="${latest_tag#v}"
+              core="${base%%-*}"
+              IFS='.' read -r major minor patch <<< "$core"
+              case "$BUMP" in
+                patch) patch=$((patch + 1)); version="${major}.${minor}.${patch}" ;;
+                minor) minor=$((minor + 1)); patch=0; version="${major}.${minor}.${patch}" ;;
+                major) major=$((major + 1)); minor=0; patch=0; version="${major}.${minor}.${patch}" ;;
+                *) echo "Unsupported bump: $BUMP" >&2; exit 1 ;;
+              esac
+            fi
+          fi
+
+          tag="v${version}"
+          major_minor="${major}.${minor}"
+
+          if [[ "$DRY_RUN" != "true" ]] && git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            echo "Tag '${tag}' already exists. Choose a higher bump or pass a new custom_version." >&2
+            exit 1
+          fi
+
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "major_minor=${major_minor}"
+            echo "sha_short=${sha_short}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Release Plan"
+            echo "- **Version:** \`${version}\`"
+            echo "- **Tag:** \`${tag}\`"
+            echo "- **Major.Minor:** \`${major_minor}\`"
+            echo "- **Commit:** \`${sha_short}\`"
+            echo "- **Pre-release:** \`${PRERELEASE}\`"
+            echo "- **Dry run:** \`${DRY_RUN}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-windows:
+    name: Windows (x86_64)
+    needs: prepare-version
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runner/src-tauri
+
+      - name: Build headless CLI
+        run: cargo build --release --locked --manifest-path runner/src-tauri/Cargo.toml --no-default-features --bin rti-runner
+
+      - name: Package headless CLI zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage-cli | Out-Null
+          Copy-Item runner/src-tauri/target/release/rti-runner.exe stage-cli/rti-runner.exe
+          if (Test-Path LICENSE) { Copy-Item LICENSE stage-cli/LICENSE }
+          Compress-Archive -Path stage-cli/* -DestinationPath dist/rti-runner-windows-x86_64-cli.zip -Force
+
+      - name: Build Desktop GUI
+        run: cargo build --release --locked --manifest-path runner/src-tauri/Cargo.toml --no-default-features --features desktop --bin rti-runner
+
+      - name: Package Desktop GUI zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage-desktop | Out-Null
+          Copy-Item runner/src-tauri/target/release/rti-runner.exe stage-desktop/rti-runner-desktop.exe
+          if (Test-Path LICENSE) { Copy-Item LICENSE stage-desktop/LICENSE }
+          Compress-Archive -Path stage-desktop/* -DestinationPath dist/rti-runner-windows-x86_64-desktop.zip -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rti-runner-windows-x86_64
+          path: dist/*.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    needs: prepare-version
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runner/src-tauri
+          key: macos-${{ matrix.arch }}
+
+      - name: Build headless CLI
+        run: cargo build --release --locked --manifest-path runner/src-tauri/Cargo.toml --target ${{ matrix.target }} --no-default-features --bin rti-runner
+
+      - name: Package headless CLI tarball
+        run: |
+          mkdir -p dist stage-cli
+          cp runner/src-tauri/target/${{ matrix.target }}/release/rti-runner stage-cli/rti-runner
+          chmod +x stage-cli/rti-runner
+          if [ -f LICENSE ]; then cp LICENSE stage-cli/LICENSE; fi
+          tar -czf dist/rti-runner-macos-${{ matrix.arch }}-cli.tar.gz -C stage-cli .
+
+      - name: Build Desktop GUI
+        run: cargo build --release --locked --manifest-path runner/src-tauri/Cargo.toml --target ${{ matrix.target }} --no-default-features --features desktop --bin rti-runner
+
+      - name: Package Desktop GUI tarball
+        run: |
+          mkdir -p dist stage-desktop
+          cp runner/src-tauri/target/${{ matrix.target }}/release/rti-runner stage-desktop/rti-runner-desktop
+          chmod +x stage-desktop/rti-runner-desktop
+          if [ -f LICENSE ]; then cp LICENSE stage-desktop/LICENSE; fi
+          tar -czf dist/rti-runner-macos-${{ matrix.arch }}-desktop.tar.gz -C stage-desktop .
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rti-runner-macos-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux (${{ matrix.distro }})
+    needs: prepare-version
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: ubuntu-24.04
+            image: ubuntu:24.04
+          - distro: debian-12
+            image: debian:bookworm
+          - distro: debian-12-arm64
+            image: debian:bookworm
+          - distro: fedora-41
+            image: fedora:41
+          - distro: rockylinux-9
+            image: rockylinux:9
+          - distro: archlinux
+            image: archlinux:latest
+          - distro: ubuntu-24.04-cuda
+            image: nvidia/cuda:13.0.0-devel-ubuntu24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        if: matrix.distro == 'ubuntu-24.04-cuda' || matrix.distro == 'ubuntu-24.04' || matrix.distro == 'fedora-41'
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/chromium
+          sudo docker system prune -af || true
+          df -h /
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/rti-cargo-${{ matrix.distro }}
+          key: cargo-${{ matrix.distro }}-${{ hashFiles('runner/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ matrix.distro }}-
+
+      - name: Build and package inside ${{ matrix.image }}
+        env:
+          VERSION: ${{ needs.prepare-version.outputs.version }}
+        run: |
+          mkdir -p dist "$HOME/.cache/rti-cargo-${{ matrix.distro }}/registry" "$HOME/.cache/rti-cargo-${{ matrix.distro }}/git"
+          docker run --rm \
+            -e DISTRO="${{ matrix.distro }}" \
+            -e VERSION="$VERSION" \
+            -e OUT_DIR=/workspace/dist \
+            -v "$PWD:/workspace" \
+            -v "$HOME/.cache/rti-cargo-${{ matrix.distro }}/registry:/root/.cargo/registry" \
+            -v "$HOME/.cache/rti-cargo-${{ matrix.distro }}/git:/root/.cargo/git" \
+            "${{ matrix.image }}" \
+            bash /workspace/.github/scripts/build-linux-distro.sh
+          sudo chown -R "$(id -u):$(id -g)" dist
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rti-runner-linux-${{ matrix.distro }}
+          path: dist/*
+          retention-days: 1
+          if-no-files-found: error
+
+  build-containers:
+    name: Container ${{ matrix.variant }} (${{ matrix.platform }})
+    needs: prepare-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cli
+            dockerfile: runner/Dockerfile.cli
+            platform: linux/amd64
+            arch: amd64
+          - variant: cli
+            dockerfile: runner/Dockerfile.cli
+            platform: linux/arm64
+            arch: arm64
+          - variant: cuda
+            dockerfile: runner/Dockerfile.cuda
+            platform: linux/amd64
+            arch: amd64
+          # Once the repository is public, add a native linux/arm64 CUDA leg on ubuntu-24.04-arm:
+          # - variant: cuda
+          #   dockerfile: runner/Dockerfile.cuda
+          #   platform: linux/arm64
+          #   arch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/chromium
+          sudo docker system prune -af || true
+          df -h /
+
+      - name: Set up QEMU (for arm64 runtime layer)
+        if: matrix.arch == 'arm64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ !inputs.dry_run }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image (push by digest)
+        if: ${{ !inputs.dry_run }}
+        id: build-push
+        uses: docker/build-push-action@v6
+        with:
+          context: runner
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=rti-runner-${{ matrix.variant }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=min,scope=rti-runner-${{ matrix.variant }}-${{ matrix.arch }}
+          provenance: false
+
+      - name: Build image (dry run, no push)
+        if: ${{ inputs.dry_run }}
+        uses: docker/build-push-action@v6
+        with:
+          context: runner
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          push: false
+          cache-from: type=gha,scope=rti-runner-${{ matrix.variant }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=min,scope=rti-runner-${{ matrix.variant }}-${{ matrix.arch }}
+          provenance: false
+
+      - name: Export image digest
+        if: ${{ !inputs.dry_run }}
+        env:
+          DIGEST: ${{ steps.build-push.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          echo "Exported digest for ${{ matrix.variant }} (${{ matrix.platform }}): $DIGEST"
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload image digest artifact
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.variant }}-${{ matrix.arch }}
+          path: /tmp/digests/*
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-ghcr:
+    name: Publish GHCR (${{ matrix.variant }})
+    needs: [prepare-version, build-windows, build-macos, build-linux, build-containers]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [cli, cuda]
+    steps:
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-${{ matrix.variant }}-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push manifest
+        working-directory: /tmp/digests
+        env:
+          VARIANT: ${{ matrix.variant }}
+          VERSION: ${{ needs.prepare-version.outputs.version }}
+          MAJOR_MINOR: ${{ needs.prepare-version.outputs.major_minor }}
+          SHA_SHORT: ${{ needs.prepare-version.outputs.sha_short }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          ls -la
+
+          if [[ "$VARIANT" == "cli" ]]; then
+            tags=("${IMAGE}:${VERSION}" "${IMAGE}:${MAJOR_MINOR}" "${IMAGE}:sha-${SHA_SHORT}")
+            if [[ "$PRERELEASE" != "true" ]]; then
+              tags+=("${IMAGE}:latest" "${IMAGE}:cli")
+            fi
+          else
+            tags=("${IMAGE}:cuda-${VERSION}" "${IMAGE}:cuda-${MAJOR_MINOR}" "${IMAGE}:cuda-sha-${SHA_SHORT}")
+            if [[ "$PRERELEASE" != "true" ]]; then
+              tags+=("${IMAGE}:cuda")
+            fi
+          fi
+
+          tag_args=()
+          for t in "${tags[@]}"; do
+            tag_args+=(-t "$t")
+          done
+
+          refs=()
+          for f in *; do
+            refs+=("${IMAGE}@sha256:${f}")
+          done
+
+          docker buildx imagetools create "${tag_args[@]}" "${refs[@]}"
+          docker buildx imagetools inspect "${tags[0]}"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare-version, build-windows, build-macos, build-linux, build-containers]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all binary and package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: rti-runner-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          rm -f release-assets/SHA256SUMS.txt
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Upload dry-run bundle artifact
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rti-runner-dry-run-${{ needs.prepare-version.outputs.tag }}
+          path: release-assets/*
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: ${{ !inputs.dry_run }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: RTI Runner ${{ needs.prepare-version.outputs.tag }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          body: |
+            ### Container Images (GHCR)
+            - **Portable CLI (`linux/amd64`, `linux/arm64`):** `docker pull ghcr.io/${{ github.repository_owner }}/rti-runner:${{ needs.prepare-version.outputs.version }}`
+            - **NVIDIA CUDA 13.0 CLI (`linux/amd64`):** `docker pull ghcr.io/${{ github.repository_owner }}/rti-runner:cuda-${{ needs.prepare-version.outputs.version }}`
+          files: release-assets/*

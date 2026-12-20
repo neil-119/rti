@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM --platform=$BUILDPLATFORM nvidia/cuda:13.0.0-devel-ubuntu24.04 AS builder
+FROM nvidia/cuda:13.0.0-devel-ubuntu24.04 AS builder
 
 ARG TARGETARCH
 ARG CUDA_COMPUTE_CAP=80
@@ -21,21 +21,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         git \
         pkg-config \
-    && if [ "$TARGETARCH" = "arm64" ]; then \
-         apt-get install -y --no-install-recommends \
-           gcc-aarch64-linux-gnu \
-           g++-aarch64-linux-gnu \
-           libc6-dev-arm64-cross \
-           binutils-aarch64-linux-gnu; \
-       fi \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
-    && if [ "$TARGETARCH" = "arm64" ]; then \
-         rustup target add aarch64-unknown-linux-gnu; \
-       else \
-         rustup target add x86_64-unknown-linux-gnu; \
-       fi
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
 
 WORKDIR /app/src-tauri
 
@@ -46,24 +34,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=rti-cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=rti-cargo-git \
     --mount=type=cache,target=/app/src-tauri/target,id=rti-cuda-target-${TARGETARCH} \
     set -eu; \
-    if [ "$TARGETARCH" = "arm64" ]; then \
-      RUST_TARGET="aarch64-unknown-linux-gnu"; \
-      export CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc"; \
-      export CXX_aarch64_unknown_linux_gnu="aarch64-linux-gnu-g++"; \
-      export AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar"; \
-      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc"; \
-      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+fp16"; \
-      STRIP_BIN="aarch64-linux-gnu-strip"; \
-    elif [ "$TARGETARCH" = "amd64" ]; then \
-      RUST_TARGET="x86_64-unknown-linux-gnu"; \
-      STRIP_BIN="strip"; \
-    else \
-      echo "Unsupported TARGETARCH: $TARGETARCH" >&2; \
-      exit 1; \
+    if [ "${TARGETARCH:-}" = "arm64" ]; then \
+      export RUSTFLAGS="-C target-feature=+fp16"; \
     fi; \
-    cargo build --release --locked --target "$RUST_TARGET" --no-default-features --features cuda --bin rti-runner; \
-    cp "/app/src-tauri/target/${RUST_TARGET}/release/rti-runner" /usr/local/bin/rti-runner; \
-    "$STRIP_BIN" /usr/local/bin/rti-runner || true
+    cargo build --release --locked --no-default-features --features cuda --bin rti-runner; \
+    cp /app/src-tauri/target/release/rti-runner /usr/local/bin/rti-runner; \
+    strip /usr/local/bin/rti-runner || true
 
 
 FROM nvidia/cuda:13.0.0-runtime-ubuntu24.04 AS runtime
