@@ -1,0 +1,216 @@
+name: Build RTI Runner (Windows, macOS, Linux)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'runner/**'
+      - '.github/workflows/build-runner.yml'
+      - '.github/scripts/build-linux-distro.sh'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runner/src-tauri
+
+      - name: Build headless CLI
+        run: cargo build --release --locked --manifest-path runner/src-tauri/Cargo.toml --no-default-features --bin rti-runner
+
+      - name: Package headless CLI zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage-cli | Out-Null
+          Copy-Item runner/src-tauri/target/release/rti-runner.exe stage-cli/rti-runner.exe
+          if (Test-Path LICENSE) { Copy-Item LICENSE stage-cli/LICENSE }
+          Compress-Archive -Path stage-cli/* -DestinationPath dist/rti-runner-windows-x86_64-cli.zip -Force
+
+      - name: Build Desktop GUI
+        run: cargo build --release --locked --manifest-path runner/src-tauri/Cargo.toml --no-default-features --features desktop --bin rti-runner
+
+      - name: Package Desktop GUI zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage-desktop | Out-Null
+          Copy-Item runner/src-tauri/target/release/rti-runner.exe stage-desktop/rti-runner-desktop.exe
+          if (Test-Path LICENSE) { Copy-Item LICENSE stage-desktop/LICENSE }
+          Compress-Archive -Path stage-desktop/* -DestinationPath dist/rti-runner-windows-x86_64-desktop.zip -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rti-runner-windows-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: runner/src-tauri
+          key: macos-${{ matrix.arch }}
+
+      - name: Build headless CLI
+        run: cargo build --release --locked --manifest-path runner/src-tauri/Cargo.toml --target ${{ matrix.target }} --no-default-features --bin rti-runner
+
+      - name: Package headless CLI tarball
+        run: |
+          mkdir -p dist stage-cli
+          cp runner/src-tauri/target/${{ matrix.target }}/release/rti-runner stage-cli/rti-runner
+          chmod +x stage-cli/rti-runner
+          if [ -f LICENSE ]; then cp LICENSE stage-cli/LICENSE; fi
+          tar -czf dist/rti-runner-macos-${{ matrix.arch }}-cli.tar.gz -C stage-cli .
+
+      - name: Build Desktop GUI
+        run: cargo build --release --locked --manifest-path runner/src-tauri/Cargo.toml --target ${{ matrix.target }} --no-default-features --features desktop --bin rti-runner
+
+      - name: Package Desktop GUI tarball
+        run: |
+          mkdir -p dist stage-desktop
+          cp runner/src-tauri/target/${{ matrix.target }}/release/rti-runner stage-desktop/rti-runner-desktop
+          chmod +x stage-desktop/rti-runner-desktop
+          if [ -f LICENSE ]; then cp LICENSE stage-desktop/LICENSE; fi
+          tar -czf dist/rti-runner-macos-${{ matrix.arch }}-desktop.tar.gz -C stage-desktop .
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rti-runner-macos-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux (${{ matrix.distro }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: ubuntu-24.04
+            image: ubuntu:24.04
+          - distro: debian-12
+            image: debian:bookworm
+          - distro: debian-12-arm64
+            image: debian:bookworm
+          - distro: fedora-41
+            image: fedora:41
+          - distro: rockylinux-9
+            image: rockylinux:9
+          - distro: archlinux
+            image: archlinux:latest
+          - distro: ubuntu-24.04-cuda
+            image: nvidia/cuda:13.0.0-devel-ubuntu24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            ver=$(grep -m1 '^version = ' runner/src-tauri/Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+            echo "version=${ver:-0.1.0}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/rti-cargo-${{ matrix.distro }}
+          key: cargo-${{ matrix.distro }}-${{ hashFiles('runner/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ matrix.distro }}-
+
+      - name: Build and package inside ${{ matrix.image }}
+        run: |
+          mkdir -p dist "$HOME/.cache/rti-cargo-${{ matrix.distro }}/registry" "$HOME/.cache/rti-cargo-${{ matrix.distro }}/git"
+          docker run --rm \
+            -e DISTRO="${{ matrix.distro }}" \
+            -e VERSION="${{ steps.version.outputs.version }}" \
+            -e OUT_DIR=/workspace/dist \
+            -v "$PWD:/workspace" \
+            -v "$HOME/.cache/rti-cargo-${{ matrix.distro }}/registry:/root/.cargo/registry" \
+            -v "$HOME/.cache/rti-cargo-${{ matrix.distro }}/git:/root/.cargo/git" \
+            "${{ matrix.image }}" \
+            bash /workspace/.github/scripts/build-linux-distro.sh
+          sudo chown -R "$(id -u):$(id -g)" dist
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rti-runner-linux-${{ matrix.distro }}
+          path: dist/*
+          if-no-files-found: error
+
+  package-release:
+    name: Checksums & Release
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          rm -f release-assets/SHA256SUMS.txt
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rti-runner-all-platforms
+          path: release-assets/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
