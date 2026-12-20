@@ -144,6 +144,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Free disk space
+        if: matrix.distro == 'ubuntu-24.04-cuda' || matrix.distro == 'ubuntu-24.04' || matrix.distro == 'fedora-41'
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/chromium
+          sudo docker system prune -af || true
+          df -h /
+
       - name: Determine release version
         id: version
         run: |
