@@ -299,7 +299,7 @@ jobs:
   build-containers:
     name: Container ${{ matrix.variant }} (${{ matrix.platform }})
     needs: prepare-version
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -309,19 +309,22 @@ jobs:
             dockerfile: runner/Dockerfile.cli
             platform: linux/amd64
             arch: amd64
+            runner: ubuntu-latest
           - variant: cli
             dockerfile: runner/Dockerfile.cli
             platform: linux/arm64
             arch: arm64
+            runner: ubuntu-latest
           - variant: cuda
             dockerfile: runner/Dockerfile.cuda
             platform: linux/amd64
             arch: amd64
-          # Once the repository is public, add a native linux/arm64 CUDA leg on ubuntu-24.04-arm:
-          # - variant: cuda
-          #   dockerfile: runner/Dockerfile.cuda
-          #   platform: linux/arm64
-          #   arch: arm64
+            runner: ubuntu-latest
+          - variant: cuda
+            dockerfile: runner/Dockerfile.cuda
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -334,7 +337,7 @@ jobs:
           df -h /
 
       - name: Set up QEMU (for arm64 runtime layer)
-        if: matrix.arch == 'arm64'
+        if: matrix.arch == 'arm64' && matrix.runner != 'ubuntu-24.04-arm'
         uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64

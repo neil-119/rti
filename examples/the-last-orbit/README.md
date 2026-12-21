@@ -24,7 +24,7 @@ Before generating a single frame of video, we created a **Continuity Profile** d
 ### 2. Generate & Edit Keyframes (`rti_generate_image` / `rti_edit_image`)
 We anchored key moments using **SenseNova-U1.6-8B-MoT** (`sensenova-u1.6-int8-convrot.safetensors` + 8-step `.safetensors` LoRA) so Elias's suit, face, and pod interior stayed consistent across acts.
 
-| Original `rti_generate_image` (19s) | Edited with `rti_edit_image` (9s) |
+| Original `rti_generate_image` (19s) | Edited with `rti_edit_image` (5s) |
 | :---: | :---: |
 | ![SenseNova T2I](sensenova_gen.jpg) | ![SenseNova Edit](sensenova_edit.jpg) |
 
