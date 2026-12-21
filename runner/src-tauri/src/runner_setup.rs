@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::auth::{FirebaseTokenProvider, TokenProvider};
-use crate::control::{poll_until_cancelled, CancellationToken};
+use crate::control::{poll_until_cancelled_with_wakeup, CancellationToken};
 #[cfg(feature = "desktop")]
 use crate::gateway::{self};
 use crate::gateway::HttpControlPlane;
@@ -901,14 +901,19 @@ pub fn run_cli() {
         println!("[Runner] Name: {}, Tenant ID: {}, Runner ID: {}", runner_name, tenant_id, runner_id);
         println!("[Runner] Ready and polling inbox for generation jobs...");
 
+        let job_wakeup = Arc::new(tokio::sync::Notify::new());
+        let ws_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
         let sig_backend = config.backend_url.clone();
         let sig_provider = provider.clone() as Arc<dyn TokenProvider>;
         let sig_tenant = tenant_id.clone();
         let sig_runner = runner_id.clone();
         let sig_owner = owner_uid.clone();
         let sig_cancel = control_token.clone();
+        let sig_wakeup = job_wakeup.clone();
+        let sig_ws_connected = ws_connected.clone();
         tokio::spawn(async move {
-            let _ = webrtc::start_signaling_loop(
+            let _ = webrtc::start_signaling_loop_with_wakeup(
                 None,
                 sig_backend,
                 sig_provider,
@@ -916,6 +921,8 @@ pub fn run_cli() {
                 sig_runner,
                 sig_owner,
                 sig_cancel,
+                Some(sig_wakeup),
+                Some(sig_ws_connected),
             )
             .await;
         });
@@ -928,7 +935,14 @@ pub fn run_cli() {
             state.auto_unload_models.clone(),
         ));
 
-        if let Err(e) = poll_until_cancelled(plane, control_token).await {
+        if let Err(e) = poll_until_cancelled_with_wakeup(
+            plane,
+            control_token,
+            Some(job_wakeup),
+            Some(ws_connected),
+        )
+        .await
+        {
             eprintln!("[Runner Error] Polling loop stopped: {:?}", e);
             std::process::exit(1);
         }
@@ -1436,11 +1450,23 @@ pub(crate) async fn start_control_loop_with_handle(
             state.auto_unload_models.clone(),
         ));
 
+        let job_wakeup = Arc::new(tokio::sync::Notify::new());
+        let ws_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
         let cancel_http = cancel.clone();
         let state_http = state.clone();
         let app_http = app.clone();
+        let poll_wakeup = job_wakeup.clone();
+        let poll_ws_connected = ws_connected.clone();
         tokio::spawn(async move {
-            if let Err(gateway::ControlError::Unauthenticated) = poll_until_cancelled(plane, cancel_http).await {
+            if let Err(gateway::ControlError::Unauthenticated) = poll_until_cancelled_with_wakeup(
+                plane,
+                cancel_http,
+                Some(poll_wakeup),
+                Some(poll_ws_connected),
+            )
+            .await
+            {
                 append_log(
                     Some(&app_http),
                     "Runner authentication revoked or deleted from cloud. Logging out...",
@@ -1506,7 +1532,7 @@ pub(crate) async fn start_control_loop_with_handle(
                     }
                 }
             }
-            let _ = webrtc::start_signaling_loop(
+            let _ = webrtc::start_signaling_loop_with_wakeup(
                 Some(app_sig.clone()),
                 config_sig.backend_url.clone(),
                 provider_sig.clone() as Arc<dyn TokenProvider>,
@@ -1514,6 +1540,8 @@ pub(crate) async fn start_control_loop_with_handle(
                 runner_id_clone,
                 owner_uid,
                 cancel_sig.clone(),
+                Some(job_wakeup),
+                Some(ws_connected),
             )
             .await;
             if cancel_sig.cancelled() {

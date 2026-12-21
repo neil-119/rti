@@ -991,14 +991,6 @@ IN NO EVENT SHALL THE AUTHORS, CONTRIBUTORS, OR MAINTAINERS BE LIABLE FOR ANY CL
                   </label>
                 </div>
 
-                <button class="btn btn-ghost" id="google-auth-btn" type="button" style="width: 100%; padding: 0.78rem; margin-bottom: 1rem;">
-                  Continue with Google (Firebase Auth)
-                </button>
-
-                <div style="text-align: center; color: var(--muted); font-size: 0.78rem; margin-bottom: 1rem; font-family: 'JetBrains Mono', monospace;">
-                  OR USE EMAIL &amp; PASSWORD
-                </div>
-
                 <form id="signup-form" novalidate>
                   <div class="form-group" id="name-group">
                     <label for="display-name">Display Name</label>
@@ -1226,7 +1218,6 @@ IN NO EVENT SHALL THE AUTHORS, CONTRIBUTORS, OR MAINTAINERS BE LIABLE FOR ANY CL
     const form = document.getElementById('signup-form');
     const statusBox = document.getElementById('signup-status');
     const submitBtn = document.getElementById('signup-submit');
-    const googleBtn = document.getElementById('google-auth-btn');
     const termsGatePanel = document.getElementById('terms-gate-panel');
     const gateTermsText = document.getElementById('gate-terms-text');
     const gateTermsCheckbox = document.getElementById('gate-terms-checkbox');
@@ -1428,26 +1419,6 @@ IN NO EVENT SHALL THE AUTHORS, CONTRIBUTORS, OR MAINTAINERS BE LIABLE FOR ANY CL
 
     // Attempt silent session restore if Firebase config is available
     loadFirebaseAuth().catch(() => {});
-
-    googleBtn.addEventListener('click', async () => {
-      statusBox.className = 'form-status';
-      if (authMode === 'signup' && !termsCheckbox.checked) {
-        showStatus('err', 'Please check the Zero-Liability Agreement box before creating an account.');
-        return;
-      }
-      try {
-        const { auth, authMod } = await loadFirebaseAuth();
-        const provider = new authMod.GoogleAuthProvider();
-        const cred = await authMod.signInWithPopup(auth, provider);
-        if (termsCheckbox.checked && cred && cred.user) {
-          await acceptTermsOnBackend(cred.user);
-          await syncSignedInState(cred.user);
-        }
-      } catch (err) {
-        fbAuthPromise = null;
-        showStatus('err', err.message || 'Google sign-in failed.');
-      }
-    });
 
     gateAcceptBtn.addEventListener('click', async () => {
       gateStatusBox.className = 'form-status';

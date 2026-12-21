@@ -160,22 +160,47 @@ pub async fn poll_until_cancelled(
     plane: Arc<dyn ControlPlane>,
     cancel: CancellationToken,
 ) -> Result<PollOutcome, ControlError> {
+    poll_until_cancelled_with_wakeup(plane, cancel, None, None).await
+}
+
+/// Decoupled cancellation-aware control loop with optional Hub WebSocket wakeup and best-effort
+/// 60-second liveness heartbeats.
+pub async fn poll_until_cancelled_with_wakeup(
+    plane: Arc<dyn ControlPlane>,
+    cancel: CancellationToken,
+    wakeup: Option<Arc<tokio::sync::Notify>>,
+    ws_connected: Option<Arc<AtomicBool>>,
+) -> Result<PollOutcome, ControlError> {
     let mut total = PollOutcome::default();
     let mut backoff_ms = 50;
     let max_backoff_ms = 30_000;
     let mut idle_sleep_ms: u64 = if cfg!(test) { 50 } else { 1_000 };
-    let max_idle_sleep_ms: u64 = if cfg!(test) {
-        50
-    } else {
-        std::env::var("RTI_IDLE_POLL_MAX_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v >= 500)
-            .unwrap_or(15_000)
-    };
+    let env_idle_poll_max_ms: Option<u64> = std::env::var("RTI_IDLE_POLL_MAX_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v >= 500);
+    let mut last_heartbeat = std::time::Instant::now();
     let gpu_semaphore = Arc::new(Semaphore::new(1));
 
     while !cancel.cancelled() {
+        if !cfg!(test) && last_heartbeat.elapsed() >= Duration::from_secs(60) {
+            let _ = plane.heartbeat().await;
+            last_heartbeat = std::time::Instant::now();
+        }
+
+        let max_idle_sleep_ms: u64 = if let Some(v) = env_idle_poll_max_ms {
+            v
+        } else if cfg!(test) {
+            50
+        } else if ws_connected
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            60_000
+        } else {
+            15_000
+        };
+
         let poll_started = std::time::Instant::now();
         let poll_res = tokio::select! {
             _ = cancel.wait_for_cancellation() => break,
@@ -242,8 +267,18 @@ pub async fn poll_until_cancelled(
                     } else {
                         50
                     };
+                    let wakeup_fut = async {
+                        if let Some(ref n) = wakeup {
+                            n.notified().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
                     tokio::select! {
                         _ = cancel.wait_for_cancellation() => break,
+                        _ = wakeup_fut => {
+                            idle_sleep_ms = if cfg!(test) { 50 } else { 1_000 };
+                        }
                         _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
                     }
                 } else {
@@ -348,5 +383,94 @@ mod tests {
                 .unwrap();
         }
         assert!(token.cancelled());
+    }
+
+    #[tokio::test]
+    async fn test_poll_until_cancelled_wakes_immediately_on_notify() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingPlane {
+            polls: Arc<AtomicUsize>,
+            first_poll_done: Arc<tokio::sync::Notify>,
+            second_poll_done: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl ControlPlane for CountingPlane {
+            async fn poll(&self) -> Result<crate::model::Inbox, ControlError> {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    self.first_poll_done.notify_one();
+                } else if n == 2 {
+                    self.second_poll_done.notify_one();
+                }
+                Ok(crate::model::Inbox {
+                    jobs: vec![],
+                    messages: vec![],
+                })
+            }
+
+            async fn acknowledge(
+                &self,
+                _request: AckRequest,
+            ) -> Result<crate::model::AckResponse, ControlError> {
+                Ok(crate::model::AckResponse {
+                    jobs_acked: 0,
+                    messages_acked: 0,
+                })
+            }
+
+            async fn send_message(
+                &self,
+                request: RunnerMessageRequest,
+            ) -> Result<RunnerMessageResponse, ControlError> {
+                Ok(RunnerMessageResponse {
+                    id: "msg-1".to_string(),
+                    client_message_id: request.client_message_id,
+                    created: true,
+                })
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let first_poll_done = Arc::new(tokio::sync::Notify::new());
+        let second_poll_done = Arc::new(tokio::sync::Notify::new());
+        let plane: Arc<dyn ControlPlane> = Arc::new(CountingPlane {
+            polls: polls.clone(),
+            first_poll_done: first_poll_done.clone(),
+            second_poll_done: second_poll_done.clone(),
+        });
+
+        let cancel = CancellationToken::default();
+        let wakeup = Arc::new(tokio::sync::Notify::new());
+        let ws_connected = Arc::new(AtomicBool::new(true));
+
+        let handle = tokio::spawn(poll_until_cancelled_with_wakeup(
+            plane,
+            cancel.clone(),
+            Some(wakeup.clone()),
+            Some(ws_connected),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(1), first_poll_done.notified())
+            .await
+            .expect("first poll should run immediately");
+        let started = std::time::Instant::now();
+        wakeup.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), second_poll_done.notified())
+            .await
+            .expect("second poll should wake up immediately");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(40),
+            "expected immediate wakeup (<40ms), got {:?}",
+            elapsed
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("poll loop should exit cleanly")
+            .unwrap();
     }
 }

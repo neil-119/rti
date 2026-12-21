@@ -289,16 +289,78 @@ pub fn get_auto_mode_recommendation(
             21.6
         };
 
+        let (sn_quant, sn_file, sn_precision, sn_size) = if specs.gpu_vram_gb >= 48.0 {
+            (
+                "sensenova_u16_bf16",
+                "SenseNova-U1.6-BF16.safetensors",
+                "BF16 Full Precision Image Gen & Editing",
+                35.07,
+            )
+        } else {
+            (
+                "sensenova_u16_int8_convrot",
+                "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors",
+                "INT8 ConvRot W8A8 Image Gen & Editing",
+                18.87,
+            )
+        };
+
+        selected.push(SelectedModelPlan {
+            model_id: "sensenova-u1.6-8b-mot".to_string(),
+            model_name: "SenseNova-U1.6 8B MoT (Image Gen & Editing)".to_string(),
+            modality: "Image".to_string(),
+            quant_id: sn_quant.to_string(),
+            filename: sn_file.to_string(),
+            precision: sn_precision.to_string(),
+            size_gb: sn_size,
+            download_url: format!(
+                "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-Native/resolve/main/{}",
+                sn_file
+            ),
+            is_downloaded: check_model_downloaded("sensenova-u1.6-8b-mot", sn_file, &models_dir),
+        });
+        selected.push(SelectedModelPlan {
+            model_id: "sensenova-u1.6-8b-mot".to_string(),
+            model_name: "SenseNova-U1.6 8-Step LoRA (High Detail)".to_string(),
+            modality: "Image".to_string(),
+            quant_id: "sensenova_u16_lora_8step".to_string(),
+            filename: "SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors".to_string(),
+            precision: "BF16 8-Step Distilled LoRA".to_string(),
+            size_gb: 1.76,
+            download_url: "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-LoRAs/resolve/main/SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors".to_string(),
+            is_downloaded: check_model_downloaded(
+                "sensenova-u1.6-8b-mot",
+                "SenseNova-U1.6-8B-MoT-LoRA-8step-v1.0.safetensors",
+                &models_dir,
+            ),
+        });
+
+        let peak_vram = total_vram.max(sn_size);
         AutoRecommendation {
             strategy: "quality".to_string(),
-            title: "Prioritize Quality Mode (pi-H3 Preferred + Studio Base)".to_string(),
-            description: "Installs preferred Lakonik pi-H3 2-Step DWD for fast 2-step cinema renders alongside the highest precision vanilla MiniMax-H3 weights your GPU can hold.".to_string(),
+            title: "Prioritize Quality Mode (pi-H3 + SenseNova Image Edit + Studio Base)".to_string(),
+            description: "Installs preferred Lakonik pi-H3 2-Step DWD, highest-precision vanilla MiniMax-H3, and SenseNova-U1.6 image generation & editing with the 8-step detail LoRA calibrated for your GPU.".to_string(),
             selected_models: selected,
-            total_vram_required_gb: total_vram,
-            fits_in_vram: specs.gpu_vram_gb >= total_vram,
+            total_vram_required_gb: (peak_vram * 10.0).round() / 10.0,
+            fits_in_vram: specs.gpu_vram_gb >= peak_vram,
         }
     } else {
-        let total_size: f64 = 2.09 + 19.53 + 5.88 + 2.96;
+        let (sn_quant, sn_file, sn_precision, sn_size) = if specs.gpu_vram_gb >= 48.0 {
+            (
+                "sensenova_u16_bf16",
+                "SenseNova-U1.6-BF16.safetensors",
+                "BF16 Full Precision Image Gen & Editing",
+                35.07,
+            )
+        } else {
+            (
+                "sensenova_u16_int8_convrot",
+                "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors",
+                "INT8 ConvRot W8A8 Image Gen & Editing",
+                18.87,
+            )
+        };
+        let peak_vram = if specs.gpu_vram_gb >= 48.0 { 35.1 } else { 21.6 };
         let selected = vec![
             SelectedModelPlan {
                 model_id: "minimax-h3-pi-2step-dwd".to_string(),
@@ -321,6 +383,35 @@ pub fn get_auto_mode_recommendation(
                 size_gb: 19.53,
                 download_url: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
                 is_downloaded: check_model_downloaded("minimax-h3", "minimax_h3_fl2va_pruned_int8_convrot.safetensors", &models_dir),
+            },
+            SelectedModelPlan {
+                model_id: "sensenova-u1.6-8b-mot".to_string(),
+                model_name: "SenseNova-U1.6 8B MoT (Image Gen & Editing)".to_string(),
+                modality: "Image".to_string(),
+                quant_id: sn_quant.to_string(),
+                filename: sn_file.to_string(),
+                precision: sn_precision.to_string(),
+                size_gb: sn_size,
+                download_url: format!(
+                    "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-Native/resolve/main/{}",
+                    sn_file
+                ),
+                is_downloaded: check_model_downloaded("sensenova-u1.6-8b-mot", sn_file, &models_dir),
+            },
+            SelectedModelPlan {
+                model_id: "sensenova-u1.6-8b-mot".to_string(),
+                model_name: "SenseNova-U1.6 4-Step LoRA (Fast Turbo)".to_string(),
+                modality: "Image".to_string(),
+                quant_id: "sensenova_u16_lora_4step".to_string(),
+                filename: "SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors".to_string(),
+                precision: "BF16 4-Step Distilled LoRA".to_string(),
+                size_gb: 1.76,
+                download_url: "https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-LoRAs/resolve/main/SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors".to_string(),
+                is_downloaded: check_model_downloaded(
+                    "sensenova-u1.6-8b-mot",
+                    "SenseNova-U1.6-8B-MoT-LoRA-4step-v1.0.safetensors",
+                    &models_dir,
+                ),
             },
             SelectedModelPlan {
                 model_id: "ace-music-v1-flash".to_string(),
@@ -348,11 +439,11 @@ pub fn get_auto_mode_recommendation(
 
         AutoRecommendation {
             strategy: "parallelism".to_string(),
-            title: "RTI Recommended Standard (pi-H3 + ACE Music Flash + Ming TTS)".to_string(),
-            description: "Installs the recommended RTI studio trio: Lakonik pi-H3 for synced video+audio, ACE Music V1 Flash for 48 kHz stereo scores, and Ming 3.0 TTS for zero-shot voice cloning.".to_string(),
+            title: "RTI Recommended Standard (pi-H3 + SenseNova Image Edit + ACE Music Flash + Ming TTS)".to_string(),
+            description: "Installs the complete 4-model RTI studio stack calibrated for your GPU: Lakonik pi-H3 for synced video+audio, SenseNova-U1.6 for 4K image generation & editing, ACE Music V1 Flash for 48 kHz stereo scores, and Ming 3.0 TTS for zero-shot voice cloning.".to_string(),
             selected_models: selected,
-            total_vram_required_gb: (total_size * 10.0).round() / 10.0,
-            fits_in_vram: specs.gpu_vram_gb >= total_size,
+            total_vram_required_gb: peak_vram,
+            fits_in_vram: specs.gpu_vram_gb >= peak_vram,
         }
     }
 }
@@ -680,9 +771,15 @@ mod tests {
         let par = get_auto_mode_recommendation(&specs, "parallelism", &temp_dir);
         assert_eq!(par.selected_models[0].model_id, "minimax-h3-pi-2step-dwd");
         assert_eq!(par.selected_models[0].quant_id, "pi_h3_2step_dwd_int8_convrot");
+        assert!(par.selected_models.iter().any(|m| m.model_id == "sensenova-u1.6-8b-mot" && m.quant_id == "sensenova_u16_int8_convrot"));
 
         let qual = get_auto_mode_recommendation(&specs, "quality", &temp_dir);
         assert_eq!(qual.selected_models[0].model_id, "minimax-h3-pi-2step-dwd");
+        assert!(qual.selected_models.iter().any(|m| m.model_id == "sensenova-u1.6-8b-mot" && m.quant_id == "sensenova_u16_int8_convrot"));
+
+        let specs_64 = mock_specs(64.0);
+        let par_64 = get_auto_mode_recommendation(&specs_64, "parallelism", &temp_dir);
+        assert!(par_64.selected_models.iter().any(|m| m.model_id == "sensenova-u1.6-8b-mot" && m.quant_id == "sensenova_u16_bf16"));
     }
 
     #[test]

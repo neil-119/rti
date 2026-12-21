@@ -82,6 +82,9 @@ pub trait ControlPlane: Send + Sync {
     fn auto_unload_models(&self) -> bool {
         false
     }
+    async fn heartbeat(&self) -> Result<(), ControlError> {
+        Ok(())
+    }
     async fn download_asset(
         &self,
         _asset_ref: &str,
@@ -243,6 +246,24 @@ impl ControlPlane for HttpControlPlane {
 
     fn auto_unload_models(&self) -> bool {
         self.auto_unload_models.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn heartbeat(&self) -> Result<(), ControlError> {
+        let token = self.bearer().await?;
+        let response = self
+            .client
+            .post(self.endpoint("heartbeat")?)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(
+                HeaderName::from_static("x-rti-tenant-id"),
+                self.tenant_id.as_str(),
+            )
+            .json(&serde_json::json!({ "status": "online" }))
+            .send()
+            .await
+            .map_err(|_| ControlError::Request)?;
+        Self::response_ok(response).await?;
+        Ok(())
     }
 
     async fn download_asset(

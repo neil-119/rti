@@ -320,7 +320,7 @@
     "modality": "Image",
     "author": "SenseTime SenseNova (Apache 2.0)",
     "description": "Pure-Rust Candle VAE-free unified Mixture-of-Transformers (NEO-unify) for native text-to-image (up to 4K) and single/multi-reference image editing with 4-step/8-step distilled LoRAs. Zero Python, strictly .safetensors-only.",
-    "is_preferred": false,
+    "is_preferred": true,
     "quants": [
       {
         "quant_id": "sensenova_u16_int8_convrot",
@@ -332,7 +332,7 @@
         "size_gb": 18.87,
         "min_vram_gb": 20.0,
         "min_ram_gb": 32.0,
-        "recommended_for": "image"
+        "recommended_for": "preferred"
       },
       {
         "quant_id": "sensenova_u16_fp8_e4m3fn",

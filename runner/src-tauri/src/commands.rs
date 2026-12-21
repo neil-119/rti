@@ -11,7 +11,7 @@ use crate::runner_setup::{
     download_model_core, install_model_family_core, login_via_browser_internal, logout_internal,
 };
 use crate::state::{snapshot_logs, AppState};
-use crate::{control, enclave, hardware};
+use crate::{config, control, enclave, hardware, integrations};
 
 #[derive(Serialize)]
 pub struct StatusView {
@@ -24,6 +24,12 @@ pub struct StatusView {
     transport_policy: &'static str,
     model_download: &'static str,
     detail: Option<String>,
+}
+
+#[tauri::command]
+pub fn show_main_window(window: tauri::WebviewWindow) {
+    let _ = window.show();
+    let _ = window.set_focus();
 }
 
 #[tauri::command]
@@ -247,7 +253,9 @@ pub async fn delete_asset(app: tauri::AppHandle, id: String) -> Result<(), Strin
 
 #[tauri::command]
 pub async fn list_assets(app: tauri::AppHandle) -> Result<Vec<enclave::AssetMetadata>, String> {
-    enclave::list_assets(&app).map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || enclave::list_assets(&app).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -309,22 +317,34 @@ pub async fn send_metadata(
 
 #[tauri::command]
 pub async fn get_system_info() -> Result<hardware::SystemSpecs, String> {
-    let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
-    Ok(hardware::detect_hardware(&enclave_dir))
+    tokio::task::spawn_blocking(|| {
+        let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
+        Ok(hardware::detect_hardware(&enclave_dir))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn get_model_catalog() -> Result<hardware::ModelCatalogResponse, String> {
-    let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
-    let specs = hardware::detect_hardware(&enclave_dir);
-    Ok(hardware::get_model_catalog(&specs, &enclave_dir))
+    tokio::task::spawn_blocking(|| {
+        let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
+        let specs = hardware::detect_hardware(&enclave_dir);
+        Ok(hardware::get_model_catalog(&specs, &enclave_dir))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn get_auto_recommendations(strategy: String) -> Result<hardware::AutoRecommendation, String> {
-    let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
-    let specs = hardware::detect_hardware(&enclave_dir);
-    Ok(hardware::get_auto_mode_recommendation(&specs, &strategy, &enclave_dir))
+    tokio::task::spawn_blocking(move || {
+        let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
+        let specs = hardware::detect_hardware(&enclave_dir);
+        Ok(hardware::get_auto_mode_recommendation(&specs, &strategy, &enclave_dir))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -334,12 +354,57 @@ pub async fn download_model(model_id: String, quant_id: String) -> Result<String
 
 #[tauri::command]
 pub async fn get_auto_download_plan(family: String) -> Result<hardware::AutoDownloadPlan, String> {
-    let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
-    let specs = hardware::detect_hardware(&enclave_dir);
-    hardware::get_auto_download_plan(&family, &specs, &enclave_dir)
+    tokio::task::spawn_blocking(move || {
+        let enclave_dir = enclave::get_enclave_dir().map_err(|e| e.to_string())?;
+        let specs = hardware::detect_hardware(&enclave_dir);
+        hardware::get_auto_download_plan(&family, &specs, &enclave_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn install_model_family(family: String) -> Result<String, String> {
     install_model_family_core(family, None, true).await
+}
+
+fn resolved_mcp_url(state: &AppState) -> String {
+    let base = state
+        .config
+        .as_ref()
+        .map(|c| c.backend_url.as_str())
+        .unwrap_or(config::DEFAULT_BACKEND_URL);
+    format!("{}/mcp", base.trim_end_matches('/'))
+}
+
+#[tauri::command]
+pub async fn get_ai_integrations(
+    state: tauri::State<'_, AppState>,
+) -> Result<integrations::AiIntegrationsResponse, String> {
+    let mcp_url = resolved_mcp_url(&state);
+    tokio::task::spawn_blocking(move || integrations::list_ai_integrations(&mcp_url))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn install_ai_integration(
+    state: tauri::State<'_, AppState>,
+    client_id: String,
+) -> Result<integrations::AiIntegrationStatus, String> {
+    let mcp_url = resolved_mcp_url(&state);
+    tokio::task::spawn_blocking(move || integrations::install_ai_integration(&client_id, &mcp_url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn uninstall_ai_integration(
+    state: tauri::State<'_, AppState>,
+    client_id: String,
+) -> Result<integrations::AiIntegrationStatus, String> {
+    let mcp_url = resolved_mcp_url(&state);
+    tokio::task::spawn_blocking(move || integrations::uninstall_ai_integration(&client_id, &mcp_url))
+        .await
+        .map_err(|e| e.to_string())?
 }

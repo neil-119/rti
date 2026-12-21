@@ -7,8 +7,20 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
+    <!-- Dark Boot View -->
+    <main class="boot-shell" id="boot-container">
+      <div class="boot-card">
+        <div class="boot-brand">
+          <span class="brand-dot"></span>
+          <span class="eyebrow">RTI RUNNER</span>
+        </div>
+        <div class="spinner" aria-hidden="true"></div>
+        <p class="boot-label">Starting runner...</p>
+      </div>
+    </main>
+
     <!-- Login View -->
-    <main class="login-shell" id="login-container" style="display: none;">
+    <main class="login-shell hidden" id="login-container">
       <div class="login-card">
         <div class="login-mark">
           <span class="brand-dot"></span>
@@ -22,7 +34,7 @@
     </main>
 
     <!-- Runner Dashboard -->
-    <main class="dashboard-shell" id="runner-container" style="display: none;">
+    <main class="dashboard-shell hidden" id="runner-container">
       <aside class="sidebar">
         <div class="brand">
           <span class="brand-dot"></span>
@@ -37,6 +49,10 @@
           <button type="button" class="tab active" data-target="tab-status">
             <span class="tab-icon">◉</span>
             <span class="tab-label">Status</span>
+          </button>
+          <button type="button" class="tab" data-target="tab-integrations">
+            <span class="tab-icon">✦</span>
+            <span class="tab-label">AI Integrations</span>
           </button>
           <button type="button" class="tab" data-target="tab-assets">
             <span class="tab-icon">▤</span>
@@ -111,6 +127,22 @@
           </div>
 
           <pre id="detail" class="status-detail"></pre>
+
+          <!-- First-Run Recommended Stack Quick-Install -->
+          <div id="status-quickstart-card" class="quickstart-card hidden">
+            <div class="quickstart-body">
+              <div class="recommended-kicker-row">
+                <span class="model-badge recommended">★ First-Time Setup</span>
+              </div>
+              <h3>Get Started in One Click</h3>
+              <p>
+                One-click install the recommended models for your system. RTI will automatically figure out the best quantizations for your GPU.
+              </p>
+            </div>
+            <button type="button" id="btn-status-oneclick-install" class="submit quickstart-btn">
+              ★ One-Click Install Recommended Models
+            </button>
+          </div>
 
           <!-- Host System Hardware Details -->
           <div class="panel-box">
@@ -202,7 +234,7 @@
                 </div>
                 <h3>Core RTI Studio Stack</h3>
                 <p class="recommended-sub">
-                  Our default, production-tested trio calibrated for <strong id="auto-gpu-label">your GPU</strong>.
+                  Our default, production-tested 4-model stack calibrated for <strong id="auto-gpu-label">your GPU</strong>.
                 </p>
               </div>
               <div class="recommended-actions">
@@ -223,6 +255,15 @@
                 </div>
                 <strong>Lakonik pi-H3 (DWD)</strong>
                 <span class="pillar-note">2-Step &amp; 4-Step INT8-ConvRot</span>
+              </div>
+
+              <div class="pillar-chip" data-pillar="sensenova">
+                <div class="pillar-top">
+                  <span class="pillar-role">Image Gen &amp; Editing</span>
+                  <span id="pillar-status-sensenova" class="pillar-status">Checking...</span>
+                </div>
+                <strong>SenseNova-U1.6 8B MoT</strong>
+                <span class="pillar-note">4K Text-to-Image &amp; Multi-Ref Editing</span>
               </div>
 
               <div class="pillar-chip" data-pillar="ace-music">
@@ -257,6 +298,30 @@
 
           <!-- Models List Grid -->
           <div id="models-list" class="models-grid"></div>
+        </div>
+
+        <!-- AI Integrations Tab -->
+        <div id="tab-integrations" class="tab-content card">
+          <div class="section-head">
+            <div>
+              <h2>AI Client Integrations</h2>
+              <p class="intro">Install the RTI MCP server directly into your favorite AI chat and coding agents.</p>
+            </div>
+            <button type="button" id="refresh-integrations-btn" class="btn-secondary btn-sm">Refresh</button>
+          </div>
+
+          <div class="integrations-endpoint-bar">
+            <div class="integrations-endpoint-meta">
+              <span class="badge-label">MCP Endpoint</span>
+              <span id="integrations-mcp-url" class="mono">https://mcp.rti.ai/mcp</span>
+            </div>
+            <button type="button" id="copy-mcp-url-btn" class="btn-secondary btn-sm">Copy URL</button>
+          </div>
+          <p class="integrations-hint">
+            Uses Streamable HTTP + OAuth 2.1. Existing servers and settings in each client config file are preserved when installing or removing RTI.
+          </p>
+
+          <div id="integrations-list" class="integrations-grid"></div>
         </div>
 
         <!-- Assets Tab -->

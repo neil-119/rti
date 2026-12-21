@@ -4,6 +4,9 @@ use thiserror::Error;
 use url::Url;
 
 pub const CLOUDFLARE_STUN_URL: &str = "stun:stun.cloudflare.com:3478";
+pub const DEFAULT_BACKEND_URL: &str = "https://mcp.rti.ai";
+pub const DEFAULT_FIREBASE_PROJECT_ID: &str = "rti-ai-studio";
+pub const DEFAULT_FIREBASE_AUTH_DOMAIN: &str = "rti-ai-studio.firebaseapp.com";
 
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -23,6 +26,14 @@ pub enum ConfigError {
     Missing(&'static str),
     #[error("invalid {field}: {reason}")]
     Invalid { field: &'static str, reason: String },
+}
+
+fn env_or_default(key: &'static str, default: &str) -> String {
+    env::var(key)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default.to_owned())
 }
 
 fn required(key: &'static str) -> Result<String, ConfigError> {
@@ -118,7 +129,7 @@ pub fn validate_secure_base_url(raw: &str, field: &'static str) -> Result<Url, C
 
 impl RunnerConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let backend_raw = required("RTI_BACKEND_URL")?;
+        let backend_raw = env_or_default("RTI_BACKEND_URL", DEFAULT_BACKEND_URL);
         let backend_url = validate_secure_base_url(&backend_raw, "RTI_BACKEND_URL")?;
 
         let stun_url = env::var("RTI_STUN_URL").unwrap_or_else(|_| CLOUDFLARE_STUN_URL.into());
@@ -143,9 +154,9 @@ impl RunnerConfig {
             backend_url,
             tenant_id: bounded_identifier("RTI_TENANT_ID").ok(),
             runner_id: bounded_identifier("RTI_RUNNER_ID").ok(),
-            firebase_project_id: required("RTI_FIREBASE_PROJECT_ID")?,
-            firebase_auth_domain: required("RTI_FIREBASE_AUTH_DOMAIN")?,
-            firebase_api_key: required("RTI_FIREBASE_API_KEY")?,
+            firebase_project_id: env_or_default("RTI_FIREBASE_PROJECT_ID", DEFAULT_FIREBASE_PROJECT_ID),
+            firebase_auth_domain: env_or_default("RTI_FIREBASE_AUTH_DOMAIN", DEFAULT_FIREBASE_AUTH_DOMAIN),
+            firebase_api_key: env_or_default("RTI_FIREBASE_API_KEY", ""),
             poll_timeout_ms,
             stun_url,
         })
@@ -187,5 +198,17 @@ mod tests {
         assert!(validate_secure_base_url("https://user:pass@api.example.com", "RTI_BACKEND_URL").is_err());
         assert!(validate_secure_base_url("https://api.example.com#section", "RTI_BACKEND_URL").is_err());
         assert!(validate_secure_base_url("https://api.example.com?query=1", "RTI_BACKEND_URL").is_err());
+    }
+
+    #[test]
+    fn test_default_cloud_config_is_valid() {
+        let url = validate_secure_base_url(DEFAULT_BACKEND_URL, "RTI_BACKEND_URL").unwrap();
+        assert_eq!(url.as_str(), "https://mcp.rti.ai/");
+        assert!(!DEFAULT_FIREBASE_PROJECT_ID.is_empty());
+        assert!(DEFAULT_FIREBASE_AUTH_DOMAIN.ends_with(".firebaseapp.com"));
+        assert_eq!(
+            env_or_default("RTI_NONEXISTENT_TEST_VAR_9F3A", DEFAULT_BACKEND_URL),
+            DEFAULT_BACKEND_URL
+        );
     }
 }

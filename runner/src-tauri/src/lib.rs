@@ -5,6 +5,7 @@ pub mod enclave;
 pub mod gateway;
 pub mod hardware;
 pub mod inference;
+pub mod integrations;
 pub mod model;
 pub mod model_store;
 pub mod runner_setup;
@@ -51,6 +52,16 @@ pub fn run() {
                 );
             } else {
                 append_log(Some(&app_handle), "Runner application initialized.");
+                // Guarantee the window appears even if frontend JS fails to invoke show_main_window.
+                let fallback_handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                    if let Some(window) = fallback_handle.get_webview_window("main") {
+                        if !window.is_visible().unwrap_or(true) {
+                            let _ = window.show();
+                        }
+                    }
+                });
             }
 
             let state_ref = app.state::<AppState>();
@@ -167,6 +178,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::show_main_window,
             commands::status,
             commands::login_via_browser,
             commands::logout,
@@ -187,7 +199,10 @@ pub fn run() {
             commands::get_auto_download_plan,
             commands::install_model_family,
             commands::get_auto_unload_models,
-            commands::set_auto_unload_models
+            commands::set_auto_unload_models,
+            commands::get_ai_integrations,
+            commands::install_ai_integration,
+            commands::uninstall_ai_integration
         ])
         .run(tauri::generate_context!())
         .expect("RTI runner failed to start");

@@ -99,34 +99,70 @@ function showToast(message, type = "info", title = null) {
   }, 5000);
 }
 
+let mainWindowRevealed = false;
+
+function revealMainWindowOnce() {
+  if (mainWindowRevealed) return;
+  mainWindowRevealed = true;
+  if (!invoke) return;
+  // Wait for two animation frames so the dark background is painted before showing.
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      invoke("show_main_window").catch(() => {});
+    });
+  });
+}
+
+function setBootHidden() {
+  document.getElementById("boot-container")?.classList.add("hidden");
+}
+
+function showView(viewId, displayValue) {
+  setBootHidden();
+  const loginEl = document.getElementById("login-container");
+  const runnerEl = document.getElementById("runner-container");
+  if (viewId === "login-container") {
+    runnerEl?.classList.add("hidden");
+    if (runnerEl) runnerEl.style.display = "none";
+    loginEl?.classList.remove("hidden");
+    if (loginEl) loginEl.style.display = displayValue || "grid";
+  } else {
+    loginEl?.classList.add("hidden");
+    if (loginEl) loginEl.style.display = "none";
+    runnerEl?.classList.remove("hidden");
+    if (runnerEl) runnerEl.style.display = displayValue || "flex";
+  }
+}
+
 async function refresh() {
   const detail = document.getElementById("detail");
   if (!invoke) {
+    showView("runner-container", "flex");
     if (detail) detail.textContent = "Open this UI through Tauri for live runner status.";
+    revealMainWindowOnce();
     return;
   }
   try {
     const value = await invoke("status");
     
     if (value.configuration_required) {
-      document.getElementById("runner-container").style.display = "none";
-      document.getElementById("login-container").style.display = "grid";
+      showView("login-container", "grid");
       document.getElementById("login-btn").style.display = "none";
       const errEl = document.getElementById("login-error");
       errEl.style.display = "block";
       errEl.style.color = "var(--text-muted)";
       errEl.textContent = "Configuration required: " + (value.detail ?? "Missing runner.toml");
+      revealMainWindowOnce();
       return;
     }
 
     if (!value.authenticated) {
-      document.getElementById("login-container").style.display = "grid";
-      document.getElementById("runner-container").style.display = "none";
+      showView("login-container", "grid");
+      revealMainWindowOnce();
       return;
     }
 
-    document.getElementById("login-container").style.display = "none";
-    document.getElementById("runner-container").style.display = "flex";
+    showView("runner-container", "flex");
     
     document.getElementById("state").textContent = "online";
     document.getElementById("tenant").textContent = value.tenant_id ?? "-";
@@ -140,12 +176,19 @@ async function refresh() {
         nameInput.value = value.runner_name;
       }
     }
-    
-    await refreshWorkingDir();
-    await refreshAssets();
-    await refreshAutoUnload();
+
+    revealMainWindowOnce();
+
+    // Load secondary panels concurrently without blocking initial reveal.
+    Promise.allSettled([
+      refreshWorkingDir(),
+      refreshAssets(),
+      refreshAutoUnload(),
+    ]);
   } catch (error) {
+    showView("runner-container", "flex");
     if (detail) detail.textContent = "status error: " + String(error);
+    revealMainWindowOnce();
   }
 }
 
@@ -544,7 +587,7 @@ let activeModalityFilter = "recommended";
 const MODEL_CATEGORY_META = {
   recommended: {
     title: "Recommended Standard",
-    subtitle: "Our default, production-tested RTI trio: pi-H3 (Video), ACE Music V1 Flash (Music), and Ming 3.0 TTS (Voice).",
+    subtitle: "Our default, production-tested 4-model stack: pi-H3 (Video), SenseNova-U1.6 (Image Gen & Editing), ACE Music V1 Flash (Music), and Ming 3.0 TTS (Voice).",
     showHero: true,
   },
   video: {
@@ -683,8 +726,39 @@ function updateRecommendedPillarStatus(models) {
   const pi4 = models.find(m => m.id === "minimax-h3-pi-4step-dwd");
   const pi2 = models.find(m => m.id === "minimax-h3-pi-2step-dwd");
   setStatus("pillar-status-pih3", pi4?.quants.every(q => q.is_downloaded) ? pi4 : (pi2 || pi4));
+  const sensenova = models.find(m => m.id === "sensenova-u1.6-8b-mot");
+  const snEl = document.getElementById("pillar-status-sensenova");
+  if (snEl && sensenova) {
+    const primaryDone = sensenova.quants.some(
+      q => q.is_downloaded && !q.quant_id.includes("lora")
+    );
+    const anyDone = sensenova.quants.some(q => q.is_downloaded);
+    if (primaryDone) {
+      snEl.textContent = "✓ Ready";
+      snEl.className = "pillar-status ready";
+    } else if (anyDone) {
+      snEl.textContent = "Partial";
+      snEl.className = "pillar-status partial";
+    } else {
+      snEl.textContent = "Not Installed";
+      snEl.className = "pillar-status";
+    }
+  }
   setStatus("pillar-status-acemusic", models.find(m => m.id === "ace-music-v1-flash"));
   setStatus("pillar-status-mingtts", models.find(m => m.id === "ming-3.0-tts-0.5b"));
+}
+
+function updateStatusQuickstartVisibility(models) {
+  const card = document.getElementById("status-quickstart-card");
+  if (!card) return;
+  const anyInstalled = (models || []).some(m =>
+    (m.quants || []).some(q => q.is_downloaded)
+  );
+  if (anyInstalled) {
+    card.classList.add("hidden");
+  } else {
+    card.classList.remove("hidden");
+  }
 }
 
 function renderModelCatalog(catalog) {
@@ -697,6 +771,7 @@ function renderModelCatalog(catalog) {
   }
 
   updateRecommendedPillarStatus(catalog.models || []);
+  updateStatusQuickstartVisibility(catalog.models || []);
   updateSidebarModelCounts(catalog.models || []);
 
   const meta = MODEL_CATEGORY_META[activeModalityFilter] || MODEL_CATEGORY_META.all;
@@ -993,7 +1068,8 @@ async function installModelFamily(family, buttonEl) {
   }
 }
 
-async function applyAutoMode(strategy) {
+async function applyAutoMode(strategy, options = {}) {
+  const autoDownload = Boolean(options && options.autoDownload);
   const resultBox = document.getElementById("auto-mode-result-box");
   const badge = document.getElementById("current-auto-mode-badge");
   if (!resultBox) return;
@@ -1017,7 +1093,7 @@ async function applyAutoMode(strategy) {
     }
 
     if (badge) {
-      badge.textContent = `Active Profile: ${strategy === "quality" ? "Quality" : "Parallelism"}`;
+      badge.textContent = `Active Profile: ${strategy === "quality" ? "Quality" : "Recommended"}`;
       badge.style.background = strategy === "quality" ? "rgba(245, 158, 11, 0.2)" : "rgba(56, 189, 248, 0.2)";
       badge.style.color = strategy === "quality" ? "#fbbf24" : "#38bdf8";
       badge.style.borderColor = strategy === "quality" ? "rgba(245, 158, 11, 0.4)" : "rgba(56, 189, 248, 0.4)";
@@ -1034,7 +1110,7 @@ async function applyAutoMode(strategy) {
             <p style="margin: 4px 0 0 0; font-size: 0.8rem; color: #94a3b8; line-height: 1.45;">${rec.description}</p>
           </div>
           <span style="font-size: 0.78rem; color: #38bdf8; font-weight: 700; background: rgba(56, 189, 248, 0.12); padding: 4px 10px; border-radius: 6px; border: 1px solid rgba(56, 189, 248, 0.3);">
-            VRAM Allocation: ${rec.total_vram_required_gb} GB
+            Peak VRAM: ${rec.total_vram_required_gb} GB
           </span>
         </div>
 
@@ -1079,25 +1155,34 @@ async function applyAutoMode(strategy) {
 
     if (!allReady) {
       const bundleBtn = document.getElementById("btn-download-auto-bundle");
-      if (bundleBtn) {
-        bundleBtn.onclick = async () => {
+      const startBundleDownload = async () => {
+        if (bundleBtn) {
           bundleBtn.disabled = true;
           bundleBtn.innerHTML = `<div class="spinner" style="display:inline-block;width:12px;height:12px;margin-right:6px;"></div> Downloading bundle...`;
-          showToast(`Starting sequential download of ${missingModels.length} models...`, "info", "Bundle Download Started");
+        }
+        showToast(`Starting sequential download of ${missingModels.length} models...`, "info", "Bundle Download Started");
 
-          for (let i = 0; i < missingModels.length; i++) {
-            const m = missingModels[i];
-            bundleBtn.innerHTML = `<div class="spinner" style="display:inline-block;width:12px;height:12px;margin-right:6px;"></div> Downloading ${i + 1}/${missingModels.length}: ${m.model_name}...`;
-            try {
-              await invoke("download_model", { modelId: m.model_id, quantId: m.quant_id });
-              showToast(`Downloaded ${m.model_name} (${m.filename})`, "success");
-            } catch (err) {
-              showToast(`Failed downloading ${m.model_name}: ${err}`, "error");
-            }
+        for (let i = 0; i < missingModels.length; i++) {
+          const m = missingModels[i];
+          if (bundleBtn) {
+            bundleBtn.innerHTML = `<div class="spinner" style="display:inline-block;width:12px;height:12px;margin-right:6px;"></div> Downloading ${i + 1}/${missingModels.length}: ${escapeHtml(m.model_name)}...`;
           }
-          await refreshModels();
-          await applyAutoMode(strategy);
-        };
+          try {
+            await invoke("download_model", { modelId: m.model_id, quantId: m.quant_id });
+            showToast(`Downloaded ${m.model_name} (${m.filename})`, "success");
+          } catch (err) {
+            showToast(`Failed downloading ${m.model_name}: ${err}`, "error");
+          }
+        }
+        await refreshModels();
+        await applyAutoMode(strategy);
+      };
+
+      if (bundleBtn) {
+        bundleBtn.onclick = startBundleDownload;
+      }
+      if (autoDownload) {
+        await startBundleDownload();
       }
     }
   } catch (err) {
@@ -1105,11 +1190,174 @@ async function applyAutoMode(strategy) {
   }
 }
 
+// --- AI Client Integrations ---
+let lastMcpUrl = "https://mcp.rti.ai/mcp";
+
+async function refreshIntegrations() {
+  const list = document.getElementById("integrations-list");
+  if (!invoke || !list) return;
+  try {
+    const data = await invoke("get_ai_integrations");
+    renderIntegrations(data);
+  } catch (err) {
+    list.innerHTML = `<div class="assets-empty"><p>Failed to inspect AI integrations: ${escapeHtml(String(err))}</p></div>`;
+  }
+}
+
+function renderIntegrations(data) {
+  const urlEl = document.getElementById("integrations-mcp-url");
+  const list = document.getElementById("integrations-list");
+  if (!list || !data) return;
+  lastMcpUrl = data.mcp_url || lastMcpUrl;
+  if (urlEl) urlEl.textContent = lastMcpUrl;
+
+  list.innerHTML = "";
+  for (const client of data.clients || []) {
+    const card = document.createElement("div");
+    card.className = "integration-card" + (client.installed ? " is-installed" : "");
+
+    const head = document.createElement("div");
+    head.className = "integration-head";
+    const title = document.createElement("h3");
+    title.textContent = client.name;
+    head.appendChild(title);
+
+    const badges = document.createElement("div");
+    badges.className = "integration-badges";
+    if (client.installed) {
+      const b = document.createElement("span");
+      b.className = "integration-status installed";
+      b.textContent = "✓ Installed";
+      badges.appendChild(b);
+    } else if (client.detected) {
+      const b = document.createElement("span");
+      b.className = "integration-status detected";
+      b.textContent = "Detected";
+      badges.appendChild(b);
+    } else {
+      const b = document.createElement("span");
+      b.className = "integration-status";
+      b.textContent = "Not Found";
+      badges.appendChild(b);
+    }
+    head.appendChild(badges);
+    card.appendChild(head);
+
+    const tagline = document.createElement("p");
+    tagline.className = "integration-tagline";
+    tagline.textContent = client.tagline;
+    card.appendChild(tagline);
+
+    const pathEl = document.createElement("div");
+    pathEl.className = "integration-path mono";
+    pathEl.textContent = client.config_path;
+    pathEl.title = "Config file path";
+    card.appendChild(pathEl);
+
+    if (client.note) {
+      const noteEl = document.createElement("p");
+      noteEl.className = "integration-note";
+      noteEl.textContent = client.note;
+      card.appendChild(noteEl);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "integration-actions";
+
+    const installBtn = document.createElement("button");
+    installBtn.type = "button";
+    installBtn.className = client.installed ? "btn-secondary btn-sm" : "submit btn-sm";
+    const urlMismatch = client.installed && client.configured_url && client.configured_url !== lastMcpUrl;
+    installBtn.textContent = client.installed ? (urlMismatch ? "Update Endpoint" : "Reinstall") : "Install RTI MCP";
+    installBtn.addEventListener("click", () => installIntegration(client.id, client.name, installBtn));
+    actions.appendChild(installBtn);
+
+    if (client.installed) {
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "btn-secondary btn-sm";
+      removeBtn.textContent = "Remove";
+      removeBtn.addEventListener("click", () => uninstallIntegration(client.id, client.name, removeBtn));
+      actions.appendChild(removeBtn);
+    }
+
+    const copySnippetBtn = document.createElement("button");
+    copySnippetBtn.type = "button";
+    copySnippetBtn.className = "link-btn";
+    copySnippetBtn.textContent = "Copy Config";
+    copySnippetBtn.addEventListener("click", () => {
+      navigator.clipboard?.writeText(client.manual_snippet);
+      showToast(`Copied ${client.name} ${client.config_format.toUpperCase()} snippet`, "info");
+    });
+    actions.appendChild(copySnippetBtn);
+
+    if (client.cli_hint) {
+      const copyCliBtn = document.createElement("button");
+      copyCliBtn.type = "button";
+      copyCliBtn.className = "link-btn";
+      copyCliBtn.textContent = "Copy CLI";
+      copyCliBtn.addEventListener("click", () => {
+        navigator.clipboard?.writeText(client.cli_hint);
+        showToast(`Copied CLI command for ${client.name}`, "info");
+      });
+      actions.appendChild(copyCliBtn);
+    }
+
+    card.appendChild(actions);
+    list.appendChild(card);
+  }
+}
+
+async function installIntegration(clientId, clientName, btn) {
+  if (!invoke) return;
+  if (btn) btn.disabled = true;
+  try {
+    await invoke("install_ai_integration", { clientId });
+    showToast(`Added RTI MCP to ${clientName}.`, "success", "Integration Installed");
+    await refreshIntegrations();
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    showToast(String(err), "error", `Failed to configure ${clientName}`);
+  }
+}
+
+async function uninstallIntegration(clientId, clientName, btn) {
+  if (!invoke) return;
+  if (btn) btn.disabled = true;
+  try {
+    await invoke("uninstall_ai_integration", { clientId });
+    showToast(`Removed RTI MCP from ${clientName}.`, "info", "Integration Removed");
+    await refreshIntegrations();
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    showToast(String(err), "error", `Failed to remove ${clientName}`);
+  }
+}
+
+document.getElementById("copy-mcp-url-btn")?.addEventListener("click", () => {
+  navigator.clipboard?.writeText(lastMcpUrl);
+  showToast(`Copied "${lastMcpUrl}" to clipboard`, "info");
+});
+
+document.getElementById("refresh-integrations-btn")?.addEventListener("click", () => {
+  refreshIntegrations();
+});
+
+// Status first-run quickstart CTA -> switch to Recommended tab & start auto-calibrated downloads
+document.getElementById("btn-status-oneclick-install")?.addEventListener("click", () => {
+  const navBtn = document.querySelector('.tab[data-target="tab-models"][data-model-category="recommended"]');
+  navBtn?.click();
+  applyAutoMode("parallelism", { autoDownload: true });
+});
+
 // Pillar chip shortcuts -> jump directly to that model category in sidebar
 document.querySelectorAll(".pillar-chip").forEach(chip => {
   chip.addEventListener("click", () => {
     const pillar = chip.getAttribute("data-pillar");
-    const targetCategory = pillar === "pi-h3" ? "video" : pillar === "ace-music" ? "audio" : "tts";
+    const targetCategory =
+      pillar === "pi-h3" ? "video" :
+      pillar === "sensenova" ? "image" :
+      pillar === "ace-music" ? "audio" : "tts";
     const navBtn = document.querySelector(`.tab[data-model-category="${targetCategory}"]`);
     navBtn?.click();
   });
@@ -1138,6 +1386,8 @@ document.querySelectorAll(".tab").forEach(tab => {
     if (content) content.classList.add("active");
     if (targetId === "tab-logs") {
       refreshLogs();
+    } else if (targetId === "tab-integrations") {
+      refreshIntegrations();
     } else if (targetId === "tab-assets") {
       refreshAssets();
     } else if (targetId === "tab-status") {
@@ -1154,14 +1404,18 @@ document.querySelectorAll(".tab").forEach(tab => {
   });
 });
 
-window.addEventListener("load", () => {
+// Script sits at end of <body>, so DOM is ready immediately.
+(function bootstrapRunnerUi() {
+  // Show the dark boot spinner promptly if status IPC takes longer than 350ms.
+  setTimeout(revealMainWindowOnce, 350);
   refresh();
   refreshHardware();
   refreshModels();
   refreshLogs();
+  refreshIntegrations();
   setInterval(refreshLogs, 1500);
   setInterval(refresh, 3000);
-});
+})();
 
 const listen = window.__TAURI__?.core?.listen || window.__TAURI__?.event?.listen || window.__TAURI__?.listen;
 if (listen) {

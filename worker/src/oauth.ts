@@ -457,7 +457,6 @@ export async function handleOAuthAuthorizeGet(url: URL, store: RtiStore, baseUrl
     </div>
 
     <div id="signin-section" style="display:none;">
-      <button id="google-btn" type="button" class="btn btn-ghost">Continue with Google</button>
       <form id="signin-form">
         <label for="oa-email">Email</label>
         <input id="oa-email" type="email" required autocomplete="email" placeholder="you@domain.com" />
@@ -502,7 +501,6 @@ export async function handleOAuthAuthorizeGet(url: URL, store: RtiStore, baseUrl
     const termsCheck = document.getElementById('oa-terms-check');
     const approveBtn = document.getElementById('approve-btn');
     const switchBtn = document.getElementById('switch-btn');
-    const googleBtn = document.getElementById('google-btn');
     const signinForm = document.getElementById('signin-form');
     const statusEl = document.getElementById('oa-status');
 
@@ -561,16 +559,6 @@ export async function handleOAuthAuthorizeGet(url: URL, store: RtiStore, baseUrl
       fbCtx = { auth, authMod };
       authMod.onAuthStateChanged(auth, refreshUserPanel);
     }
-
-    googleBtn.addEventListener('click', async () => {
-      try {
-        if (!fbCtx) await initFirebase();
-        const provider = new fbCtx.authMod.GoogleAuthProvider();
-        await fbCtx.authMod.signInWithPopup(fbCtx.auth, provider);
-      } catch (err) {
-        showStatus('err', err.message || 'Google sign-in failed.');
-      }
-    });
 
     signinForm.addEventListener('submit', async (e) => {
       e.preventDefault();

@@ -1,6 +1,15 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+
 use super::datachannel::*;
+
+const MAX_BACKOFF_SECS: u64 = 60;
+const UNSUPPORTED_BACKOFF_SECS: u64 = 300;
+const HEALTHY_CONNECTION_SECS: u64 = 10;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SignalMessage {
@@ -13,6 +22,81 @@ pub struct SignalMessage {
     pub from_peer: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignalingMode {
+    Hub,
+    LegacyTicket,
+    Unsupported,
+}
+
+struct ConnectedFlagGuard {
+    flag: Option<Arc<AtomicBool>>,
+}
+
+impl ConnectedFlagGuard {
+    fn set(flag: Option<Arc<AtomicBool>>) -> Self {
+        if let Some(ref f) = flag {
+            f.store(true, Ordering::Release);
+        }
+        Self { flag }
+    }
+}
+
+impl Drop for ConnectedFlagGuard {
+    fn drop(&mut self) {
+        if let Some(ref f) = self.flag {
+            f.store(false, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn build_hub_ws_url(backend_url: &url::Url, runner_id: &str) -> Result<url::Url, String> {
+    let mut ws_url = backend_url.clone();
+    let scheme = match ws_url.scheme() {
+        "https" | "wss" => "wss",
+        _ => "ws",
+    };
+    ws_url
+        .set_scheme(scheme)
+        .map_err(|_| "Failed to set WebSocket scheme on backend URL".to_string())?;
+    {
+        let mut segments = ws_url
+            .path_segments_mut()
+            .map_err(|_| "Backend URL cannot be a base URL".to_string())?;
+        segments.pop_if_empty();
+        segments.push("runners");
+        segments.push(runner_id);
+        segments.push("ws");
+    }
+    ws_url.set_query(None);
+    ws_url.set_fragment(None);
+    Ok(ws_url)
+}
+
+pub(crate) fn build_legacy_ws_url(backend_url: &url::Url, ticket: &str) -> Result<url::Url, String> {
+    let mut ws_url = backend_url.clone();
+    let scheme = match ws_url.scheme() {
+        "https" | "wss" => "wss",
+        _ => "ws",
+    };
+    ws_url
+        .set_scheme(scheme)
+        .map_err(|_| "Failed to set WebSocket scheme on backend URL".to_string())?;
+    ws_url.set_path("/api/v1/signal/ws");
+    ws_url.set_query(None);
+    ws_url.query_pairs_mut().append_pair("ticket", ticket);
+    ws_url.set_fragment(None);
+    Ok(ws_url)
+}
+
+pub(crate) fn next_backoff_secs(current_secs: u64, cap_secs: u64) -> u64 {
+    current_secs.saturating_mul(2).clamp(2, cap_secs)
+}
+
+fn is_endpoint_unavailable(status: u16) -> bool {
+    matches!(status, 404 | 405 | 501 | 503)
+}
+
 pub async fn start_signaling_loop(
     app: Option<crate::LogAppHandle>,
     backend_url: url::Url,
@@ -22,26 +106,69 @@ pub async fn start_signaling_loop(
     owner_uid: String,
     cancel: crate::control::CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    start_signaling_loop_with_wakeup(
+        app,
+        backend_url,
+        token_provider,
+        tenant_id,
+        runner_id,
+        owner_uid,
+        cancel,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_signaling_loop_with_wakeup(
+    app: Option<crate::LogAppHandle>,
+    backend_url: url::Url,
+    token_provider: Arc<dyn crate::auth::TokenProvider>,
+    tenant_id: String,
+    runner_id: String,
+    owner_uid: String,
+    cancel: crate::control::CancellationToken,
+    job_wakeup: Option<Arc<Notify>>,
+    ws_connected: Option<Arc<AtomicBool>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::HashMap;
+    use bytes::Bytes;
+    use futures_util::{SinkExt, StreamExt};
     use tokio::sync::{mpsc, Mutex};
-    use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
-    use futures_util::{StreamExt, SinkExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+    use tokio_tungstenite::tungstenite::protocol::Message;
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    use tokio_tungstenite::connect_async;
+    use webrtc::data_channel::data_channel_message::DataChannelMessage;
+    use webrtc::data_channel::RTCDataChannel;
+    use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
     use webrtc::peer_connection::RTCPeerConnection;
-    use webrtc::data_channel::RTCDataChannel;
-    use webrtc::data_channel::data_channel_message::DataChannelMessage;
-    use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
-    use bytes::Bytes;
 
     let client = reqwest::Client::builder()
         .use_rustls_tls()
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(Duration::from_secs(15))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
+    let mut mode = SignalingMode::Hub;
+    let mut backoff_secs: u64 = 2;
+
     while !cancel.cancelled() {
+        if mode == SignalingMode::Unsupported {
+            tokio::select! {
+                _ = cancel.wait_for_cancellation() => break,
+                _ = tokio::time::sleep(Duration::from_secs(UNSUPPORTED_BACKOFF_SECS)) => {}
+            }
+            mode = SignalingMode::Hub;
+            backoff_secs = 2;
+            continue;
+        }
+
         let token_res = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            Duration::from_secs(10),
             token_provider.fresh_token(),
         )
         .await;
@@ -52,155 +179,344 @@ pub async fn start_signaling_loop(
                 crate::append_log(
                     app.as_ref(),
                     &format!(
-                        "[Signaling] Failed to acquire auth token for ticket: {}. Retrying in 2s...",
-                        e
+                        "[Signaling] Failed to acquire auth token: {}. Retrying in {}s...",
+                        e, backoff_secs
                     ),
                 );
                 tokio::select! {
                     _ = cancel.wait_for_cancellation() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                 }
+                backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
                 continue;
             }
             Err(_) => {
-                crate::append_log(
-                    app.as_ref(),
-                    "[Signaling] Token acquisition timed out after 10s. Retrying in 2s...",
-                );
-                tokio::select! {
-                    _ = cancel.wait_for_cancellation() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
-                }
-                continue;
-            }
-        };
-
-        let ticket_url = format!(
-            "{}/api/v1/signal/ticket",
-            backend_url.as_str().trim_end_matches('/')
-        );
-        let ticket_req = client
-            .post(&ticket_url)
-            .header("Authorization", format!("Bearer {}", token))
-            .header("x-rti-tenant-id", &tenant_id)
-            .json(&serde_json::json!({ "runner_id": runner_id }))
-            .send();
-
-        let ticket_resp = match tokio::time::timeout(std::time::Duration::from_secs(10), ticket_req).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
                 crate::append_log(
                     app.as_ref(),
                     &format!(
-                        "[Signaling] Failed to request signal ticket: {}. Retrying in 2s...",
-                        e
+                        "[Signaling] Token acquisition timed out after 10s. Retrying in {}s...",
+                        backoff_secs
                     ),
                 );
                 tokio::select! {
                     _ = cancel.wait_for_cancellation() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                 }
-                continue;
-            }
-            Err(_) => {
-                crate::append_log(
-                    app.as_ref(),
-                    "[Signaling] Signal ticket request timed out after 10s. Retrying in 2s...",
-                );
-                tokio::select! {
-                    _ = cancel.wait_for_cancellation() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
-                }
+                backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
                 continue;
             }
         };
 
-        if !ticket_resp.status().is_success() {
-            let status = ticket_resp.status();
-            crate::append_log(
-                app.as_ref(),
-                &format!(
-                    "[Signaling] Signal ticket request failed: {}. Retrying in 2s...",
-                    status
-                ),
-            );
-            tokio::select! {
-                _ = cancel.wait_for_cancellation() => break,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
-            }
-            continue;
-        }
+        let ws_stream = match mode {
+            SignalingMode::Hub => {
+                let ws_url = match build_hub_ws_url(&backend_url, &runner_id) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] Invalid runner hub WebSocket URL: {}. Retrying in {}s...",
+                                e, backoff_secs
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.wait_for_cancellation() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                        continue;
+                    }
+                };
 
-        #[derive(Deserialize)]
-        struct TicketResp {
-            ticket: String,
-        }
-        let ticket_body: TicketResp = match ticket_resp.json().await {
-            Ok(b) => b,
-            Err(e) => {
+                let mut req = match ws_url.as_str().into_client_request() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] Failed to build runner hub WS request: {}. Retrying in {}s...",
+                                e, backoff_secs
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.wait_for_cancellation() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                        continue;
+                    }
+                };
+
+                let auth_header = match HeaderValue::from_str(&format!("Bearer {}", token)) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] Invalid Authorization header value. Retrying in {}s...",
+                                backoff_secs
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.wait_for_cancellation() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                        continue;
+                    }
+                };
+                let tenant_header = match HeaderValue::from_str(&tenant_id) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] Invalid x-rti-tenant-id header value. Retrying in {}s...",
+                                backoff_secs
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.wait_for_cancellation() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                        continue;
+                    }
+                };
+
+                req.headers_mut().insert("Authorization", auth_header);
+                req.headers_mut().insert("x-rti-tenant-id", tenant_header);
+
                 crate::append_log(
                     app.as_ref(),
-                    &format!("[Signaling] Failed to parse ticket response: {}", e),
+                    &format!(
+                        "[Signaling] Connecting to runner hub WebSocket: {}://{}{}",
+                        ws_url.scheme(),
+                        ws_url.host_str().unwrap_or(""),
+                        ws_url.path()
+                    ),
                 );
-                tokio::select! {
-                    _ = cancel.wait_for_cancellation() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+
+                match tokio::time::timeout(Duration::from_secs(10), connect_async(req)).await {
+                    Ok(Ok((s, _))) => {
+                        crate::append_log(app.as_ref(), "[Signaling] WebSocket connected successfully");
+                        s
+                    }
+                    Ok(Err(WsError::Http(resp))) if is_endpoint_unavailable(resp.status().as_u16()) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] Runner hub WebSocket unavailable (HTTP {}), falling back to legacy signal ticket endpoint...",
+                                resp.status().as_u16()
+                            ),
+                        );
+                        mode = SignalingMode::LegacyTicket;
+                        continue;
+                    }
+                    Ok(Err(e)) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] Runner hub WebSocket connect failed: {}. Retrying in {}s...",
+                                e, backoff_secs
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.wait_for_cancellation() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                        continue;
+                    }
+                    Err(_) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] Runner hub WebSocket connect timed out after 10s. Retrying in {}s...",
+                                backoff_secs
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.wait_for_cancellation() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                        continue;
+                    }
                 }
-                continue;
             }
-        };
+            SignalingMode::LegacyTicket => {
+                let ticket_url = format!(
+                    "{}/api/v1/signal/ticket",
+                    backend_url.as_str().trim_end_matches('/')
+                );
+                let ticket_req = client
+                    .post(&ticket_url)
+                    .header("Authorization", format!("Bearer {}", token))
+                    .header("x-rti-tenant-id", &tenant_id)
+                    .json(&serde_json::json!({ "runner_id": runner_id }))
+                    .send();
 
-        let mut ws_url = backend_url.clone();
-        let scheme = match ws_url.scheme() {
-            "https" => "wss",
-            _ => "ws",
-        };
-        let _ = ws_url.set_scheme(scheme);
-        ws_url.set_path("/api/v1/signal/ws");
-        ws_url.set_query(Some(&format!("ticket={}", ticket_body.ticket)));
-        let url_str = ws_url.to_string();
+                let ticket_resp = match tokio::time::timeout(Duration::from_secs(10), ticket_req).await {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] Failed to request signal ticket: {}. Retrying in {}s...",
+                                e, backoff_secs
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.wait_for_cancellation() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                        continue;
+                    }
+                    Err(_) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] Signal ticket request timed out after 10s. Retrying in {}s...",
+                                backoff_secs
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.wait_for_cancellation() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                        continue;
+                    }
+                };
 
-        crate::append_log(
-            app.as_ref(),
-            &format!(
-                "[Signaling] Connecting to signaling server: {}://{}{}?ticket=[REDACTED]",
-                ws_url.scheme(),
-                ws_url.host_str().unwrap_or(""),
-                ws_url.path()
-            ),
-        );
-        let ws_stream = match tokio::time::timeout(std::time::Duration::from_secs(10), connect_async(&url_str)).await {
-            Ok(Ok((s, _))) => {
-                crate::append_log(app.as_ref(), "[Signaling] WebSocket connected successfully");
-                s
-            }
-            Ok(Err(e)) => {
+                if !ticket_resp.status().is_success() {
+                    let status = ticket_resp.status();
+                    if is_endpoint_unavailable(status.as_u16()) {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] Legacy signal ticket endpoint unavailable ({}); using HTTP polling only. Rechecking in {}s...",
+                                status, UNSUPPORTED_BACKOFF_SECS
+                            ),
+                        );
+                        mode = SignalingMode::Unsupported;
+                        continue;
+                    }
+                    crate::append_log(
+                        app.as_ref(),
+                        &format!(
+                            "[Signaling] Signal ticket request failed: {}. Retrying in {}s...",
+                            status, backoff_secs
+                        ),
+                    );
+                    tokio::select! {
+                        _ = cancel.wait_for_cancellation() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    }
+                    backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                    continue;
+                }
+
+                #[derive(Deserialize)]
+                struct TicketResp {
+                    ticket: String,
+                }
+                let ticket_body: TicketResp = match ticket_resp.json().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] Failed to parse ticket response: {}. Retrying in {}s...",
+                                e, backoff_secs
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.wait_for_cancellation() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                        continue;
+                    }
+                };
+
+                let ws_url = match build_legacy_ws_url(&backend_url, &ticket_body.ticket) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] Invalid legacy WebSocket URL: {}. Retrying in {}s...",
+                                e, backoff_secs
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.wait_for_cancellation() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                        continue;
+                    }
+                };
+
                 crate::append_log(
                     app.as_ref(),
-                    &format!("[Signaling] WebSocket connect failed: {}. Retrying in 2s...", e),
+                    &format!(
+                        "[Signaling] Connecting to signaling server: {}://{}{}?ticket=[REDACTED]",
+                        ws_url.scheme(),
+                        ws_url.host_str().unwrap_or(""),
+                        ws_url.path()
+                    ),
                 );
-                tokio::select! {
-                    _ = cancel.wait_for_cancellation() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                match tokio::time::timeout(Duration::from_secs(10), connect_async(ws_url.as_str())).await {
+                    Ok(Ok((s, _))) => {
+                        crate::append_log(app.as_ref(), "[Signaling] WebSocket connected successfully");
+                        s
+                    }
+                    Ok(Err(e)) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] WebSocket connect failed: {}. Retrying in {}s...",
+                                e, backoff_secs
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.wait_for_cancellation() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                        continue;
+                    }
+                    Err(_) => {
+                        crate::append_log(
+                            app.as_ref(),
+                            &format!(
+                                "[Signaling] WebSocket connect timed out after 10s. Retrying in {}s...",
+                                backoff_secs
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.wait_for_cancellation() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+                        continue;
+                    }
                 }
-                continue;
             }
-            Err(_) => {
-                crate::append_log(
-                    app.as_ref(),
-                    "[Signaling] WebSocket connect timed out after 10s. Retrying in 2s...",
-                );
-                tokio::select! {
-                    _ = cancel.wait_for_cancellation() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
-                }
-                continue;
-            }
+            SignalingMode::Unsupported => unreachable!(),
         };
+
+        let connected_at = std::time::Instant::now();
+        let _connected_guard = ConnectedFlagGuard::set(ws_connected.clone());
 
         let (mut ws_write, mut ws_read) = ws_stream.split();
         let (tx, mut rx) = mpsc::channel::<Message>(32);
-        let peers: Arc<Mutex<HashMap<String, Arc<RTCPeerConnection>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let peers: Arc<Mutex<HashMap<String, Arc<RTCPeerConnection>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         #[cfg(feature = "desktop")]
         let assets_dir = app
             .as_ref()
@@ -235,7 +551,40 @@ pub async fn start_signaling_loop(
                     };
                     match msg {
                         Ok(Message::Text(text)) => {
-                            if let Ok(signal) = serde_json::from_str::<SignalMessage>(&text) {
+                            let text_str = text.as_str();
+                            if text_str == "pong" {
+                                continue;
+                            }
+
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(text_str) {
+                                match value.get("type").and_then(|t| t.as_str()) {
+                                    Some("job_available") => {
+                                        let take_id = value
+                                            .get("take_id")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        crate::append_log(
+                                            app.as_ref(),
+                                            &format!(
+                                                "[Signaling] Received job_available wakeup from hub (take_id={})",
+                                                take_id
+                                            ),
+                                        );
+                                        if let Some(ref notify) = job_wakeup {
+                                            notify.notify_one();
+                                        }
+                                        continue;
+                                    }
+                                    Some("runner_deleted") => {
+                                        crate::append_log(app.as_ref(), "[Signaling] Runner was deleted from the control plane. Cancelling loops...");
+                                        cancel.cancel();
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            if let Ok(signal) = serde_json::from_str::<SignalMessage>(text_str) {
                                 crate::append_log(app.as_ref(), &format!("[Signaling] Received WS message: type={}", signal.msg_type));
                                 // Handle server control message directly without requiring from_peer
                                 if signal.msg_type == "runner_deleted" {
@@ -311,7 +660,7 @@ pub async fn start_signaling_loop(
                                     let active_channels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                                     transport.connection.on_data_channel(Box::new(move |d: Arc<RTCDataChannel>| {
                                         let app = app_clone.clone();
-                                        let current_count = active_channels.load(std::sync::atomic::Ordering::SeqCst);
+                                        let current_count = active_channels.load(Ordering::SeqCst);
                                         if current_count >= MAX_CHANNELS_PER_PEER {
                                             crate::append_log(
                                                 app.as_ref(),
@@ -326,11 +675,11 @@ pub async fn start_signaling_loop(
                                             });
                                         }
 
-                                        active_channels.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        active_channels.fetch_add(1, Ordering::SeqCst);
                                         let active_channels_ref = active_channels.clone();
                                         let handler = Arc::new(tokio::sync::Mutex::new(DataChannelHandler::new(assets_dir_clone.clone())));
                                         let cancel = cancel_stream.clone();
-                                        let channel_closed = Arc::new(tokio::sync::Notify::new());
+                                        let channel_closed = Arc::new(Notify::new());
 
                                         // Spawn periodic idle-upload cleanup watcher tied to channel lifecycle using weak ownership
                                         let weak_handler = Arc::downgrade(&handler);
@@ -338,7 +687,7 @@ pub async fn start_signaling_loop(
                                         let watcher_closed = channel_closed.clone();
                                         let watcher_app = app.clone();
                                         tokio::spawn(async move {
-                                            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                                            let mut interval = tokio::time::interval(Duration::from_secs(1));
                                             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                                             loop {
                                                 tokio::select! {
@@ -361,7 +710,7 @@ pub async fn start_signaling_loop(
                                         crate::append_log(app.as_ref(), "[WebRTC] Remote peer opened DataChannel");
 
                                         // Attach on_close and on_error callbacks to clean up active upload and decrement channel counter
-                                        let channel_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                        let channel_released = Arc::new(AtomicBool::new(false));
 
                                         let handler_close = handler.clone();
                                         let channels_close = active_channels_ref.clone();
@@ -373,8 +722,8 @@ pub async fn start_signaling_loop(
                                             let notify = closed_notify.clone();
                                             let released = released_close.clone();
                                             Box::pin(async move {
-                                                if !released.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                                                    counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                                if !released.swap(true, Ordering::SeqCst) {
+                                                    counter.fetch_sub(1, Ordering::SeqCst);
                                                     notify.notify_waiters();
                                                 }
                                                 let mut guard = handler.lock().await;
@@ -392,8 +741,8 @@ pub async fn start_signaling_loop(
                                             let notify = err_notify.clone();
                                             let released = released_err.clone();
                                             Box::pin(async move {
-                                                if !released.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                                                    counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                                if !released.swap(true, Ordering::SeqCst) {
+                                                    counter.fetch_sub(1, Ordering::SeqCst);
                                                     notify.notify_waiters();
                                                 }
                                                 let mut guard = handler.lock().await;
@@ -446,8 +795,8 @@ pub async fn start_signaling_loop(
                                                                             let mut buf = vec![0u8; 64 * 1024];
                                                                             let mut send_failed = false;
                                                                             let stream_start = std::time::Instant::now();
-                                                                            let total_stream_timeout = std::time::Duration::from_secs(120);
-                                                                            let max_drain_timeout = std::time::Duration::from_secs(5);
+                                                                            let total_stream_timeout = Duration::from_secs(120);
+                                                                            let max_drain_timeout = Duration::from_secs(5);
 
                                                                             loop {
                                                                                 if cancel.cancelled() {
@@ -478,7 +827,7 @@ pub async fn start_signaling_loop(
                                                                                         drain_ok = false;
                                                                                         break;
                                                                                     }
-                                                                                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                                                                                    tokio::time::sleep(Duration::from_millis(5)).await;
                                                                                 }
                                                                                 if !drain_ok {
                                                                                     send_failed = true;
@@ -489,7 +838,7 @@ pub async fn start_signaling_loop(
                                                                                     Ok(0) => break,
                                                                                     Ok(n) => {
                                                                                         let chunk = Bytes::copy_from_slice(&buf[..n]);
-                                                                                        match tokio::time::timeout(std::time::Duration::from_secs(5), d2.send(&chunk)).await {
+                                                                                        match tokio::time::timeout(Duration::from_secs(5), d2.send(&chunk)).await {
                                                                                             Ok(Ok(_)) => {},
                                                                                             _ => {
                                                                                                 send_failed = true;
@@ -577,6 +926,7 @@ pub async fn start_signaling_loop(
         }
 
         write_task.abort();
+        drop(_connected_guard);
 
         // Clean up all active connections on disconnect or cancellation
         {
@@ -588,12 +938,159 @@ pub async fn start_signaling_loop(
         }
 
         if !cancel.cancelled() {
+            if connected_at.elapsed() >= Duration::from_secs(HEALTHY_CONNECTION_SECS) {
+                backoff_secs = 2;
+            } else {
+                backoff_secs = next_backoff_secs(backoff_secs, MAX_BACKOFF_SECS);
+            }
             tokio::select! {
                 _ = cancel.wait_for_cancellation() => break,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
             }
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use futures_util::SinkExt;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::tungstenite::Message;
+
+    struct StaticTokenProvider(String);
+
+    #[async_trait]
+    impl crate::auth::TokenProvider for StaticTokenProvider {
+        async fn fresh_token(&self) -> Result<String, crate::auth::AuthError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn test_build_hub_ws_url() {
+        let https_url = url::Url::parse("https://mcp.rti.ai/").unwrap();
+        assert_eq!(
+            build_hub_ws_url(&https_url, "runner-1").unwrap().as_str(),
+            "wss://mcp.rti.ai/runners/runner-1/ws"
+        );
+
+        let http_url = url::Url::parse("http://localhost:8081/prefix?ignored=1#frag").unwrap();
+        assert_eq!(
+            build_hub_ws_url(&http_url, "id with/slash").unwrap().as_str(),
+            "ws://localhost:8081/prefix/runners/id%20with%2Fslash/ws"
+        );
+    }
+
+    #[test]
+    fn test_next_backoff_secs_caps_at_limit() {
+        assert_eq!(next_backoff_secs(2, 60), 4);
+        assert_eq!(next_backoff_secs(4, 60), 8);
+        assert_eq!(next_backoff_secs(32, 60), 60);
+        assert_eq!(next_backoff_secs(60, 60), 60);
+    }
+
+    #[tokio::test]
+    async fn test_hub_ws_connects_with_headers_and_notifies_job_wakeup() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let captured_path = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_auth = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_tenant = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let connected_notify = Arc::new(Notify::new());
+
+        let path_srv = captured_path.clone();
+        let auth_srv = captured_auth.clone();
+        let tenant_srv = captured_tenant.clone();
+        let conn_srv = connected_notify.clone();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let callback = |req: &Request, response: Response| {
+                if let Ok(mut p) = path_srv.try_lock() {
+                    *p = req.uri().path().to_string();
+                }
+                if let Ok(mut a) = auth_srv.try_lock() {
+                    *a = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                }
+                if let Ok(mut t) = tenant_srv.try_lock() {
+                    *t = req
+                        .headers()
+                        .get("x-rti-tenant-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                }
+                Ok(response)
+            };
+            let mut ws = tokio_tungstenite::accept_hdr_async(stream, callback)
+                .await
+                .unwrap();
+            conn_srv.notify_one();
+            ws.send(Message::Text("pong".into())).await.unwrap();
+            ws.send(Message::Text(
+                r#"{"type":"job_available","take_id":"t-1","ts":1}"#.into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let backend_url = url::Url::parse(&format!("http://{}", addr)).unwrap();
+        let token_provider: Arc<dyn crate::auth::TokenProvider> =
+            Arc::new(StaticTokenProvider("tok-123".to_string()));
+        let cancel = crate::control::CancellationToken::default();
+        let wakeup = Arc::new(Notify::new());
+        let ws_connected = Arc::new(AtomicBool::new(false));
+
+        let cancel_loop = cancel.clone();
+        let wakeup_loop = wakeup.clone();
+        let flag_loop = ws_connected.clone();
+        let loop_handle = tokio::spawn(async move {
+            let _ = start_signaling_loop_with_wakeup(
+                None,
+                backend_url,
+                token_provider,
+                "tenant-abc".to_string(),
+                "r-1".to_string(),
+                "owner-1".to_string(),
+                cancel_loop,
+                Some(wakeup_loop),
+                Some(flag_loop),
+            )
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), connected_notify.notified())
+            .await
+            .expect("server should accept WS connection");
+
+        tokio::time::timeout(Duration::from_secs(3), wakeup.notified())
+            .await
+            .expect("job_available message should notify wakeup");
+
+        assert!(ws_connected.load(Ordering::Acquire));
+        assert_eq!(*captured_path.lock().await, "/runners/r-1/ws");
+        assert_eq!(*captured_auth.lock().await, "Bearer tok-123");
+        assert_eq!(*captured_tenant.lock().await, "tenant-abc");
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(3), loop_handle)
+            .await
+            .expect("signaling loop should exit on cancel")
+            .unwrap();
+        assert!(!ws_connected.load(Ordering::Acquire));
+
+        let _ = server.await;
+    }
 }

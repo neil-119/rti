@@ -209,7 +209,8 @@ fn redact_url_query_key(input: &str) -> String {
 
 pub struct FirebaseTokenProvider {
     configured: bool,
-    api_key: String,
+    backend_url: url::Url,
+    api_key: Arc<RwLock<String>>,
     token_url: Option<String>,
     http_client: reqwest::Client,
     state: Arc<RwLock<AuthState>>,
@@ -285,14 +286,61 @@ impl FirebaseTokenProvider {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             configured: !config.firebase_project_id.is_empty()
-                && !config.firebase_auth_domain.is_empty()
-                && !config.firebase_api_key.is_empty(),
-            api_key: config.firebase_api_key.clone(),
+                && !config.firebase_auth_domain.is_empty(),
+            backend_url: config.backend_url.clone(),
+            api_key: Arc::new(RwLock::new(config.firebase_api_key.clone())),
             token_url,
             http_client,
             state: Arc::new(RwLock::new(state)),
             store,
         }
+    }
+
+    async fn resolve_api_key(&self) -> Result<String, AuthError> {
+        {
+            let existing = self.api_key.read().await;
+            if !existing.is_empty() {
+                return Ok(existing.clone());
+            }
+        }
+
+        let auth_config_url = format!(
+            "{}/api/auth-config",
+            self.backend_url.as_str().trim_end_matches('/')
+        );
+        let resp = self
+            .http_client
+            .get(&auth_config_url)
+            .send()
+            .await
+            .map_err(|e| AuthError::Failed(format!("Failed to load Firebase auth config from {}: {}", auth_config_url, e)))?;
+        if !resp.status().is_success() {
+            return Err(AuthError::Failed(format!(
+                "Failed to load Firebase auth config from {}: HTTP {}",
+                auth_config_url,
+                resp.status()
+            )));
+        }
+
+        let data: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| AuthError::Failed(format!("Invalid Firebase auth config response: {}", e)))?;
+        let configured = data.get("configured").and_then(|v| v.as_bool()).unwrap_or(false);
+        let api_key = data
+            .get("firebase")
+            .and_then(|fb| fb.get("apiKey"))
+            .and_then(|k| k.as_str())
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned);
+
+        if !configured {
+            return Err(AuthError::NotConfigured);
+        }
+        let key = api_key.ok_or(AuthError::NotConfigured)?;
+        *self.api_key.write().await = key.clone();
+        Ok(key)
     }
 
     pub async fn expected_uid(&self) -> Option<String> {
@@ -309,9 +357,10 @@ impl FirebaseTokenProvider {
         }
         let epoch = self.state.read().await.generation;
 
+        let api_key = self.resolve_api_key().await?;
         let url = format!(
             "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={}",
-            self.api_key
+            api_key
         );
         let payload = serde_json::json!({
             "email": email,
@@ -391,12 +440,13 @@ impl FirebaseTokenProvider {
             return Err(AuthError::NotConfigured);
         }
 
-        let url = self.token_url.clone().unwrap_or_else(|| {
-            format!(
-                "https://securetoken.googleapis.com/v1/token?key={}",
-                self.api_key
-            )
-        });
+        let url = match &self.token_url {
+            Some(u) => u.clone(),
+            None => {
+                let api_key = self.resolve_api_key().await?;
+                format!("https://securetoken.googleapis.com/v1/token?key={}", api_key)
+            }
+        };
         let form_params = [
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
@@ -587,12 +637,13 @@ impl TokenProvider for FirebaseTokenProvider {
             AuthError::Failed("Stored credential missing bound user UID; reauthentication required".to_string())
         })?;
         
-        let url = self.token_url.clone().unwrap_or_else(|| {
-            format!(
-                "https://securetoken.googleapis.com/v1/token?key={}",
-                self.api_key
-            )
-        });
+        let url = match &self.token_url {
+            Some(u) => u.clone(),
+            None => {
+                let api_key = self.resolve_api_key().await?;
+                format!("https://securetoken.googleapis.com/v1/token?key={}", api_key)
+            }
+        };
         let form_params = [
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
@@ -1365,5 +1416,32 @@ mod tests {
         assert_eq!(store.load_credential().unwrap(), None);
         store.clear_credential().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_api_key_discovers_from_auth_config_and_caches() {
+        let mock_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/auth-config"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "provider": "firebase",
+                "configured": true,
+                "firebase": {
+                    "projectId": "rti-ai-studio",
+                    "authDomain": "rti-ai-studio.firebaseapp.com",
+                    "apiKey": "discovered-test-key"
+                }
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let mut config = test_config();
+        config.backend_url = Url::parse(&mock_server.uri()).unwrap();
+        config.firebase_api_key = String::new();
+        let provider = FirebaseTokenProvider::new_isolated(&config);
+
+        assert_eq!(provider.resolve_api_key().await.unwrap(), "discovered-test-key");
+        assert_eq!(provider.resolve_api_key().await.unwrap(), "discovered-test-key");
     }
 }
