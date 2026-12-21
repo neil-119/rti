@@ -1,5 +1,8 @@
+import { sha256Base64Url, sha256Hex, timingSafeEqualStr } from '@rti/core';
 import { CURRENT_TERMS_VERSION, TERMS_TEXT, TERMS_TITLE } from './terms.ts';
 import type { OAuthClientRecord, OAuthTokenRecord, RtiStore, WorkerAuthContext } from './types.ts';
+
+export { sha256Base64Url, sha256Hex, timingSafeEqualStr };
 
 const ACCESS_TOKEN_TTL_SEC = 3600;
 const REFRESH_TOKEN_TTL_SEC = 30 * 24 * 3600;
@@ -75,10 +78,6 @@ function safeJsonScript(value: unknown): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
-function toHex(bytes: Uint8Array): string {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
 function toBase64Url(bytes: Uint8Array): string {
   let bin = '';
   for (let i = 0; i < bytes.length; i++) {
@@ -98,29 +97,6 @@ function fromBase64Url(input: string): Uint8Array | null {
   } catch {
     return null;
   }
-}
-
-export async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
-  return toHex(new Uint8Array(digest));
-}
-
-export async function sha256Base64Url(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
-  return toBase64Url(new Uint8Array(digest));
-}
-
-export async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
-  const enc = new TextEncoder();
-  const [haBuf, hbBuf] = await Promise.all([
-    crypto.subtle.digest('SHA-256', enc.encode(a)),
-    crypto.subtle.digest('SHA-256', enc.encode(b))
-  ]);
-  const ab = new Uint8Array(haBuf);
-  const bb = new Uint8Array(hbBuf);
-  let diff = 0;
-  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
-  return diff === 0;
 }
 
 async function deriveCodeAesKey(code: string, usages: Array<'encrypt' | 'decrypt'>): Promise<CryptoKey> {

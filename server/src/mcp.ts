@@ -1,3 +1,4 @@
+import { createMcpJsonRpcHandler } from '@rti/core';
 import {
   AuthContext,
   MCP_PROTOCOL_VERSION,
@@ -977,142 +978,68 @@ export async function executeMcpTool(
   return handler({ db, baseUrl, auth, tenantId: auth.tenantId }, args);
 }
 
+const dispatchMcpJsonRpc = createMcpJsonRpcHandler<{
+  db: RtiDatabase;
+  baseUrl: string;
+  auth: AuthContext;
+}>({
+  serverName: 'rti-mcp-server',
+  serverVersion: '1.0.0',
+  tools: MCP_TOOLS,
+  resources: MCP_RESOURCES,
+  executeTool: (ctx, toolName, toolArgs) =>
+    executeMcpTool(ctx.db, ctx.baseUrl, toolName, toolArgs, ctx.auth),
+  readResource: (ctx, uriRaw) => {
+    const uri = uriRaw.trim();
+    if (!uri) {
+      throw new Error('params.uri is required for resources/read');
+    }
+    if (uri === 'rti://runners') {
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: JSON.stringify(ctx.db.listRunners(ctx.auth.tenantId), null, 2)
+      };
+    }
+    if (uri === 'rti://takes') {
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: JSON.stringify(ctx.db.listTakes(ctx.auth.tenantId), null, 2)
+      };
+    }
+    if (uri === 'rti://catalog') {
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: JSON.stringify(
+          { policy: 'ONLY .safetensors model weights are permitted.', models: SAFETENSORS_MODEL_CATALOG },
+          null,
+          2
+        )
+      };
+    }
+    if (uri.startsWith('rti://takes/')) {
+      const takeId = uri.slice('rti://takes/'.length);
+      const take = ctx.db.getTake(takeId, ctx.auth.tenantId);
+      if (!take) {
+        throw new Error(`Take not found: ${takeId}`);
+      }
+      return {
+        uri,
+        mimeType: 'application/json',
+        text: JSON.stringify(take, null, 2)
+      };
+    }
+    throw new Error(`Unknown resource URI: ${uri}`);
+  }
+});
+
 export async function handleMcpJsonRpc(
   db: RtiDatabase,
   baseUrl: string,
   rpcRequest: Record<string, unknown>,
   auth: AuthContext = { uid: 'local-user', tenantId: 'default-tenant', isTestAuth: true }
 ): Promise<Record<string, unknown>> {
-  const id = rpcRequest.id ?? null;
-  const method = String(rpcRequest.method || '');
-  const params = (rpcRequest.params as Record<string, unknown>) || {};
-
-  try {
-    if (method === 'initialize') {
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          protocolVersion: MCP_PROTOCOL_VERSION,
-          capabilities: {
-            tools: { listChanged: false },
-            resources: { listChanged: false, subscribe: false }
-          },
-          serverInfo: {
-            name: 'rti-mcp-server',
-            version: '1.0.0'
-          }
-        }
-      };
-    }
-
-    if (method === 'notifications/initialized' || method === 'ping') {
-      return { jsonrpc: '2.0', id, result: {} };
-    }
-
-    if (method === 'tools/list') {
-      return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
-    }
-
-    if (method === 'tools/call') {
-      const toolName = String(params.name || '');
-      const toolArgs = (params.arguments as Record<string, unknown>) || {};
-      const output = await executeMcpTool(db, baseUrl, toolName, toolArgs, auth);
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
-          structuredContent: output,
-          isError: false
-        }
-      };
-    }
-
-    if (method === 'resources/list') {
-      return { jsonrpc: '2.0', id, result: { resources: MCP_RESOURCES } };
-    }
-
-    if (method === 'resources/read') {
-      const uri = String(params.uri || '').trim();
-      if (!uri) {
-        throw new Error('params.uri is required for resources/read');
-      }
-
-      if (uri === 'rti://runners') {
-        const runners = db.listRunners(auth.tenantId);
-        return {
-          jsonrpc: '2.0',
-          id,
-          result: {
-            contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(runners, null, 2) }]
-          }
-        };
-      }
-
-      if (uri === 'rti://takes') {
-        const takes = db.listTakes(auth.tenantId);
-        return {
-          jsonrpc: '2.0',
-          id,
-          result: {
-            contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(takes, null, 2) }]
-          }
-        };
-      }
-
-      if (uri === 'rti://catalog') {
-        return {
-          jsonrpc: '2.0',
-          id,
-          result: {
-            contents: [
-              {
-                uri,
-                mimeType: 'application/json',
-                text: JSON.stringify(
-                  { policy: 'ONLY .safetensors model weights are permitted.', models: SAFETENSORS_MODEL_CATALOG },
-                  null,
-                  2
-                )
-              }
-            ]
-          }
-        };
-      }
-
-      if (uri.startsWith('rti://takes/')) {
-        const takeId = uri.slice('rti://takes/'.length);
-        const take = db.getTake(takeId, auth.tenantId);
-        if (!take) {
-          throw new Error(`Take not found: ${takeId}`);
-        }
-        return {
-          jsonrpc: '2.0',
-          id,
-          result: {
-            contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(take, null, 2) }]
-          }
-        };
-      }
-
-      throw new Error(`Unknown resource URI: ${uri}`);
-    }
-
-    return {
-      jsonrpc: '2.0',
-      id,
-      error: {
-        code: -32601,
-        message: `Method not found: ${method}`
-      }
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      jsonrpc: '2.0',
-      id,
-      result: mcpToolError(message)
-    };
-  }
+  return dispatchMcpJsonRpc({ db, baseUrl, auth }, rpcRequest);
 }

@@ -14,7 +14,9 @@
     "test": "node --experimental-strip-types --test src/worker.test.ts"
   },
   "dependencies": {
-    "@rti/protocol": "file:../packages/protocol"
+    "@rti/core": "file:../packages/core",
+    "@rti/protocol": "file:../packages/protocol",
+    "hono": "^4.7.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250214.0",

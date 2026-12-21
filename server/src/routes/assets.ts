@@ -1,13 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import express, { Express, Request, Response } from 'express';
+import { Readable } from 'node:stream';
+import { contentTypeForAsset, parseByteRange, safeDecodeSegment } from '@rti/core';
 import { validateAssetFilename, validateSafetensorsWeightPath } from '@rti/protocol';
+import type { Context, Hono } from 'hono';
 import { requireAuth } from '../auth.js';
 import type { RtiDatabase } from '../db.js';
 import { getStitchedOutputDir, resolveAssetPath } from '../stitcher.js';
 import { getBaseUrl } from './http.js';
 
 const ALLOWED_MODEL_FILE_EXTS = new Set(['.safetensors', '.json', '.model', '.txt']);
+const MAX_UPLOAD_BYTES = 250 * 1024 * 1024;
 
 function resolveLocalModelsRoot(): string | null {
   const candidates = [
@@ -24,163 +27,155 @@ function resolveLocalModelsRoot(): string | null {
   return null;
 }
 
-function serveFileWithRange(req: Request, res: Response, filePath: string): void {
+function serveFileWithRange(c: Context, filePath: string): Response {
   const stat = fs.statSync(filePath);
-  const ext = path.extname(filePath).toLowerCase();
-  const mimeMap: Record<string, string> = {
-    '.mp4': 'video/mp4',
-    '.webm': 'video/webm',
-    '.wav': 'audio/wav',
-    '.mp3': 'audio/mpeg',
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.json': 'application/json',
-    '.txt': 'text/plain; charset=utf-8'
-  };
-  const contentType = mimeMap[ext] || 'application/octet-stream';
-  const range = req.headers.range;
-
-  const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+  const contentType = contentTypeForAsset(filePath);
+  const range = c.req.header('range');
+  const wantsDownload = c.req.query('download') === '1' || c.req.query('download') === 'true';
   const downloadName = path.basename(filePath).replace(/["\\\r\n]/g, '_');
-  const commonHeaders: Record<string, string | number> = {
+
+  const headers = new Headers({
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
     'Access-Control-Allow-Headers': 'Range, Content-Type, Accept, X-Requested-With, Authorization',
     'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length, Content-Disposition',
     'Access-Control-Allow-Private-Network': 'true',
     'Accept-Ranges': 'bytes',
-    'Content-Type': contentType,
-    ...(wantsDownload ? { 'Content-Disposition': `attachment; filename="${downloadName}"` } : {})
-  };
-
-  if (range && range.startsWith('bytes=')) {
-    const rangeSpec = range.slice('bytes='.length).trim();
-    const parts = rangeSpec.split('-');
-    let start: number;
-    let end: number;
-
-    if (parts[0] === '') {
-      const suffixLen = parseInt(parts[1], 10);
-      if (isNaN(suffixLen) || suffixLen <= 0) {
-        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, ...commonHeaders });
-        res.end();
-        return;
-      }
-      start = Math.max(0, stat.size - suffixLen);
-      end = stat.size - 1;
-    } else {
-      start = parseInt(parts[0], 10);
-      end = parts[1] && parts[1].trim() !== '' ? parseInt(parts[1], 10) : stat.size - 1;
-    }
-
-    if (isNaN(start) || isNaN(end) || start > end || start >= stat.size) {
-      res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, ...commonHeaders });
-      res.end();
-      return;
-    }
-
-    end = Math.min(end, stat.size - 1);
-    const chunkSize = end - start + 1;
-
-    res.writeHead(206, {
-      ...commonHeaders,
-      'Content-Range': `bytes ${start}-${end}/${stat.size}`,
-      'Content-Length': chunkSize
-    });
-
-    if (req.method === 'HEAD') {
-      res.end();
-    } else {
-      fs.createReadStream(filePath, { start, end }).pipe(res);
-    }
-  } else {
-    res.writeHead(200, {
-      ...commonHeaders,
-      'Content-Length': stat.size
-    });
-    if (req.method === 'HEAD') {
-      res.end();
-    } else {
-      fs.createReadStream(filePath).pipe(res);
-    }
+    'Content-Type': contentType
+  });
+  if (wantsDownload) {
+    headers.set('Content-Disposition', `attachment; filename="${downloadName}"`);
   }
+
+  const parsedRange = parseByteRange(range, stat.size);
+  if (parsedRange === 'unsatisfiable') {
+    headers.set('Content-Range', `bytes */${stat.size}`);
+    return new Response(null, { status: 416, headers });
+  }
+
+  if (parsedRange) {
+    headers.set('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${stat.size}`);
+    headers.set('Content-Length', String(parsedRange.length));
+    if (c.req.method === 'HEAD') {
+      return new Response(null, { status: 206, headers });
+    }
+    const nodeStream = fs.createReadStream(filePath, { start: parsedRange.start, end: parsedRange.end });
+    return new Response(Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>, {
+      status: 206,
+      headers
+    });
+  }
+
+  headers.set('Content-Length', String(stat.size));
+  if (c.req.method === 'HEAD') {
+    return new Response(null, { status: 200, headers });
+  }
+  const nodeStream = fs.createReadStream(filePath);
+  return new Response(Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>, {
+    status: 200,
+    headers
+  });
 }
 
-export function registerAssetRoutes(app: Express, db: RtiDatabase): void {
-  const handleAssetUpload = async (req: Request, res: Response) => {
-    const auth = await requireAuth(req, res, db);
-    if (!auth) return;
+export function registerAssetRoutes(app: Hono, db: RtiDatabase): void {
+  const handleAssetUpload = async (c: Context) => {
+    const auth = await requireAuth(c, db);
+    if (auth instanceof Response) return auth;
 
-    const runnerParam = req.params.id;
+    const runnerParam = c.req.param('id');
     if (runnerParam && runnerParam !== 'local') {
       const runner = db.getRunner(runnerParam, auth.tenantId);
       if (!runner) {
-        res.status(404).json({ error: 'Runner not found' });
-        return;
+        return c.json({ error: 'Runner not found' }, 404);
       }
     }
 
     let safeName = '';
     try {
-      safeName = validateAssetFilename(String(req.params.asset_id || ''));
+      safeName = validateAssetFilename(String(c.req.param('asset_id') || ''));
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
-      return;
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
 
-    const outDir = getStitchedOutputDir();
-    const targetPath = path.join(outDir, safeName);
-    const bodyBuf = Buffer.isBuffer(req.body)
-      ? req.body
-      : typeof req.body === 'string'
-        ? Buffer.from(req.body)
-        : Buffer.alloc(0);
+    const contentLength = Number(c.req.header('content-length') || 0);
+    if (Number.isFinite(contentLength) && contentLength > MAX_UPLOAD_BYTES) {
+      return c.json({ error: `Asset exceeds max size (${MAX_UPLOAD_BYTES} bytes)` }, 413);
+    }
+
+    let bodyBuf: Buffer;
+    if (c.req.raw.body) {
+      const reader = c.req.raw.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_UPLOAD_BYTES) {
+            await reader.cancel().catch(() => {});
+            return c.json({ error: `Asset exceeds max size (${MAX_UPLOAD_BYTES} bytes)` }, 413);
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      bodyBuf = Buffer.concat(chunks, totalBytes);
+    } else {
+      const arrayBuf = await c.req.raw.arrayBuffer();
+      if (arrayBuf.byteLength > MAX_UPLOAD_BYTES) {
+        return c.json({ error: `Asset exceeds max size (${MAX_UPLOAD_BYTES} bytes)` }, 413);
+      }
+      bodyBuf = Buffer.from(arrayBuf);
+    }
+    const targetPath = path.join(getStitchedOutputDir(), safeName);
     fs.writeFileSync(targetPath, bodyBuf);
-    res.status(201).json({
-      asset_id: safeName,
-      size_bytes: bodyBuf.length,
-      url: `${getBaseUrl(req)}/assets/${encodeURIComponent(safeName)}`
-    });
+    return c.json(
+      {
+        asset_id: safeName,
+        size_bytes: bodyBuf.length,
+        url: `${getBaseUrl(c.req.raw)}/assets/${encodeURIComponent(safeName)}`
+      },
+      201
+    );
   };
 
-  app.put('/runners/:id/assets/:asset_id', express.raw({ type: '*/*', limit: '250mb' }), handleAssetUpload);
-  app.put('/assets/:asset_id', express.raw({ type: '*/*', limit: '250mb' }), handleAssetUpload);
+  app.put('/runners/:id/assets/:asset_id', handleAssetUpload);
+  app.put('/assets/:asset_id', handleAssetUpload);
 
-  const handleAssetServe = async (req: Request, res: Response) => {
-    const auth = await requireAuth(req, res, db, { allowQueryToken: true });
-    if (!auth) return;
+  const handleAssetServe = async (c: Context) => {
+    const auth = await requireAuth(c, db, { allowQueryToken: true });
+    if (auth instanceof Response) return auth;
 
-    const rawId = String(req.params.asset_id || '');
+    const rawId = String(c.req.param('asset_id') || '');
     const baseName = path.basename(rawId).trim();
     const owners = db.db
       .prepare(`SELECT DISTINCT tenant_id FROM takes WHERE image = ?`)
       .all(baseName) as Array<{ tenant_id: string }>;
     if (owners.length > 0 && !owners.some((row) => row.tenant_id === auth.tenantId)) {
-      res.status(403).json({ error: `Asset '${baseName}' belongs to another tenant` });
-      return;
+      return c.json({ error: `Asset '${baseName}' belongs to another tenant` }, 403);
     }
 
     const filePath = resolveAssetPath(rawId);
     if (!filePath) {
-      res.status(404).json({ error: `Asset '${rawId}' not found` });
-      return;
+      return c.json({ error: `Asset '${rawId}' not found` }, 404);
     }
-    serveFileWithRange(req, res, filePath);
+    return serveFileWithRange(c, filePath);
   };
 
   app.get('/assets/:asset_id', handleAssetServe);
-  app.head('/assets/:asset_id', handleAssetServe);
+  app.on('HEAD', '/assets/:asset_id', handleAssetServe);
 
-  app.get('/models-cache', async (req, res) => {
-    const auth = await requireAuth(req, res, db);
-    if (!auth) return;
+  app.get('/models-cache', async (c) => {
+    const auth = await requireAuth(c, db);
+    if (auth instanceof Response) return auth;
     const root = resolveLocalModelsRoot();
     if (!root) {
-      res.json({ policy: 'ONLY .safetensors model weights are permitted.', files: [] });
-      return;
+      return c.json({ policy: 'ONLY .safetensors model weights are permitted.', files: [] });
     }
-    const familyFilter = typeof req.query.family === 'string' ? req.query.family.trim() : '';
+    const familyFilter = (c.req.query('family') || '').trim();
     const files: Array<{ rel_path: string; size_bytes: number }> = [];
     const walk = (dir: string, relBase: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -205,49 +200,51 @@ export function registerAssetRoutes(app: Express, db: RtiDatabase): void {
       }
     };
     walk(root, '');
-    res.json({ policy: 'ONLY .safetensors model weights are permitted.', files });
+    return c.json({ policy: 'ONLY .safetensors model weights are permitted.', files });
   });
 
-  const handleModelCacheServe = async (req: Request, res: Response) => {
-    const auth = await requireAuth(req, res, db);
-    if (!auth) return;
+  const handleModelCacheServe = async (c: Context) => {
+    const auth = await requireAuth(c, db);
+    if (auth instanceof Response) return auth;
     const root = resolveLocalModelsRoot();
     if (!root) {
-      res.status(404).json({ error: 'Local model cache directory not configured' });
-      return;
+      return c.json({ error: 'Local model cache directory not configured' }, 404);
     }
-    const relPath = String(req.params[0] || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    const url = new URL(c.req.raw.url);
+    const decodedPath = safeDecodeSegment(url.pathname.replace(/^\/models-cache\/?/, ''));
+    if (decodedPath === null) {
+      return c.json({ error: 'Invalid model cache file path encoding' }, 400);
+    }
+    const relPath = decodedPath.replace(/\\/g, '/').replace(/^\/+/, '');
     if (!relPath || relPath.includes('..') || relPath.includes('.cache')) {
-      res.status(400).json({ error: 'Invalid model cache file path' });
-      return;
+      return c.json({ error: 'Invalid model cache file path' }, 400);
     }
     const ext = path.extname(relPath).toLowerCase();
     if (!ALLOWED_MODEL_FILE_EXTS.has(ext)) {
-      res.status(400).json({
-        error: `Unsupported model cache file extension '${ext}'. Only .safetensors and tokenizer configs are permitted.`
-      });
-      return;
+      return c.json(
+        {
+          error: `Unsupported model cache file extension '${ext}'. Only .safetensors and tokenizer configs are permitted.`
+        },
+        400
+      );
     }
     if (ext === '.safetensors') {
       try {
         validateSafetensorsWeightPath(relPath, 'rel_path');
       } catch (err) {
-        res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
-        return;
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }
     }
     const resolved = path.resolve(root, relPath);
     if (!resolved.startsWith(root + path.sep) && resolved !== root) {
-      res.status(403).json({ error: 'Forbidden model cache path' });
-      return;
+      return c.json({ error: 'Forbidden model cache path' }, 403);
     }
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-      res.status(404).json({ error: `Model cache file not found: ${relPath}` });
-      return;
+      return c.json({ error: `Model cache file not found: ${relPath}` }, 404);
     }
-    serveFileWithRange(req, res, resolved);
+    return serveFileWithRange(c, resolved);
   };
 
   app.get('/models-cache/*', handleModelCacheServe);
-  app.head('/models-cache/*', handleModelCacheServe);
+  app.on('HEAD', '/models-cache/*', handleModelCacheServe);
 }

@@ -1,3 +1,4 @@
+import type { CoreRegisterRunnerInput, CoreRtiStore } from '@rti/core';
 import type { AuthContext } from '@rti/protocol';
 
 export type { AuthContext };
@@ -165,9 +166,10 @@ export interface RunnerAuthCodeRecord {
   created_at: number;
 }
 
-export interface RtiStore {
+export interface RtiStore extends CoreRtiStore {
   listRunners(tenantId: string): Promise<RunnerRecord[]>;
   getRunner(id: string, tenantId: string): Promise<RunnerRecord | null>;
+  registerRunner(input: CoreRegisterRunnerInput): Promise<RunnerRecord>;
   upsertRunner(runner: RunnerRecord): Promise<RunnerRecord>;
   updateRunner(
     id: string,
@@ -189,7 +191,7 @@ export interface RtiStore {
   ): Promise<RunnerRecord | null>;
   createTakeAndJob(take: TakeRecord, job: JobRecord): Promise<void>;
   getTake(id: string, tenantId: string): Promise<TakeRecord | null>;
-  listTakes(tenantId: string, limit?: number): Promise<TakeRecord[]>;
+  listTakes(tenantId: string, limitOrOpts?: number | { status?: string; limit?: number }): Promise<TakeRecord[]>;
   pollJobForRunner(tenantId: string, runnerId: string): Promise<JobRecord | null>;
   fetchRunnerInbox(
     tenantId: string,

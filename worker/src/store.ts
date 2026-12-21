@@ -86,6 +86,31 @@ export class D1RtiStore implements RtiStore {
     return row ? this.mapRunner(row) : null;
   }
 
+  async registerRunner(input: {
+    id?: string;
+    tenant_id: string;
+    uid: string;
+    name: string;
+    capabilities: Record<string, unknown>;
+    inventory: Array<Record<string, unknown>>;
+    auto_unload_models?: boolean;
+  }): Promise<RunnerRecord> {
+    const now = nowSec();
+    return this.upsertRunner({
+      id: input.id || crypto.randomUUID(),
+      tenant_id: input.tenant_id,
+      uid: input.uid,
+      name: input.name,
+      status: 'online',
+      capabilities: input.capabilities,
+      inventory: input.inventory,
+      auto_unload_models: Boolean(input.auto_unload_models),
+      last_seen_at: now,
+      created_at: now,
+      updated_at: now
+    });
+  }
+
   async upsertRunner(runner: RunnerRecord): Promise<RunnerRecord> {
     const existing = await this.db
       .prepare('SELECT tenant_id FROM runners WHERE id = ?')
@@ -257,11 +282,22 @@ export class D1RtiStore implements RtiStore {
     return row ? this.mapTake(row) : null;
   }
 
-  async listTakes(tenantId: string, limit = 50): Promise<TakeRecord[]> {
-    const res = await this.db
-      .prepare('SELECT * FROM takes WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?')
-      .bind(tenantId, Math.min(Math.max(limit, 1), 200))
-      .all<Record<string, unknown>>();
+  async listTakes(
+    tenantId: string,
+    limitOrOpts: number | { status?: string; limit?: number } = 50
+  ): Promise<TakeRecord[]> {
+    const limit = typeof limitOrOpts === 'number' ? limitOrOpts : limitOrOpts.limit ?? 50;
+    const statusFilter = typeof limitOrOpts === 'object' ? limitOrOpts.status : undefined;
+    const bounded = Math.min(Math.max(limit, 1), 200);
+    const res = statusFilter
+      ? await this.db
+          .prepare('SELECT * FROM takes WHERE tenant_id = ? AND status = ? ORDER BY created_at DESC LIMIT ?')
+          .bind(tenantId, statusFilter, bounded)
+          .all<Record<string, unknown>>()
+      : await this.db
+          .prepare('SELECT * FROM takes WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?')
+          .bind(tenantId, bounded)
+          .all<Record<string, unknown>>();
     return (res.results || []).map((r) => this.mapTake(r));
   }
 
@@ -959,6 +995,31 @@ export class MemoryRtiStore implements RtiStore {
     return r && r.tenant_id === tenantId ? { ...r } : null;
   }
 
+  async registerRunner(input: {
+    id?: string;
+    tenant_id: string;
+    uid: string;
+    name: string;
+    capabilities: Record<string, unknown>;
+    inventory: Array<Record<string, unknown>>;
+    auto_unload_models?: boolean;
+  }): Promise<RunnerRecord> {
+    const now = nowSec();
+    return this.upsertRunner({
+      id: input.id || crypto.randomUUID(),
+      tenant_id: input.tenant_id,
+      uid: input.uid,
+      name: input.name,
+      status: 'online',
+      capabilities: input.capabilities,
+      inventory: input.inventory,
+      auto_unload_models: Boolean(input.auto_unload_models),
+      last_seen_at: now,
+      created_at: now,
+      updated_at: now
+    });
+  }
+
   async upsertRunner(runner: RunnerRecord): Promise<RunnerRecord> {
     const existing = this.runners.get(runner.id);
     if (existing && existing.tenant_id !== runner.tenant_id) {
@@ -1023,9 +1084,14 @@ export class MemoryRtiStore implements RtiStore {
     return t && t.tenant_id === tenantId ? { ...t } : null;
   }
 
-  async listTakes(tenantId: string, limit = 50): Promise<TakeRecord[]> {
+  async listTakes(
+    tenantId: string,
+    limitOrOpts: number | { status?: string; limit?: number } = 50
+  ): Promise<TakeRecord[]> {
+    const limit = typeof limitOrOpts === 'number' ? limitOrOpts : limitOrOpts.limit ?? 50;
+    const statusFilter = typeof limitOrOpts === 'object' ? limitOrOpts.status : undefined;
     return [...this.takes.values()]
-      .filter((t) => t.tenant_id === tenantId)
+      .filter((t) => t.tenant_id === tenantId && (!statusFilter || t.status === statusFilter))
       .sort((a, b) => b.created_at - a.created_at)
       .slice(0, limit);
   }

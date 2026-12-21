@@ -1,43 +1,13 @@
 import {
-  MCP_PROTOCOL_VERSION,
-  MCP_TOOLS,
-  type McpToolDefinition,
-  mcpToolError,
-  SAFETENSORS_MODEL_CATALOG,
-  validateSafetensorsModelId,
-  validateSafetensorsPolicy,
-  validateToolArgs
-} from '@rti/protocol';
-import type { AuthContext, JobRecord, ProfileRecord, RtiStore, TakeRecord } from './types.ts';
+  CORE_MCP_TOOLS,
+  createMcpJsonRpcHandler,
+  executeCoreMcpTool
+} from '@rti/core';
+import { MCP_PROTOCOL_VERSION, MCP_TOOLS, SAFETENSORS_MODEL_CATALOG } from '@rti/protocol';
+import type { AuthContext, RtiStore } from './types.ts';
 
 export { MCP_PROTOCOL_VERSION, MCP_TOOLS };
-
-const WORKER_SUPPORTED_TOOL_NAMES = new Set([
-  'rti_list_runners',
-  'rti_get_model_catalog',
-  'rti_generate_take',
-  'rti_generate_image',
-  'rti_edit_image',
-  'rti_generate_music',
-  'rti_upscale_take',
-  'rti_get_job_status',
-  'rti_list_takes',
-  'rti_get_asset',
-  'rti_cancel_job',
-  'rti_upsert_profile',
-  'rti_get_profile',
-  'rti_list_profiles'
-]);
-
-export const WORKER_MCP_TOOLS: McpToolDefinition[] = MCP_TOOLS.filter((t) =>
-  WORKER_SUPPORTED_TOOL_NAMES.has(t.name)
-);
-
-const TOOL_SCHEMA_MAP = new Map<string, McpToolDefinition>(MCP_TOOLS.map((t) => [t.name, t]));
-
-function nowSec(): number {
-  return Math.floor(Date.now() / 1000);
-}
+export const WORKER_MCP_TOOLS = CORE_MCP_TOOLS;
 
 export async function executeMcpTool(
   store: RtiStore,
@@ -46,182 +16,36 @@ export async function executeMcpTool(
   name: string,
   args: Record<string, unknown>
 ): Promise<unknown> {
-  if (!WORKER_SUPPORTED_TOOL_NAMES.has(name)) {
-    const known = TOOL_SCHEMA_MAP.has(name);
-    throw new Error(
-      known
-        ? `Tool '${name}' requires local FFmpeg/HTML control-plane execution and is unavailable on stateless Workers.`
-        : `Unknown MCP tool: ${name}`
-    );
-  }
-
-  const schemaDef = TOOL_SCHEMA_MAP.get(name);
-  if (schemaDef) {
-    const err = validateToolArgs(schemaDef.inputSchema, args);
-    if (err) {
-      throw new Error(err);
-    }
-  }
-
-  switch (name) {
-    case 'rti_list_runners': {
-      const runners = await store.listRunners(auth.tenantId);
-      return { runners, count: runners.length };
-    }
-    case 'rti_get_model_catalog': {
-      return { models: SAFETENSORS_MODEL_CATALOG, policy: 'strictly_safetensors_only' };
-    }
-    case 'rti_generate_take':
-    case 'rti_generate_image':
-    case 'rti_edit_image':
-    case 'rti_generate_music':
-    case 'rti_upscale_take': {
-      const now = nowSec();
-      const takeId = crypto.randomUUID();
-      const jobId = crypto.randomUUID();
-      const modelId =
-        typeof args.model_id === 'string' && args.model_id.trim()
-          ? args.model_id.trim()
-          : name === 'rti_generate_image' || name === 'rti_edit_image'
-            ? 'sensenova-u1.6-int8-convrot.safetensors'
-            : name === 'rti_generate_music'
-              ? 'ace-music-v1-flash.safetensors'
-              : name === 'rti_upscale_take'
-                ? 'seedvr2-3b-int8-convrot.safetensors'
-                : 'minimax-h3-pi-4step-dwd-int8.safetensors';
-
-      validateSafetensorsModelId(modelId);
-      validateSafetensorsPolicy({ ...args, model_id: modelId });
-
-      let sourceAssetId = typeof args.source_asset_id === 'string' ? args.source_asset_id.trim() : '';
-      if (!sourceAssetId && typeof args.source_take_id === 'string' && args.source_take_id.trim()) {
-        const src = await store.getTake(args.source_take_id.trim(), auth.tenantId);
-        if (!src || !src.image) {
-          throw new Error(`Source take '${args.source_take_id}' not found or has no completed asset`);
-        }
-        sourceAssetId = src.image;
-      }
-
-      if (
-        (name === 'rti_edit_image' || name === 'rti_upscale_take') &&
-        !sourceAssetId &&
-        !Array.isArray(args.reference_image_paths)
-      ) {
-        throw new Error(`${name} requires source_take_id or source_asset_id`);
-      }
-
-      const prompt = String(args.prompt || (name === 'rti_upscale_take' ? 'SeedVR2 upscale' : '')).trim();
-      if (!prompt) {
-        throw new Error(`prompt is required for ${name}`);
-      }
-
-      const label =
-        typeof args.label === 'string' && args.label.trim()
-          ? args.label.trim()
-          : `${name.replace('rti_', '')} (${takeId.slice(0, 8)})`;
-
-      const payload: Record<string, unknown> = {
-        ...args,
-        take_id: takeId,
-        model_id: modelId,
-        weights_format: 'safetensors',
-        prompt,
-        label,
-        ...(sourceAssetId ? { source_asset_id: sourceAssetId } : {})
-      };
-
-      const take: TakeRecord = {
-        id: takeId,
-        tenant_id: auth.tenantId,
-        uid: auth.uid,
-        label,
-        prompt,
-        model_id: modelId,
-        status: 'queued',
-        stage: 'Queued for runner',
-        progress: 0,
-        image: null,
-        error_message: null,
-        elapsed_seconds: null,
-        metadata: { tool: name },
-        created_at: now,
-        updated_at: now
-      };
-
-      const job: JobRecord = {
-        id: jobId,
-        tenant_id: auth.tenantId,
-        runner_id: typeof args.runner_id === 'string' && args.runner_id.trim() ? args.runner_id.trim() : null,
-        take_id: takeId,
-        job_type: name === 'rti_generate_image' || name === 'rti_edit_image' ? 'image_generate' : 'generate_take',
-        status: 'queued',
-        priority: 0,
-        payload,
-        created_at: now,
-        updated_at: now
-      };
-
-      await store.createTakeAndJob(take, job);
-      return { take, job, status_url: `${baseUrl}/takes/${takeId}` };
-    }
-    case 'rti_get_job_status': {
-      const id = String(args.id || '').trim();
-      const take = await store.getTake(id, auth.tenantId);
-      if (!take) {
-        throw new Error(`Job or Take not found for ID: ${id}`);
-      }
-      return {
-        take,
-        asset_url: take.image ? `${baseUrl}/assets/${encodeURIComponent(take.image)}` : null
-      };
-    }
-    case 'rti_list_takes': {
-      const limit = typeof args.limit === 'number' ? args.limit : 50;
-      const takes = await store.listTakes(auth.tenantId, limit);
-      return {
-        takes: takes.map((t) => ({ ...t, asset_url: t.image ? `${baseUrl}/assets/${encodeURIComponent(t.image)}` : null })),
-        count: takes.length
-      };
-    }
-    case 'rti_get_asset': {
-      const assetId = String(args.asset_id || args.id || '').trim();
-      return { asset_id: assetId, url: `${baseUrl}/assets/${encodeURIComponent(assetId)}` };
-    }
-    case 'rti_cancel_job': {
-      const id = String(args.id || '').trim();
-      const cancelled = await store.cancelJobOrTake(id, auth.tenantId);
-      return { id, cancelled };
-    }
-    case 'rti_upsert_profile': {
-      const now = nowSec();
-      const id = typeof args.id === 'string' && args.id.trim() ? args.id.trim() : crypto.randomUUID();
-      const profile: ProfileRecord = {
-        id,
-        tenant_id: auth.tenantId,
-        name: String(args.name || id).trim(),
-        data: { ...args, id },
-        created_at: now,
-        updated_at: now
-      };
-      await store.upsertProfile(profile);
-      return { profile };
-    }
-    case 'rti_get_profile': {
-      const id = String(args.id || '').trim();
-      const profile = await store.getProfile(id, auth.tenantId);
-      if (!profile) {
-        throw new Error(`Profile '${id}' not found`);
-      }
-      return { profile };
-    }
-    case 'rti_list_profiles': {
-      const profiles = await store.listProfiles(auth.tenantId);
-      return { profiles, count: profiles.length };
-    }
-    default:
-      throw new Error(`Unknown MCP tool: ${name}`);
-  }
+  return executeCoreMcpTool(store, auth, baseUrl, name, args);
 }
+
+const dispatchMcpJsonRpc = createMcpJsonRpcHandler<{
+  store: RtiStore;
+  auth: AuthContext;
+  baseUrl: string;
+}>({
+  serverName: 'rti-mcp-worker',
+  serverVersion: '1.0.0',
+  tools: WORKER_MCP_TOOLS,
+  resources: [
+    { uri: 'rti://runners', name: 'Connected GPU Runners', description: 'List of connected GPU runners for this tenant.', mimeType: 'application/json' },
+    { uri: 'rti://catalog', name: 'SafeTensors Model Catalog', description: 'Catalog of approved .safetensors models.', mimeType: 'application/json' },
+    { uri: 'rti://takes', name: 'Recent Takes', description: 'Recent generation takes for this tenant.', mimeType: 'application/json' }
+  ],
+  executeTool: (ctx, name, args) => executeCoreMcpTool(ctx.store, ctx.auth, ctx.baseUrl, name, args),
+  readResource: async (ctx, uri) => {
+    let data: unknown;
+    if (uri === 'rti://runners') data = await ctx.store.listRunners(ctx.auth.tenantId);
+    else if (uri === 'rti://catalog') data = SAFETENSORS_MODEL_CATALOG;
+    else if (uri === 'rti://takes') data = await ctx.store.listTakes(ctx.auth.tenantId);
+    else throw new Error(`Unknown resource URI: ${uri}`);
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify(data, null, 2)
+    };
+  }
+});
 
 export async function handleMcpJsonRpc(
   store: RtiStore,
@@ -229,87 +53,5 @@ export async function handleMcpJsonRpc(
   baseUrl: string,
   body: Record<string, unknown>
 ): Promise<Record<string, unknown>> {
-  const id = body.id ?? null;
-  const method = String(body.method || '');
-  const params = (body.params as Record<string, unknown>) || {};
-
-  try {
-    if (method === 'initialize') {
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          protocolVersion: MCP_PROTOCOL_VERSION,
-          capabilities: { tools: {}, resources: {} },
-          serverInfo: { name: 'rti-mcp-worker', version: '1.0.0' }
-        }
-      };
-    }
-
-    if (method === 'notifications/initialized' || method === 'ping') {
-      return { jsonrpc: '2.0', id, result: {} };
-    }
-
-    if (method === 'tools/list') {
-      return { jsonrpc: '2.0', id, result: { tools: WORKER_MCP_TOOLS } };
-    }
-
-    if (method === 'resources/list') {
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          resources: [
-            { uri: 'rti://runners', name: 'Connected GPU Runners', mimeType: 'application/json' },
-            { uri: 'rti://catalog', name: 'SafeTensors Model Catalog', mimeType: 'application/json' },
-            { uri: 'rti://takes', name: 'Recent Takes', mimeType: 'application/json' }
-          ]
-        }
-      };
-    }
-
-    if (method === 'resources/read') {
-      const uri = String(params.uri || '');
-      let data: unknown;
-      if (uri === 'rti://runners') data = await store.listRunners(auth.tenantId);
-      else if (uri === 'rti://catalog') data = SAFETENSORS_MODEL_CATALOG;
-      else if (uri === 'rti://takes') data = await store.listTakes(auth.tenantId);
-      else throw new Error(`Unknown resource URI: ${uri}`);
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(data, null, 2) }]
-        }
-      };
-    }
-
-    if (method === 'tools/call') {
-      const toolName = String(params.name || '');
-      const toolArgs = (params.arguments as Record<string, unknown>) || {};
-      const output = await executeMcpTool(store, auth, baseUrl, toolName, toolArgs);
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
-          structuredContent: output,
-          isError: false
-        }
-      };
-    }
-
-    return {
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32601, message: `Method not found: ${method}` }
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      jsonrpc: '2.0',
-      id,
-      result: mcpToolError(message)
-    };
-  }
+  return dispatchMcpJsonRpc({ store, auth, baseUrl }, body);
 }

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type http from 'node:http';
-import type { Express, Request, Response } from 'express';
-import { WebSocketServer, WebSocket } from 'ws';
+import type { Context, Hono } from 'hono';
+import { WebSocket, WebSocketServer } from 'ws';
 import { isTestAuthEnabled, requireAuth } from '../auth.js';
 import type { RtiDatabase } from '../db.js';
 
@@ -13,7 +13,10 @@ interface SignalTicketEntry {
   expiresAt: number;
 }
 
-export function registerSignalRoutes(app: Express, db: RtiDatabase): {
+export function registerSignalRoutes(
+  app: Hono,
+  db: RtiDatabase
+): {
   attachUpgrade: (server: http.Server) => void;
 } {
   const signalTickets = new Map<string, SignalTicketEntry>();
@@ -25,20 +28,20 @@ export function registerSignalRoutes(app: Express, db: RtiDatabase): {
     }
   };
 
-  const handleSignalTicket = async (req: Request, res: Response) => {
+  const handleSignalTicket = async (c: Context) => {
     pruneExpiredSignalTickets();
-    const auth = await requireAuth(req, res, db);
-    if (!auth) return;
+    const auth = await requireAuth(c, db);
+    if (auth instanceof Response) return auth;
 
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const runnerId =
-      typeof req.body?.runner_id === 'string' && req.body.runner_id.trim().length > 0
-        ? req.body.runner_id.trim()
+      typeof body.runner_id === 'string' && body.runner_id.trim().length > 0
+        ? body.runner_id.trim()
         : '';
     if (runnerId) {
       const runner = db.getRunner(runnerId, auth.tenantId);
       if (!runner) {
-        res.status(404).json({ error: `Runner '${runnerId}' not found` });
-        return;
+        return c.json({ error: `Runner '${runnerId}' not found` }, 404);
       }
     }
     const isRunner = runnerId.length > 0;
@@ -51,7 +54,7 @@ export function registerSignalRoutes(app: Express, db: RtiDatabase): {
       isRunner,
       expiresAt: Date.now() + 300_000
     });
-    res.json({
+    return c.json({
       ticket,
       uid: auth.uid,
       tenant_id: auth.tenantId,
@@ -63,10 +66,10 @@ export function registerSignalRoutes(app: Express, db: RtiDatabase): {
   app.post('/signal/ticket', handleSignalTicket);
   app.post('/api/v1/signal/ticket', handleSignalTicket);
 
-  app.get('/signal/messages', async (req, res) => {
-    const auth = await requireAuth(req, res, db);
-    if (!auth) return;
-    const toPeer = String(req.query.to_peer || req.query.peer_id || '');
+  app.get('/signal/messages', async (c) => {
+    const auth = await requireAuth(c, db);
+    if (auth instanceof Response) return auth;
+    const toPeer = String(c.req.query('to_peer') || c.req.query('peer_id') || '');
     const rows = toPeer
       ? db.db
           .prepare(`SELECT * FROM signal_messages WHERE tenant_id = ? AND to_peer = ? ORDER BY created_at ASC`)
@@ -74,24 +77,25 @@ export function registerSignalRoutes(app: Express, db: RtiDatabase): {
       : db.db
           .prepare(`SELECT * FROM signal_messages WHERE tenant_id = ? ORDER BY created_at ASC LIMIT 50`)
           .all(auth.tenantId);
-    res.json(rows);
+    return c.json(rows);
   });
 
-  app.post('/signal/messages', async (req, res) => {
-    const auth = await requireAuth(req, res, db);
-    if (!auth) return;
+  app.post('/signal/messages', async (c) => {
+    const auth = await requireAuth(c, db);
+    if (auth instanceof Response) return auth;
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const id = crypto.randomUUID();
-    const fromPeer = String(req.body?.from_peer || 'client');
-    const toPeer = String(req.body?.to_peer || 'runner');
-    const msgType = String(req.body?.msg_type || 'signal');
-    const payload = req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {};
+    const fromPeer = String(body.from_peer || 'client');
+    const toPeer = String(body.to_peer || 'runner');
+    const msgType = String(body.msg_type || 'signal');
+    const payload = body.payload && typeof body.payload === 'object' ? body.payload : {};
     db.db
       .prepare(
         `INSERT INTO signal_messages (id, tenant_id, from_peer, to_peer, msg_type, payload_json, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
       .run(id, auth.tenantId, fromPeer, toPeer, msgType, JSON.stringify(payload), db.nowEpochSeconds());
-    res.status(201).json({ id });
+    return c.json({ id }, 201);
   });
 
   const wss = new WebSocketServer({ noServer: true });

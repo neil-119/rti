@@ -1,22 +1,22 @@
-import type { Express } from 'express';
+import type { Hono } from 'hono';
 import { isTestAuthEnabled, requireAuth } from '../auth.js';
 import type { RtiDatabase } from '../db.js';
 
-export function registerAuthRoutes(app: Express, db: RtiDatabase): void {
-  app.get('/auth/session', async (req, res) => {
-    const auth = await requireAuth(req, res, db);
-    if (!auth) return;
+export function registerAuthRoutes(app: Hono, db: RtiDatabase): void {
+  app.get('/auth/session', async (c) => {
+    const auth = await requireAuth(c, db);
+    if (auth instanceof Response) return auth;
     const memberships = db.ensureUserSession(auth.uid, auth.tenantId);
-    res.json({ uid: auth.uid, memberships });
+    return c.json({ uid: auth.uid, memberships });
   });
 
-  app.get('/login', async (req, res) => {
-    const auth = await requireAuth(req, res, db);
-    if (!auth) return;
+  app.get('/login', async (c) => {
+    const auth = await requireAuth(c, db);
+    if (auth instanceof Response) return auth;
 
-    const rawCallback = String(req.query.runner_callback || '').trim();
-    const codeChallenge = String(req.query.code_challenge || '');
-    const state = String(req.query.state || '');
+    const rawCallback = (c.req.query('runner_callback') || '').trim();
+    const codeChallenge = c.req.query('code_challenge') || '';
+    const state = c.req.query('state') || '';
 
     // Strictly allowlist loopback / Tauri runner callbacks to prevent open-redirect & javascript: XSS
     let safeCallback = '';
@@ -44,7 +44,7 @@ export function registerAuthRoutes(app: Express, db: RtiDatabase): void {
     const safeJsonScript = (v: unknown) =>
       JSON.stringify(v).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
 
-    res.type('html').send(`<!DOCTYPE html>
+    return c.html(`<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
@@ -70,30 +70,34 @@ export function registerAuthRoutes(app: Express, db: RtiDatabase): void {
 </html>`);
   });
 
-  app.post('/auth/runner-code', async (req, res) => {
-    const auth = await requireAuth(req, res, db);
-    if (!auth) return;
-    const codeChallenge = typeof req.body?.code_challenge === 'string' ? req.body.code_challenge : undefined;
-    const state = typeof req.body?.state === 'string' ? req.body.state : undefined;
+  app.post('/auth/runner-code', async (c) => {
+    const auth = await requireAuth(c, db);
+    if (auth instanceof Response) return auth;
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const codeChallenge = typeof body.code_challenge === 'string' ? body.code_challenge : undefined;
+    const state = typeof body.state === 'string' ? body.state : undefined;
     const code = db.createRunnerCode(auth.tenantId, auth.uid, codeChallenge, state);
-    res.json({ code });
+    return c.json({ code });
   });
 
-  app.post('/auth/token', (_req, res) => {
+  app.post('/auth/token', async (c) => {
     if (!isTestAuthEnabled()) {
-      res.status(403).json({
-        error: 'Test token issuance is disabled. Set RTI_ALLOW_TEST_AUTH=true only in isolated local development.'
-      });
-      return;
+      return c.json(
+        {
+          error: 'Test token issuance is disabled. Set RTI_ALLOW_TEST_AUTH=true only in isolated local development.'
+        },
+        403
+      );
     }
-    const refreshToken = String(_req.body?.refresh_token || '');
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const refreshToken = String(body.refresh_token || '');
     let uid = 'local-user';
     if (refreshToken.startsWith('refresh-token:')) {
       uid = refreshToken.slice('refresh-token:'.length).trim() || 'local-user';
     } else if (refreshToken) {
       uid = refreshToken;
     }
-    res.json({
+    return c.json({
       access_token: `test-token:${uid}`,
       expires_in: '3600',
       token_type: 'Bearer',
@@ -104,23 +108,25 @@ export function registerAuthRoutes(app: Express, db: RtiDatabase): void {
     });
   });
 
-  app.post('/auth/runner-exchange', (req, res) => {
+  app.post('/auth/runner-exchange', async (c) => {
     if (!isTestAuthEnabled()) {
-      res.status(403).json({
-        error:
-          'Test runner code exchange is disabled unless RTI_ALLOW_TEST_AUTH=true in isolated local development.'
-      });
-      return;
+      return c.json(
+        {
+          error:
+            'Test runner code exchange is disabled unless RTI_ALLOW_TEST_AUTH=true in isolated local development.'
+        },
+        403
+      );
     }
-    const code = String(req.body?.code || '');
-    const codeVerifier = typeof req.body?.code_verifier === 'string' ? req.body.code_verifier : undefined;
-    const state = typeof req.body?.state === 'string' ? req.body.state : undefined;
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const code = String(body.code || '');
+    const codeVerifier = typeof body.code_verifier === 'string' ? body.code_verifier : undefined;
+    const state = typeof body.state === 'string' ? body.state : undefined;
     const exchanged = db.exchangeRunnerCode(code, codeVerifier, state);
     if (!exchanged) {
-      res.status(400).json({ error: 'Invalid or expired runner authorization code' });
-      return;
+      return c.json({ error: 'Invalid or expired runner authorization code' }, 400);
     }
-    res.json({
+    return c.json({
       id_token: `test-token:${exchanged.firebase_uid}`,
       refresh_token: `refresh-token:${exchanged.firebase_uid}`,
       user_uid: exchanged.firebase_uid,

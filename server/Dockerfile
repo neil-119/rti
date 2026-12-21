@@ -6,6 +6,11 @@ COPY packages/protocol/tsconfig.json ./packages/protocol/
 COPY packages/protocol/src ./packages/protocol/src
 RUN cd /app/packages/protocol && npm install && npm run build && npm prune --omit=dev
 
+COPY packages/core/package.json ./packages/core/
+COPY packages/core/tsconfig.json ./packages/core/
+COPY packages/core/src ./packages/core/src
+RUN cd /app/packages/core && npm install && npm run build && npm prune --omit=dev
+
 COPY server/package.json ./server/
 COPY server/tsconfig.json ./server/
 COPY server/src ./server/src
@@ -17,6 +22,9 @@ RUN apk add --no-cache ffmpeg curl
 WORKDIR /app/server
 COPY --from=builder /app/packages/protocol/package.json /app/packages/protocol/package.json
 COPY --from=builder /app/packages/protocol/dist /app/packages/protocol/dist
+COPY --from=builder /app/packages/core/package.json /app/packages/core/package.json
+COPY --from=builder /app/packages/core/dist /app/packages/core/dist
+COPY --from=builder /app/packages/core/node_modules /app/packages/core/node_modules
 COPY --from=builder /app/server/package.json ./package.json
 COPY --from=builder /app/server/node_modules ./node_modules
 COPY --from=builder /app/server/dist ./dist

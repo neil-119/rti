@@ -1,103 +1,33 @@
-import crypto from 'node:crypto';
-import type { Request, Response } from 'express';
+import {
+  clearFirebaseJwksCacheForTest,
+  timingSafeEqualStr,
+  verifyFirebaseIdToken
+} from '@rti/core';
 import type { AuthContext } from '@rti/protocol';
+import type { Context } from 'hono';
 import type { RtiDatabase } from './db.js';
 
 export type { AuthContext };
-
-const FIREBASE_JWKS_URL =
-  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
-
-type JwkWithKid = crypto.JsonWebKey & { kid?: string; alg?: string; use?: string };
-
-let cachedJwks: { keys: JwkWithKid[]; expiresAt: number } | null = null;
+export { timingSafeEqualStr, verifyFirebaseIdToken };
 
 export function isTestAuthEnabled(): boolean {
   return process.env.RTI_ALLOW_TEST_AUTH === 'true';
 }
 
-export function timingSafeEqualStr(a: string, b: string): boolean {
-  const ha = crypto.createHash('sha256').update(a, 'utf8').digest();
-  const hb = crypto.createHash('sha256').update(b, 'utf8').digest();
-  return crypto.timingSafeEqual(ha, hb);
-}
-
-async function fetchFirebaseJwks(forceRefresh = false): Promise<JwkWithKid[]> {
-  const now = Date.now();
-  if (!forceRefresh && cachedJwks && cachedJwks.expiresAt > now) {
-    return cachedJwks.keys;
-  }
-  const res = await fetch(FIREBASE_JWKS_URL);
-  if (!res.ok) {
-    throw new Error(`Failed to fetch Firebase JWKS (${res.status})`);
-  }
-  const data = (await res.json()) as { keys?: JwkWithKid[] };
-  const keys = Array.isArray(data.keys) ? data.keys : [];
-  cachedJwks = { keys, expiresAt: now + 3_600_000 };
-  return keys;
-}
-
-function decodeBase64UrlJson<T>(segment: string): T {
-  const raw = Buffer.from(segment, 'base64url').toString('utf8');
-  return JSON.parse(raw) as T;
-}
-
-export async function verifyFirebaseIdToken(
-  token: string,
-  projectId: string,
-  jwksOverride?: JwkWithKid[]
-): Promise<{ uid: string } | null> {
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
-  try {
-    const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(parts[0]);
-    const payload = decodeBase64UrlJson<{
-      aud?: string;
-      iss?: string;
-      sub?: string;
-      exp?: number;
-      iat?: number;
-    }>(parts[1]);
-
-    if (header.alg !== 'RS256' || !header.kid) return null;
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (payload.aud !== projectId) return null;
-    if (payload.iss !== `https://securetoken.google.com/${projectId}`) return null;
-    if (!payload.sub || typeof payload.sub !== 'string' || payload.sub.length > 128) return null;
-    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
-    if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
-
-    let keys = jwksOverride ?? (await fetchFirebaseJwks(false));
-    let jwk = keys.find((k) => k.kid === header.kid);
-    if (!jwk && !jwksOverride) {
-      keys = await fetchFirebaseJwks(true);
-      jwk = keys.find((k) => k.kid === header.kid);
-    }
-    if (!jwk) return null;
-
-    const pubKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
-    const sig = Buffer.from(parts[2], 'base64url');
-    const valid = crypto.verify('RSA-SHA256', Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8'), pubKey, sig);
-    return valid ? { uid: payload.sub } : null;
-  } catch {
-    return null;
-  }
-}
-
-function extractBearerToken(req: Request, allowQueryToken = false): string {
-  const authHeader = (req.headers.authorization || '').trim();
+function extractBearerToken(req: Request, url: URL, allowQueryToken = false): string {
+  const authHeader = (req.headers.get('authorization') || '').trim();
   if (authHeader.toLowerCase().startsWith('bearer ')) {
     return authHeader.slice(7).trim();
   }
-  if (allowQueryToken && typeof req.query.token === 'string' && req.query.token.trim()) {
-    return req.query.token.trim();
+  if (allowQueryToken) {
+    const queryToken = (url.searchParams.get('token') || '').trim();
+    if (queryToken) return queryToken;
   }
   return '';
 }
 
 function sanitizeTenantHeader(req: Request): string {
-  const raw = typeof req.headers['x-rti-tenant-id'] === 'string' ? req.headers['x-rti-tenant-id'].trim() : '';
-  return raw || '';
+  return (req.headers.get('x-rti-tenant-id') || '').trim();
 }
 
 export async function resolveAuthContext(
@@ -105,11 +35,12 @@ export async function resolveAuthContext(
   db: RtiDatabase,
   options: { allowQueryToken?: boolean } = {}
 ): Promise<AuthContext | null> {
+  const url = new URL(req.url);
   const requestedTenant = sanitizeTenantHeader(req);
-  const bearer = extractBearerToken(req, options.allowQueryToken === true);
+  const bearer = extractBearerToken(req, url, options.allowQueryToken === true);
 
   const apiKey = (process.env.RTI_API_KEY || '').trim();
-  if (apiKey.length > 0 && bearer.length > 0 && timingSafeEqualStr(bearer, apiKey)) {
+  if (apiKey.length > 0 && bearer.length > 0 && (await timingSafeEqualStr(bearer, apiKey))) {
     const tenantId = requestedTenant || 'default-tenant';
     db.ensureTenantMembership('api-key-user', tenantId, 'API Key Workspace');
     return { uid: 'api-key-user', tenantId, role: 'owner', isTestAuth: false };
@@ -157,22 +88,23 @@ export async function resolveAuthContext(
 }
 
 export async function requireAuth(
-  req: Request,
-  res: Response,
+  c: Context,
   db: RtiDatabase,
   options: { allowQueryToken?: boolean } = {}
-): Promise<AuthContext | null> {
-  const auth = await resolveAuthContext(req, db, options);
+): Promise<AuthContext | Response> {
+  const auth = await resolveAuthContext(c.req.raw, db, options);
   if (!auth) {
-    res.status(401).json({
-      error:
-        'Unauthorized: valid Authorization Bearer token (or explicit RTI_ALLOW_TEST_AUTH=true in local dev) required'
-    });
-    return null;
+    return c.json(
+      {
+        error:
+          'Unauthorized: valid Authorization Bearer token (or explicit RTI_ALLOW_TEST_AUTH=true in local dev) required'
+      },
+      401
+    );
   }
   return auth;
 }
 
 export function clearJwksCacheForTest(): void {
-  cachedJwks = null;
+  clearFirebaseJwksCacheForTest();
 }

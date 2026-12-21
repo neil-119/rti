@@ -1,0 +1,27 @@
+{
+  "name": "@rti/core",
+  "version": "1.0.0",
+  "description": "Shared RTI control-plane Hono routes, Web Crypto Firebase JWT verification, CoreRtiStore interface, HTTP range/asset helpers, and core MCP tool execution.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test dist/core.test.js"
+  },
+  "dependencies": {
+    "@rti/protocol": "file:../protocol",
+    "hono": "^4.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "typescript": "^5.7.3"
+  }
+}
