@@ -516,6 +516,63 @@ fn silu(x: &Tensor) -> CandleResult<Tensor> {
     Ok(out)
 }
 
+/// Resolves a LoRA layer prefix in an adapter SafeTensors archive, checking both the bare
+/// `blocks.{i}...` layout (Lakonik `pi-H3`) and the ComfyUI `diffusion_model.blocks.{i}...`
+/// layout (LightX2V `MiniMax-H3 Turbo`).
+pub(crate) fn resolve_lora_prefix(asf: &SafeTensorsFile, layer_prefix: &str) -> Option<String> {
+    let bare_a = format!("{}.lora_A.weight", layer_prefix);
+    let bare_b = format!("{}.lora_B.weight", layer_prefix);
+    if asf.contains(&bare_a) && asf.contains(&bare_b) {
+        return Some(layer_prefix.to_string());
+    }
+    let dm_prefix = format!("diffusion_model.{}", layer_prefix);
+    let dm_a = format!("{}.lora_A.weight", dm_prefix);
+    let dm_b = format!("{}.lora_B.weight", dm_prefix);
+    if asf.contains(&dm_a) && asf.contains(&dm_b) {
+        return Some(dm_prefix);
+    }
+    None
+}
+
+/// Computes `base_w + (alpha / rank) * (B @ A)` in FP32 and casts back to `dtype`.
+/// Used for dense (non-ConvRot) linear weights such as `token_refiner.blocks.{0,1}.*`.
+pub(crate) fn merge_dense_lora(
+    base_w: Tensor,
+    asf: &SafeTensorsFile,
+    lora_prefix: &str,
+    device: &Device,
+    dtype: DType,
+) -> CandleResult<Tensor> {
+    let a_key = format!("{}.lora_A.weight", lora_prefix);
+    let b_key = format!("{}.lora_B.weight", lora_prefix);
+    let alpha_key = format!("{}.alpha", lora_prefix);
+
+    let a_f32 = asf.load_tensor(&a_key, device, DType::F32)?;
+    let rank = a_f32.dim(0)?;
+    if rank == 0 {
+        return Err(candle_core::Error::Msg(format!("LoRA '{}' has rank 0", lora_prefix)));
+    }
+    let lora_scale = if asf.contains(&alpha_key) {
+        let alpha_t = asf.load_tensor(&alpha_key, &Device::Cpu, DType::F32)?;
+        let alpha_val = alpha_t
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .first()
+            .copied()
+            .unwrap_or(rank as f32) as f64;
+        alpha_val / (rank as f64)
+    } else {
+        1.0
+    };
+    let b_f32 = asf.load_tensor(&b_key, device, DType::F32)?;
+    let mut delta = b_f32.matmul(&a_f32)?;
+    if (lora_scale - 1.0).abs() >= 1e-7 {
+        delta = (delta * lora_scale)?;
+    }
+    let merged = (base_w.to_dtype(DType::F32)? + delta)?;
+    merged.to_dtype(dtype)
+}
+
 /// TokenRefiner block weights
 pub struct TokenRefinerBlockWeights {
     pub norm1: Tensor,
@@ -962,18 +1019,33 @@ impl MiniMaxDiT {
         let final_audio_out_w = load_overlay("final_layer.audio_out.weight", DType::F32)?;
         let final_audio_out_b = load_overlay("final_layer.audio_out.bias", DType::F32)?;
 
+        let mut lora_layers_loaded = 0usize;
         let mut tr_blocks = Vec::with_capacity(2);
         for b in 0..2 {
             let p = format!("token_refiner.blocks.{}.", b);
+            let mut maybe_merge_tr = |sub: &str, w: Tensor| -> CandleResult<Tensor> {
+                if let Some(ref asf) = adapter_sf {
+                    let layer_prefix = format!("{}{}", p, sub);
+                    if let Some(lora_prefix) = resolve_lora_prefix(asf, &layer_prefix) {
+                        lora_layers_loaded += 1;
+                        return merge_dense_lora(w, asf, &lora_prefix, device, dtype);
+                    }
+                }
+                Ok(w)
+            };
+            let qkv_raw = load_overlay(&format!("{}attn.qkv_proj.weight", p), dtype)?;
+            let out_raw = load_overlay(&format!("{}attn.out_proj.weight", p), dtype)?;
+            let fc1_raw = load_overlay(&format!("{}mlp.fc1.weight", p), dtype)?;
+            let fc2_raw = load_overlay(&format!("{}mlp.fc2.weight", p), dtype)?;
             tr_blocks.push(TokenRefinerBlockWeights {
                 norm1: load_overlay(&format!("{}norm1.weight", p), dtype)?,
-                qkv_w: load_overlay(&format!("{}attn.qkv_proj.weight", p), dtype)?,
+                qkv_w: maybe_merge_tr("attn.qkv_proj", qkv_raw)?,
                 qn_w: load_overlay(&format!("{}attn.q_norm.weight", p), dtype)?,
                 kn_w: load_overlay(&format!("{}attn.k_norm.weight", p), dtype)?,
-                out_w: load_overlay(&format!("{}attn.out_proj.weight", p), dtype)?,
+                out_w: maybe_merge_tr("attn.out_proj", out_raw)?,
                 norm2: load_overlay(&format!("{}norm2.weight", p), dtype)?,
-                fc1_w: load_overlay(&format!("{}mlp.fc1.weight", p), dtype)?,
-                fc2_w: load_overlay(&format!("{}mlp.fc2.weight", p), dtype)?,
+                fc1_w: maybe_merge_tr("mlp.fc1", fc1_raw)?,
+                fc2_w: maybe_merge_tr("mlp.fc2", fc2_raw)?,
             });
         }
 
@@ -992,7 +1064,6 @@ impl MiniMaxDiT {
             println!("[RTI Pure Rust DiT] Loading 50 Transformer blocks with INT8-resident ConvRot weights...");
         }
         let mut blocks = Vec::with_capacity(50);
-        let mut lora_layers_loaded = 0usize;
         let mut full_replaced_layers = 0usize;
 
         for i in 0..50 {
@@ -1010,22 +1081,20 @@ impl MiniMaxDiT {
                             Int8Linear::load(asf, &w_key, &s_key, device)
                         };
                     }
-                    let lora_a_key = format!("{}.lora_A.weight", layer_prefix);
-                    let lora_b_key = format!("{}.lora_B.weight", layer_prefix);
-                    if asf.contains(&lora_a_key) && asf.contains(&lora_b_key) {
+                    if let Some(lora_prefix) = resolve_lora_prefix(asf, &layer_prefix) {
                         lora_layers_loaded += 1;
                         return if opt_profile.fuse_bf16_unrotated_weights {
                             Int8Linear::load_fused_unrotated(
                                 &sf,
                                 &w_key,
                                 &s_key,
-                                Some((asf, &layer_prefix)),
+                                Some((asf, &lora_prefix)),
                                 &h_256_f32,
                                 device,
                                 dtype,
                             )
                         } else {
-                            let lora = LoraBranch::load_convrot(asf, &layer_prefix, &h_256_f32, device, dtype)?;
+                            let lora = LoraBranch::load_convrot(asf, &lora_prefix, &h_256_f32, device, dtype)?;
                             Int8Linear::load_with_lora(&sf, &w_key, &s_key, Some(lora), device)
                         };
                     }
@@ -2193,6 +2262,53 @@ mod tests {
         // Verify audio/video rows kept exact original values (rows 11..16 -> indices 7..12)
         let kept_first_col: Vec<f32> = h_c.narrow(1, 0, 1)?.flatten_all()?.to_vec1::<f32>()?;
         assert_eq!(kept_first_col, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 11.0, 12.0, 13.0, 14.0, 15.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn lora_prefix_resolution_and_token_refiner_merge_support_comfy_diffusion_model_prefix() -> CandleResult<()> {
+        let dev = Device::Cpu;
+        let path = std::env::temp_dir().join(format!("test_lightx2v_lora_{}.safetensors", uuid::Uuid::new_v4()));
+
+        // Base weight [2, 3], rank 2, alpha = 1.0 => scale = 0.5
+        let base_w = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], (2, 3), &dev)?;
+        let a_t = Tensor::from_vec(vec![1.0f32, 0.0, 2.0, 0.0, 1.0, -1.0], (2, 3), &dev)?;
+        let b_t = Tensor::from_vec(vec![2.0f32, 1.0, -1.0, 3.0], (2, 2), &dev)?;
+        let alpha_t = Tensor::from_vec(vec![1.0f32], (1,), &dev)?;
+
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert("diffusion_model.token_refiner.blocks.0.attn.qkv_proj.lora_A.weight".to_string(), a_t.clone());
+        tensors.insert("diffusion_model.token_refiner.blocks.0.attn.qkv_proj.lora_B.weight".to_string(), b_t.clone());
+        tensors.insert("diffusion_model.token_refiner.blocks.0.attn.qkv_proj.alpha".to_string(), alpha_t.clone());
+        tensors.insert("blocks.1.mlp.fc1.lora_A.weight".to_string(), a_t.clone());
+        tensors.insert("blocks.1.mlp.fc1.lora_B.weight".to_string(), b_t.clone());
+        tensors.insert("blocks.1.mlp.fc1.alpha".to_string(), alpha_t);
+        safetensors::tensor::serialize_to_file(
+            tensors.iter().map(|(k, v)| (k.as_str(), v)),
+            None,
+            &path,
+        ).map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+
+        let sf = SafeTensorsFile::open(&path)?;
+        let tr_prefix = resolve_lora_prefix(&sf, "token_refiner.blocks.0.attn.qkv_proj")
+            .expect("should match diffusion_model. prefix");
+        assert_eq!(tr_prefix, "diffusion_model.token_refiner.blocks.0.attn.qkv_proj");
+
+        let bare_prefix = resolve_lora_prefix(&sf, "blocks.1.mlp.fc1")
+            .expect("should match bare prefix");
+        assert_eq!(bare_prefix, "blocks.1.mlp.fc1");
+        assert!(resolve_lora_prefix(&sf, "blocks.9.mlp.fc2").is_none());
+
+        let merged = merge_dense_lora(base_w.clone(), &sf, &tr_prefix, &dev, DType::F32)?;
+        let expected = (&base_w + &(b_t.matmul(&a_t)? * 0.5)?)?;
+        let max_err = (merged - expected)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        let _ = std::fs::remove_file(&path);
+        assert!(max_err < 1e-6, "merge_dense_lora max err too high: {}", max_err);
         Ok(())
     }
 }

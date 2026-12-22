@@ -30,12 +30,12 @@ Use this skill whenever the user wants to generate anime/video/audio shots, insp
 | Tool Name | Purpose |
 | :--- | :--- |
 | `rti_list_runners` | List online local GPU runners, VRAM capabilities, and verified `.safetensors` model inventory. |
-| `rti_get_model_catalog` | Retrieve available `.safetensors` checkpoints (`minimax-h3-pi-4step-dwd-int8.safetensors`, `minimax-h3-pi-2step-dwd-int8.safetensors`, `minimax-h3-fl2va-int8.safetensors`, `sensenova-u1.6-int8-convrot.safetensors`, `seedvr2-3b-int8-convrot.safetensors`, `seedvr2-7b-int8-convrot.safetensors`, `ace-step-1.5-turbo.safetensors`, `ming-3.0-tts-0.5b.safetensors`). |
+| `rti_get_model_catalog` | Retrieve available `.safetensors` checkpoints (`minimax-h3-ref2va-turbo-4step-int8.safetensors`, `minimax-h3-ref2va-turbo-8step-int8.safetensors`, `minimax-h3-pi-4step-dwd-int8.safetensors`, `minimax-h3-pi-2step-dwd-int8.safetensors`, `minimax-h3-fl2va-int8.safetensors`, `sensenova-u1.6-int8-convrot.safetensors`, `seedvr2-3b-int8-convrot.safetensors`, `seedvr2-7b-int8-convrot.safetensors`, `ace-music-v1-flash.safetensors`, `ace-step-1.5-turbo.safetensors`, `ming-3.0-tts-0.5b.safetensors`). |
 | `rti_upsert_profile` | Create/update a Continuity Profile (character/set bible, `forbidden_terms`, `audio_policy: "diegetic_only"` enforcing `non_diegetic_music: N/A`, default seed). |
 | `rti_generate_image` | **Default local keyframe & concept-art generator (up to 4K).** Pure-Rust Candle **SenseNova-U1.6-8B-MoT** (`sensenova-u1.6-int8-convrot.safetensors`, Apache 2.0, zero Python, `.safetensors`-only) with `fast_lora` (`"4step"` / `"8step"` / `"none"`), `aspect_ratio`, `pixel_budget` (up to `4096×4096`), `steps`, `cfg_scale`, `seed`. |
 | `rti_edit_image` | **Pure-Rust Candle SenseNova-U1.6-8B-MoT single & multi-reference image editor.** Edit keyframes (`source_take_id` / `source_asset_id`) or composite multiple references (`reference_image_paths` as `Image-1`, `Image-2`, ...) for locked character/wardrobe/set consistency before video generation. |
 | `rti_generate_take` | Queue a video/audio or keyframe take on a local GPU runner. Accepts `prompt`, `profile_id`, `aspect_ratio`, `camera_movement`, `seed`, `reference_image_paths`, `reference_audio_path`, `reference_audio_tail_path`, `first_frame_path`, `last_frame_path`, `duration_sec` (`5–15s` native, `16–60s` continuous MultiDiffusion on `pi-H3`), and MovieRoll × `pi-H3` long-horizon controls (`context_noise_sigma`, `latent_tail_path`, `latent_tail_frames`, `emit_latent_tail`, `sink_frame_path`, `mid_anchor_paths`, `hierakv_shallow_blocks`, `window_prompts`, `window_overlap_sec`). Returns `take` and `job`. |
-| `rti_generate_music` | **Default music engine.** Generate a 48 kHz stereo soundtrack, film score, or vocal song (`10s`–`600s`) using pure-Rust Candle **ACE-Step 1.5 Turbo** (`ace-step-1.5-turbo.safetensors`). Accepts `prompt`, `lyrics`, `duration_sec`, `bpm`, `keyscale`, `timesignature`, `vocal_language`, `shift`, `seed`, `reference_audio_path`. |
+| `rti_generate_music` | **Default music engine.** Generate a 48 kHz stereo soundtrack, film score, or vocal song (`5s`–`600s`) using pure-Rust Candle **ACE Music V1 Flash** (`ace-music-v1-flash.safetensors`, default) or **ACE-Step 1.5 Turbo** (`ace-step-1.5-turbo.safetensors`). Accepts `prompt`, `lyrics`, `duration_sec`, `bpm`, `keyscale`, `timesignature`, `vocal_language`, `shift`, `seed`, `reference_audio_path`. |
 | `rti_upscale_take` | **Pure-Rust Candle + Custom CUDA SeedVR2 1-step video & image super-resolution** (`Comfy-Org/SeedVR2`, strictly `.safetensors`-only, zero Python). Automatic causal temporal VAE slicing (`split_size = 4`) + full temporal attention (`wt = t.min(8)`). Always pass **`batch_size: 49`, `temporal_overlap: 9`, `tile_size: 1024`, `color_fix: "wavelet"`** for rock-steady 1080p/4K video on 32 GB+ / DGX Spark (or `batch_size: 21–33`, `temporal_overlap: 5–9`, `tile_size: 768–1024` on 16 GB GPUs); avoids skin shimmer from small `batch_size <= 13`. Preserves original audio tracks. |
 | `rti_extract_continuation` | Extract exact final frame PNG (`frame_asset_id`), trailing 0.25s audio WAV (`audio_tail_asset_id`), and any emitted dual-head `.safetensors` latent tail (`latent_tail_asset_id`) from a completed take for seamless shot-to-shot chaining. |
 | `rti_get_job_status` | Poll live progress (`progress`, `stage`, `step`/`total_steps`, `chunk`/`total_chunks`, `eta_seconds`) and output `asset_url`. |
@@ -48,7 +48,24 @@ Use this skill whenever the user wants to generate anime/video/audio shots, insp
 
 ---
 
-## 3. Official MiniMax-H3 Prompt Writing Guide (`T2VA` / `I2VA` / `FL2VA` / `L2VA`) & Multi-Take Continuity
+## 2B. Choosing the Right Model (Ask & Guide the User First)
+
+Before queueing video generation, guide the user clearly based on whether they need **voice cloning / multi-reference consistency** or **maximum speed**:
+
+| User Need | Recommended `model_id` | Why Pick This Model |
+| :--- | :--- | :--- |
+| **Video WITH native voice cloning (`<Audio 1>`) or multi-image refs (`<Picture 1..9>`)** | **`minimax-h3-ref2va-turbo-4step-int8.safetensors`** (fast) or **`minimax-h3-ref2va-turbo-8step-int8.safetensors`** (higher fidelity) | Uses `lightx2v/Minimax-h3-Turbo` Ref2VA LoRA (768p Euler flow-matching, CFG=1.0, `shift_v=6.0`/`shift_a=3.0`) + full Video & Audio VAEs for native lip-synced voice cloning and longer-horizon character/world consistency. |
+| **Fastest video WITHOUT voice cloning (T2VA / I2VA / FL2VA / 16–60s MovieRoll)** | **`minimax-h3-pi-4step-dwd-int8.safetensors`** (default) or **`minimax-h3-pi-2step-dwd-int8.safetensors`** (draft) | `pi-H3 1.5` Direct Wavelet Decoding skips the 36-layer Video VAE for ultra-fast generation and supports MovieRoll continuous MultiDiffusion (`16–60s`) + dual-head latent-tail chaining. **Do NOT pass `reference_audio_path` or `reference_image_paths`.** |
+| **Still images & multi-ref keyframe editing (up to 4K)** | **`sensenova-u1.6-int8-convrot.safetensors`** | Use `rti_generate_image` / `rti_edit_image` to lock character/style keyframes before animating. |
+| **Music / film scores / songs (48 kHz stereo)** | **`ace-music-v1-flash.safetensors`** (default) or `ace-step-1.5-turbo.safetensors` | Generate one cohesive soundtrack (`5s–600s`) via `rti_generate_music` and mix under `rti_stitch_takes`. |
+| **Standalone TTS / zero-shot voice cloning** | **`ming-3.0-tts-0.5b`** | Audio-only 44.1 kHz narration/dialogue (`enable_video: false, enable_speech: true`). |
+| **4K restoration / upscaling** | **`seedvr2-3b-int8-convrot.safetensors`** | 1-step temporal video/image super-resolution via `rti_upscale_take`. |
+
+*Auto-routing note:* When `model_id` is omitted on `rti_generate_take`, RTI automatically selects `minimax-h3-ref2va-turbo-4step-int8.safetensors` if `reference_audio_path` or `reference_image_paths` is supplied, and `minimax-h3-pi-4step-dwd-int8.safetensors` otherwise.
+
+---
+
+## 3. Official MiniMax-H3 Prompt Writing Guide (`pi-H3 1.5` & `LightX2V Ref2VA Turbo`) & Multi-Take Continuity
 
 Always follow the official [MiniMax-H3 Video Prompt Writing Guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md) when constructing prompts for `rti_generate_take`:
 
@@ -110,8 +127,8 @@ non_diegetic_music: ...
    - **DEFAULT RULE**: Always write literally **`non_diegetic_music: N/A`** on MiniMax-H3 video prompts! Never write prose sentences like `"None. Complete absence of background music or score..."` — those words leak musical concepts into H3's text encoder and trigger unwanted background music.
    - Only describe music inside H3's `non_diegetic_music` field if the user explicitly asks for H3-generated music on a single standalone clip. For **all** trailers, short films, multi-take sequences, and any request needing music, disable H3 music via `non_diegetic_music: N/A` (and attach a Continuity Profile with `audio_policy: "diegetic_only"`) and generate the unified soundtrack with **ACE-Step 1.5** (`rti_generate_music`)!
 
-### C. Full-Reference Mode (`Ref2VA` via `reference_image_paths` / `reference_audio_path`)
-When passing one or more reference images (`<Picture 1>..`) and/or a reference audio clip (`<Audio 1>`, <= 15s), follow the official [MiniMax-H3 Full-Reference Prompt Writing Guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md). The runner automatically selects the stock `minimax_h3_ref2va_pruned_int8_convrot.safetensors` checkpoint and encodes `<Picture i>: <vision>` and `<Audio 1>: ` directly into Qwen3-VL + DiT `PackedLayout` with zero prompt rewriting and zero manual audio/video post-processing:
+### C. Full-Reference Mode (`LightX2V Ref2VA Turbo` via `reference_image_paths` / `reference_audio_path`)
+When passing one or more reference images (`<Picture 1>..`) and/or a reference audio clip (`<Audio 1>`, <= 15s), use **`minimax-h3-ref2va-turbo-4step-int8.safetensors`** (fast) or **`minimax-h3-ref2va-turbo-8step-int8.safetensors`** (higher fidelity, v1.1) — auto-selected if `model_id` is omitted — following the official [MiniMax-H3 Full-Reference Prompt Writing Guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md). The runner loads `minimax_h3_ref2va_pruned_int8_convrot.safetensors` + the LightX2V Turbo LoRA (`208` merged/attached layers, Euler CFG=1.0, `shift_v=6.0`/`shift_a=3.0` for 768p LoRAs) and encodes `<Picture i>: <vision>` and `<Audio 1>: ` directly into Qwen3-VL + DiT `PackedLayout`:
 
 Six required sections in exact order:
 1. **`subject_definitions:`** — Define `<Subject N>`, `<Picture N>`, `<Audio N>`:

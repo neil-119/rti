@@ -41,8 +41,63 @@ export const SAFETENSORS_MODEL_CATALOG: SafetensorsCatalogModel[] = [
       'multidiffusion-long-take'
     ],
     description:
-      'Recommended default for synced 24 fps video + 32 kHz stereo audio with MovieRoll MultiDiffusion (16-60s), HieraKV, and latent-tail chaining.',
+      'Recommended default for fastest 4-step synced 24 fps video + 32 kHz stereo audio (T2VA/I2VA/FL2VA) with MovieRoll MultiDiffusion (16-60s), HieraKV, and latent-tail chaining. Does NOT support voice cloning or multi-image <Picture> swaps; use minimax-h3-ref2va-turbo-4step-int8.safetensors when voice cloning or reference identity lock is needed.',
     recommended_defaults: { duration_sec: 10, aspect_ratio: '16:9', steps: 4 }
+  },
+  {
+    model_id: 'minimax-h3-ref2va-turbo-4step-int8.safetensors',
+    id: 'minimax-h3-ref2va-turbo-4step-int8.safetensors',
+    family: 'LightX2V MiniMax-H3 Ref2VA Turbo 4-Step (Voice Cloning & Multi-Reference)',
+    modality: 'video+audio',
+    weights_format: 'safetensors',
+    quantization: 'INT8 ConvRot Ref2VA base + BF16 LightX2V 4-step v1.0 768p LoRA safetensors',
+    recommended: true,
+    files: [
+      'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
+      'minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors',
+      'minimax_h3_video_vae_int8_convrot.safetensors',
+      'minimax_h3_audio_vae_fp32.safetensors',
+      'qwen3vl_32b_minimax_h3_int8_convrot.safetensors'
+    ],
+    capabilities: [
+      'reference-to-video-audio',
+      'multi-image-reference',
+      'native-voice-cloning',
+      'reference-voice-lipsync',
+      '768p-turbo-4step',
+      'native-speech-audio'
+    ],
+    description:
+      'Recommended default whenever you need native <Audio 1> voice cloning, lip-sync, or longer-horizon multi-image (<Picture 1..9>) character/style consistency. Fast 4-step Euler flow-matching (CFG=1.0, shift_v=6.0 / shift_a=3.0).',
+    recommended_defaults: { duration_sec: 5, aspect_ratio: '16:9', steps: 4 }
+  },
+  {
+    model_id: 'minimax-h3-ref2va-turbo-8step-int8.safetensors',
+    id: 'minimax-h3-ref2va-turbo-8step-int8.safetensors',
+    family: 'LightX2V MiniMax-H3 Ref2VA Turbo 8-Step (High-Fidelity Voice Cloning)',
+    modality: 'video+audio',
+    weights_format: 'safetensors',
+    quantization: 'INT8 ConvRot Ref2VA base + BF16 LightX2V 8-step v1.1 768p LoRA safetensors',
+    recommended: true,
+    files: [
+      'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
+      'minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors',
+      'minimax_h3_video_vae_int8_convrot.safetensors',
+      'minimax_h3_audio_vae_fp32.safetensors',
+      'qwen3vl_32b_minimax_h3_int8_convrot.safetensors'
+    ],
+    capabilities: [
+      'reference-to-video-audio',
+      'multi-image-reference',
+      'native-voice-cloning',
+      'reference-voice-lipsync',
+      '768p-turbo-8step',
+      'high-fidelity-cinema',
+      'native-speech-audio'
+    ],
+    description:
+      'Higher-fidelity 8-step LightX2V Ref2VA Turbo (v1.1 768p LoRA) for crisp lip-synced <Audio 1> voice cloning and multi-image (<Picture 1..9>) reference consistency.',
+    recommended_defaults: { duration_sec: 5, aspect_ratio: '16:9', steps: 8 }
   },
   {
     model_id: 'minimax-h3-pi-2step-dwd-int8.safetensors',
@@ -321,6 +376,9 @@ export const ALLOWED_MODEL_FAMILY_IDS: ReadonlySet<string> = new Set([
   'minimax-h3-fastvideo',
   'minimax-h3-fl2va',
   'minimax-h3-ref2va',
+  'minimax-h3-ref2va-turbo-4step',
+  'minimax-h3-ref2va-turbo-8step',
+  'lightx2v-ref2va-turbo',
   'pi-h3',
   'wan-2.1',
   'ltx-video',

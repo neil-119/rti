@@ -586,8 +586,8 @@ let activeModalityFilter = "recommended";
 
 const MODEL_CATEGORY_META = {
   recommended: {
-    title: "Recommended Standard",
-    subtitle: "Our default, production-tested 4-model stack: pi-H3 1.5 (Video), SenseNova-U1.6 (Image Gen & Editing), ACE Music V1 Flash (Music), and Ming 3.0 TTS (Voice).",
+    title: "Studio Packs & Recommended",
+    subtitle: "Pick a workflow pack — Voice-Cloned Cinema (LightX2V Ref2VA Turbo), Fast Cinema (pi-H3 1.5), Images, Audio, or 4K Restoration.",
     showHero: true,
   },
   video: {
@@ -705,47 +705,242 @@ async function refreshModels() {
   }
 }
 
-function updateRecommendedPillarStatus(models) {
-  const setStatus = (id, model) => {
-    const el = document.getElementById(id);
-    if (!el || !model) return;
-    const req = model.quants.filter(q => q.recommended_for !== "optional_companion");
-    const allDone = req.length > 0 && req.every(q => q.is_downloaded);
-    const anyDone = model.quants.some(q => q.is_downloaded);
-    if (allDone) {
-      el.textContent = "✓ Ready";
-      el.className = "pillar-status ready";
-    } else if (anyDone) {
-      el.textContent = "Partial";
-      el.className = "pillar-status partial";
-    } else {
-      el.textContent = "Not Installed";
-      el.className = "pillar-status";
+const STUDIO_PACKS = [
+  {
+    id: "voice-cinema",
+    icon: "🎭",
+    name: "Voice-Cloned Cinema",
+    badge: "Voice Clone + Refs",
+    badgeClass: "voice-pack",
+    description: "Native <Audio 1> lip-synced voice cloning & multi-image (<Picture 1..9>) character/world consistency with LightX2V Ref2VA Turbo 4-Step (768p).",
+    bestFor: "Dialogue scenes, recurring anime/film characters, voice cloning",
+    category: "video",
+    items: [
+      { modelId: "minimax-h3-ref2va-turbo-4step", quantId: "lightx2v_ref2v_turbo_4step_bf16" },
+      { modelId: "minimax-h3-ref2va-turbo-4step", quantId: "ref2va_pruned_int8_convrot" },
+      { modelId: "minimax-h3-ref2va-turbo-4step", quantId: "qwen3vl_32b_minimax_h3_int8_convrot" },
+      { modelId: "minimax-h3-ref2va-turbo-4step", quantId: "minimax_h3_video_vae_int8_convrot" },
+      { modelId: "minimax-h3-ref2va-turbo-4step", quantId: "minimax_h3_audio_vae_fp32" }
+    ]
+  },
+  {
+    id: "fast-cinema",
+    icon: "⚡",
+    name: "Fast Cinema",
+    badge: "Fastest Video",
+    badgeClass: "fast-pack",
+    description: "Ultra-fast 2–4 step video+audio without voice cloning via Lakonik pi-H3 1.5 DWD. Skips the 36-layer Video VAE and supports 16–60s continuous MovieRoll takes.",
+    bestFor: "Rapid cuts, I2V/FL2V shots, long continuous scenes",
+    category: "video",
+    items: [
+      { modelId: "minimax-h3-pi-4step-dwd", quantId: "pi_h3_4step_dwd_int8_convrot" },
+      { modelId: "minimax-h3-pi-2step-dwd", quantId: "pi_h3_2step_dwd_int8_convrot" },
+      { modelId: "minimax-h3-pi-4step-dwd", quantId: "fl2va_pruned_int8_convrot" },
+      { modelId: "minimax-h3-pi-4step-dwd", quantId: "qwen3vl_32b_minimax_h3_int8_convrot" },
+      { modelId: "minimax-h3-pi-4step-dwd", quantId: "minimax_h3_audio_vae_fp32" }
+    ]
+  },
+  {
+    id: "concept-lab",
+    icon: "🎨",
+    name: "Concept & Keyframe Lab",
+    badge: "Images & Edits",
+    badgeClass: "image-pack",
+    description: "Native 4K text-to-image generation and multi-reference keyframe editing via SenseNova-U1.6-8B-MoT with fast 8-step LoRA.",
+    bestFor: "Character sheets, scene keyframes, style locking before video",
+    category: "image",
+    items: [
+      { modelId: "sensenova-u1.6-8b-mot", quantId: "sensenova_u16_int8_convrot" },
+      { modelId: "sensenova-u1.6-8b-mot", quantId: "sensenova_u16_lora_8step" }
+    ]
+  },
+  {
+    id: "audio-studio",
+    icon: "🎵",
+    name: "Music & Voice Studio",
+    badge: "Audio Only",
+    badgeClass: "audio-pack",
+    description: "Standalone audio production: 48 kHz stereo scores/songs up to 10 min (ACE Music V1 Flash) plus 44.1 kHz zero-shot voice cloning TTS (Ming 3.0).",
+    bestFor: "Soundtracks, vocal tracks, narration & podcasts (no video GPU needed)",
+    category: "audio",
+    items: [
+      { modelId: "ace-music-v1-flash", quantId: "acemusic_v1_flash_bf16" },
+      { modelId: "ace-music-v1-flash", quantId: "acemusic_v1_flash_lm_bf16" },
+      { modelId: "ace-music-v1-flash", quantId: "acemusic_v1_flash_decoder_f32" },
+      { modelId: "ming-3.0-tts-0.5b", quantId: "ming_3_0_tts_0_5b_bf16" },
+      { modelId: "ming-3.0-tts-0.5b", quantId: "ming_3_0_tts_campplus_safetensors" }
+    ]
+  },
+  {
+    id: "restoration-4k",
+    icon: "✨",
+    name: "4K Restoration Pack",
+    badge: "Upscale",
+    badgeClass: "upscale-pack",
+    description: "1-step temporal video & image super-resolution using SeedVR2 3B NaDiT with wavelet color lock and causal VAE slicing.",
+    bestFor: "Crisp 1080p/4K finishing passes without skin shimmer",
+    category: "video",
+    items: [
+      { modelId: "seedvr2", quantId: "seedvr2_3b_int8_convrot" }
+    ]
+  },
+  {
+    id: "full-studio",
+    icon: "★",
+    name: "Complete Studio Stack",
+    badge: "All-in-One",
+    badgeClass: "full-pack",
+    description: "Auto-calibrated bundle pairing video, image gen/editing, music, and TTS tuned automatically to your detected GPU VRAM.",
+    bestFor: "End-to-end AI filmmaking on one workstation or Spark",
+    category: "recommended",
+    autoBundle: true
+  }
+];
+
+function resolvePackEntries(pack, models) {
+  const seen = new Set();
+  const resolved = [];
+  for (const item of pack.items || []) {
+    const model = (models || []).find(m => m.id === item.modelId);
+    if (!model) continue;
+    const quant = (model.quants || []).find(q => q.quant_id === item.quantId);
+    if (!quant) continue;
+    if (seen.has(quant.filename)) continue;
+    seen.add(quant.filename);
+    resolved.push({ modelId: model.id, modelName: model.name, quant });
+  }
+  return resolved;
+}
+
+async function installStudioPack(pack, btnEl) {
+  if (pack.autoBundle) {
+    await applyAutoMode("parallelism", { autoDownload: true });
+    return;
+  }
+  const models = cachedCatalog?.models || [];
+  const entries = resolvePackEntries(pack, models);
+  const missing = entries.filter(e => !e.quant.is_downloaded);
+  if (missing.length === 0) {
+    showToast(`${pack.name} is already installed and ready!`, "success");
+    return;
+  }
+  if (!invoke) {
+    showToast("Tauri desktop context required for pack downloads.", "error", "Environment Error");
+    return;
+  }
+  if (btnEl) btnEl.disabled = true;
+  showToast(`Installing ${pack.name} (${missing.length} safetensors file${missing.length === 1 ? "" : "s"})...`, "info", "Pack Install Started");
+  let succeeded = 0;
+  for (let i = 0; i < missing.length; i++) {
+    const e = missing[i];
+    if (btnEl) {
+      btnEl.innerHTML = `<div class="spinner" style="display:inline-block;width:12px;height:12px;margin-right:6px;"></div> ${i + 1}/${missing.length}: ${escapeHtml(e.quant.filename.slice(0, 22))}...`;
     }
-  };
-  const pi4 = models.find(m => m.id === "minimax-h3-pi-4step-dwd");
-  const pi2 = models.find(m => m.id === "minimax-h3-pi-2step-dwd");
-  setStatus("pillar-status-pih3", pi4?.quants.every(q => q.is_downloaded) ? pi4 : (pi2 || pi4));
-  const sensenova = models.find(m => m.id === "sensenova-u1.6-8b-mot");
-  const snEl = document.getElementById("pillar-status-sensenova");
-  if (snEl && sensenova) {
-    const primaryDone = sensenova.quants.some(
-      q => q.is_downloaded && !q.quant_id.includes("lora")
-    );
-    const anyDone = sensenova.quants.some(q => q.is_downloaded);
-    if (primaryDone) {
-      snEl.textContent = "✓ Ready";
-      snEl.className = "pillar-status ready";
-    } else if (anyDone) {
-      snEl.textContent = "Partial";
-      snEl.className = "pillar-status partial";
-    } else {
-      snEl.textContent = "Not Installed";
-      snEl.className = "pillar-status";
+    try {
+      await invoke("download_model", { modelId: e.modelId, quantId: e.quant.quant_id });
+      succeeded++;
+    } catch (err) {
+      showToast(`Failed downloading ${e.quant.filename}: ${err}`, "error");
     }
   }
-  setStatus("pillar-status-acemusic", models.find(m => m.id === "ace-music-v1-flash"));
-  setStatus("pillar-status-mingtts", models.find(m => m.id === "ming-3.0-tts-0.5b"));
+  if (succeeded > 0) {
+    showToast(`${pack.name}: downloaded ${succeeded}/${missing.length} file(s).`, succeeded === missing.length ? "success" : "info", "Pack Updated");
+  }
+  await refreshModels();
+}
+
+function renderStudioPacks(models) {
+  const grid = document.getElementById("studio-packs-grid");
+  if (!grid) return;
+  grid.innerHTML = "";
+
+  for (const pack of STUDIO_PACKS) {
+    const card = document.createElement("div");
+    card.className = `studio-pack-card${pack.autoBundle ? " is-featured" : ""}`;
+
+    let statusHtml = `<span class="pack-status">Auto-Calibrated</span>`;
+    let metaLine = "Tunes quantizations to your GPU VRAM";
+    let btnLabel = "★ Setup Full Stack";
+    let btnDisabled = false;
+    let isReady = false;
+
+    if (!pack.autoBundle) {
+      const entries = resolvePackEntries(pack, models);
+      const totalGb = entries.reduce((sum, e) => sum + (e.quant.size_gb || 0), 0);
+      const doneEntries = entries.filter(e => e.quant.is_downloaded);
+      const missingEntries = entries.filter(e => !e.quant.is_downloaded);
+      const remainingGb = missingEntries.reduce((sum, e) => sum + (e.quant.size_gb || 0), 0);
+      const anyIncompat = missingEntries.some(e => !e.quant.is_compatible);
+
+      if (entries.length > 0 && missingEntries.length === 0) {
+        isReady = true;
+        statusHtml = `<span class="pack-status ready">✓ Ready</span>`;
+        metaLine = `${totalGb.toFixed(1)} GB installed`;
+        btnLabel = "✓ Installed";
+        btnDisabled = true;
+      } else if (doneEntries.length > 0) {
+        statusHtml = `<span class="pack-status partial">${doneEntries.length}/${entries.length} Installed</span>`;
+        metaLine = `${remainingGb.toFixed(1)} GB remaining (${totalGb.toFixed(1)} GB total)`;
+        btnLabel = anyIncompat ? `Install (${remainingGb.toFixed(1)} GB · Check VRAM)` : `⬇ Finish Pack (${remainingGb.toFixed(1)} GB)`;
+      } else {
+        statusHtml = anyIncompat
+          ? `<span class="pack-status warn">Check VRAM</span>`
+          : `<span class="pack-status">${entries.length} files</span>`;
+        metaLine = `${totalGb.toFixed(1)} GB total (.safetensors only)`;
+        btnLabel = `⬇ Install Pack (${totalGb.toFixed(1)} GB)`;
+      }
+    }
+
+    card.innerHTML = `
+      <div class="pack-head">
+        <div class="pack-title-row">
+          <span class="pack-icon">${pack.icon}</span>
+          <strong>${escapeHtml(pack.name)}</strong>
+        </div>
+        ${statusHtml}
+      </div>
+      <div class="pack-badge-row">
+        <span class="pack-badge ${pack.badgeClass}">${escapeHtml(pack.badge)}</span>
+      </div>
+      <p class="pack-desc">${escapeHtml(pack.description)}</p>
+      <div class="pack-bestfor"><span>Best for:</span> ${escapeHtml(pack.bestFor)}</div>
+      <div class="pack-foot">
+        <span class="pack-size">${escapeHtml(metaLine)}</span>
+      </div>
+    `;
+
+    const actions = document.createElement("div");
+    actions.className = "pack-actions";
+    const installBtn = document.createElement("button");
+    installBtn.type = "button";
+    installBtn.className = isReady ? "btn-secondary btn-sm pack-install-btn is-ready" : (pack.autoBundle ? "submit btn-sm pack-install-btn" : "btn-family-install pack-install-btn");
+    installBtn.textContent = btnLabel;
+    installBtn.disabled = btnDisabled;
+    installBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      installStudioPack(pack, installBtn);
+    });
+    actions.appendChild(installBtn);
+
+    if (!pack.autoBundle) {
+      const browseBtn = document.createElement("button");
+      browseBtn.type = "button";
+      browseBtn.className = "link-btn";
+      browseBtn.textContent = "Browse";
+      browseBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        document.querySelector(`.tab[data-model-category="${pack.category}"]`)?.click();
+      });
+      actions.appendChild(browseBtn);
+    }
+
+    card.appendChild(actions);
+    grid.appendChild(card);
+  }
+}
+
+function updateRecommendedPillarStatus(models) {
+  renderStudioPacks(models);
 }
 
 function updateStatusQuickstartVisibility(models) {
@@ -810,11 +1005,17 @@ function renderModelCatalog(catalog) {
 
     const header = document.createElement("div");
     header.className = "model-header";
+    const roleTag = model.id.startsWith("minimax-h3-ref2va-turbo")
+      ? '<span class="pack-badge voice-pack">Voice Clone + Refs</span>'
+      : model.id.startsWith("minimax-h3-pi-")
+        ? '<span class="pack-badge fast-pack">Fastest Video (No Voice Clone)</span>'
+        : "";
     header.innerHTML = `
       <div>
         <div class="model-title-group">
           <h3>${escapeHtml(model.name)}</h3>
           ${model.is_preferred ? '<span class="model-badge recommended">★ Recommended</span>' : ""}
+          ${roleTag}
           <span class="model-badge ${modClass}">${escapeHtml(model.modality)}</span>
           ${allDownloaded ? '<span class="badge-compat">✓ Ready</span>' : someDownloaded ? '<span class="badge-partial">Partially Installed</span>' : ""}
         </div>
@@ -838,6 +1039,8 @@ function renderModelCatalog(catalog) {
     const supportedFamilies = [
       "minimax-h3-pi-4step-dwd",
       "minimax-h3-pi-2step-dwd",
+      "minimax-h3-ref2va-turbo-4step",
+      "minimax-h3-ref2va-turbo-8step",
       "ace-music-v1-flash",
       "ming-3.0-tts-0.5b",
       "ace-step-1.5",
@@ -868,15 +1071,19 @@ function renderModelCatalog(catalog) {
           : `Install Complete Family`;
         familyBtn.onclick = () => installModelFamily(model.id, familyBtn);
 
-        const bundleDesc = model.id === "minimax-h3-pi-4step-dwd"
-          ? "Downloads pi-H3 1.5 4-Step DWD adapter + shared MiniMax-H3 base DiT, Qwen3-VL, and Audio/Video VAEs."
-          : model.id === "minimax-h3-pi-2step-dwd"
-            ? "Downloads pi-H3 1.5 2-Step DWD adapter + shared MiniMax-H3 base DiT, Qwen3-VL, and Audio/Video VAEs."
-            : model.id === "ace-music-v1-flash"
-              ? "Downloads FlowText2Music DiT, Looped Qwen3.5-2B LM, and EAR_VAE2 48 kHz spectral decoder."
-              : model.id === "ming-3.0-tts-0.5b"
-                ? "Downloads Ming 3.0 TTS BF16 weights + CAM++ zero-shot voice cloning encoder."
-                : "Downloads calibrated weights and required companions for this GPU (skips already-cached files).";
+        const bundleDesc = model.id === "minimax-h3-ref2va-turbo-4step"
+          ? "Downloads LightX2V Ref2VA Turbo 4-Step v1.0 768p LoRA + shared Ref2VA base DiT, Qwen3-VL, Video VAE, and Audio VAE."
+          : model.id === "minimax-h3-ref2va-turbo-8step"
+            ? "Downloads LightX2V Ref2VA Turbo 8-Step v1.1 768p LoRA + shared Ref2VA base DiT, Qwen3-VL, Video VAE, and Audio VAE."
+            : model.id === "minimax-h3-pi-4step-dwd"
+              ? "Downloads pi-H3 1.5 4-Step DWD adapter + shared MiniMax-H3 base DiT, Qwen3-VL, and Audio/Video VAEs."
+              : model.id === "minimax-h3-pi-2step-dwd"
+                ? "Downloads pi-H3 1.5 2-Step DWD adapter + shared MiniMax-H3 base DiT, Qwen3-VL, and Audio/Video VAEs."
+                : model.id === "ace-music-v1-flash"
+                  ? "Downloads FlowText2Music DiT, Looped Qwen3.5-2B LM, and EAR_VAE2 48 kHz spectral decoder."
+                  : model.id === "ming-3.0-tts-0.5b"
+                    ? "Downloads Ming 3.0 TTS BF16 weights + CAM++ zero-shot voice cloning encoder."
+                    : "Downloads calibrated weights and required companions for this GPU (skips already-cached files).";
 
         familyBar.innerHTML = `
           <div class="family-install-info">

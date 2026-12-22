@@ -128,7 +128,10 @@ pub fn get_models_directory(enclave_dir: &Path) -> PathBuf {
 /// Canonical storage subdirectory for model families that share base/companion weights on disk.
 pub fn canonical_storage_model_id(model_id: &str) -> &str {
     match model_id {
-        "minimax-h3-pi-2step-dwd" | "minimax-h3-pi-4step-dwd" => "minimax-h3",
+        "minimax-h3-pi-2step-dwd"
+        | "minimax-h3-pi-4step-dwd"
+        | "minimax-h3-ref2va-turbo-4step"
+        | "minimax-h3-ref2va-turbo-8step" => "minimax-h3",
         "ace-music-v1-flash" | "ace-music-v1-flash.safetensors" | "acemusic-flash" => {
             "ace-music-v1-flash"
         }
@@ -504,6 +507,57 @@ pub fn get_auto_download_plan(
         });
     }
 
+    if lower_family.contains("ref2va-turbo-8step")
+        || lower_family.contains("ref2v-turbo-8step")
+        || lower_family.contains("ref2va_turbo_8step")
+    {
+        let r8 = find_model(
+            &catalog,
+            "minimax-h3-ref2va-turbo-8step",
+            "LightX2V Ref2VA Turbo 8-Step model definition not found",
+        )?;
+        let adapter = find_quant(r8, "lightx2v_ref2v_turbo_8step_bf16")
+            .ok_or_else(|| "LightX2V Ref2VA Turbo 8-step LoRA quant not found".to_string())?;
+        let companions = r8.quants.iter().filter(|q| q.quant_id != adapter.quant_id).cloned().collect();
+        let explanation = format!(
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected LightX2V Ref2VA Turbo 8-Step v1.1 768p LoRA ({:.2} GB) + shared MiniMax-H3 Ref2VA INT8 base & Qwen3-VL/Video/Audio VAE companions for higher-fidelity <Audio 1> voice cloning and multi-image consistency.",
+            specs.gpu_name, specs.gpu_vram_gb, adapter.size_gb
+        );
+        return Ok(AutoDownloadPlan {
+            family: "minimax-h3-ref2va-turbo-8step".to_string(),
+            fast_prototyping_quant: adapter.clone(),
+            studio_quality_quant: adapter,
+            companion_files: companions,
+            explanation,
+        });
+    }
+
+    if lower_family.contains("ref2va-turbo")
+        || lower_family.contains("ref2v-turbo")
+        || lower_family.contains("ref2va_turbo")
+        || lower_family.contains("lightx2v")
+    {
+        let r4 = find_model(
+            &catalog,
+            "minimax-h3-ref2va-turbo-4step",
+            "LightX2V Ref2VA Turbo 4-Step model definition not found",
+        )?;
+        let adapter = find_quant(r4, "lightx2v_ref2v_turbo_4step_bf16")
+            .ok_or_else(|| "LightX2V Ref2VA Turbo 4-step LoRA quant not found".to_string())?;
+        let companions = r4.quants.iter().filter(|q| q.quant_id != adapter.quant_id).cloned().collect();
+        let explanation = format!(
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected LightX2V Ref2VA Turbo 4-Step v1.0 768p LoRA ({:.2} GB) + shared MiniMax-H3 Ref2VA INT8 base & Qwen3-VL/Video/Audio VAE companions for fast 4-step <Audio 1> voice cloning and multi-image consistency.",
+            specs.gpu_name, specs.gpu_vram_gb, adapter.size_gb
+        );
+        return Ok(AutoDownloadPlan {
+            family: "minimax-h3-ref2va-turbo-4step".to_string(),
+            fast_prototyping_quant: adapter.clone(),
+            studio_quality_quant: adapter,
+            companion_files: companions,
+            explanation,
+        });
+    }
+
     if lower_family.contains("pi-4step-dwd") || lower_family.contains("4step-dwd") || lower_family.contains("4step_dwd") {
         let pih3_4 = find_model(&catalog, "minimax-h3-pi-4step-dwd", "Lakonik pi-H3 4-Step DWD model definition not found")?;
         let adapter = find_quant(pih3_4, "pi_h3_4step_dwd_int8_convrot")
@@ -762,6 +816,17 @@ mod tests {
         let vanilla_plan = get_auto_download_plan("minimax-h3", &specs, &temp_dir).unwrap();
         assert_eq!(vanilla_plan.family, "minimax-h3");
         assert_eq!(vanilla_plan.fast_prototyping_quant.quant_id, "fl2va_pruned_int8_convrot");
+
+        let r4_plan = get_auto_download_plan("minimax-h3-ref2va-turbo-4step", &specs, &temp_dir).unwrap();
+        assert_eq!(r4_plan.family, "minimax-h3-ref2va-turbo-4step");
+        assert_eq!(r4_plan.fast_prototyping_quant.quant_id, "lightx2v_ref2v_turbo_4step_bf16");
+        assert!(r4_plan.companion_files.iter().any(|q| q.quant_id == "ref2va_pruned_int8_convrot"));
+        assert!(r4_plan.companion_files.iter().any(|q| q.quant_id == "minimax_h3_video_vae_int8_convrot"));
+        assert!(r4_plan.companion_files.iter().any(|q| q.quant_id == "minimax_h3_audio_vae_fp32"));
+
+        let r8_plan = get_auto_download_plan("minimax-h3-ref2va-turbo-8step", &specs, &temp_dir).unwrap();
+        assert_eq!(r8_plan.family, "minimax-h3-ref2va-turbo-8step");
+        assert_eq!(r8_plan.studio_quality_quant.quant_id, "lightx2v_ref2v_turbo_8step_bf16");
     }
 
     #[test]

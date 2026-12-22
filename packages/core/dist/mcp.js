@@ -1,4 +1,4 @@
-import { MCP_PROTOCOL_VERSION, MCP_TOOLS, mcpToolError, SAFETENSORS_MODEL_CATALOG, validateSafetensorsModelId, validateSafetensorsPolicy, validateToolArgs } from '@rti/protocol';
+import { MCP_PROTOCOL_VERSION, MCP_TOOLS, mcpToolError, RTI_MCP_INSTRUCTIONS, SAFETENSORS_MODEL_CATALOG, validateSafetensorsModelId, validateSafetensorsPolicy, validateToolArgs } from '@rti/protocol';
 export const CORE_MCP_TOOL_NAMES = new Set([
     'rti_list_runners',
     'rti_get_model_catalog',
@@ -27,7 +27,7 @@ const TOOL_SCHEMA_MAP = new Map(MCP_TOOLS.map((t) => [t.name, t]));
 function nowSec() {
     return Math.floor(Date.now() / 1000);
 }
-export function resolveDefaultModelId(toolName, rawModelId) {
+export function resolveDefaultModelId(toolName, rawModelId, args) {
     if (typeof rawModelId === 'string' && rawModelId.trim()) {
         return rawModelId.trim();
     }
@@ -39,8 +39,15 @@ export function resolveDefaultModelId(toolName, rawModelId) {
             return 'ace-music-v1-flash.safetensors';
         case 'rti_upscale_take':
             return 'seedvr2-3b-int8-convrot.safetensors';
-        default:
+        default: {
+            const hasRefAudio = typeof args?.reference_audio_path === 'string' && args.reference_audio_path.trim().length > 0;
+            const hasRefImages = Array.isArray(args?.reference_image_paths) &&
+                args.reference_image_paths.some((v) => typeof v === 'string' && v.trim().length > 0);
+            if (hasRefAudio || hasRefImages) {
+                return 'minimax-h3-ref2va-turbo-4step-int8.safetensors';
+            }
             return 'minimax-h3-pi-4step-dwd-int8.safetensors';
+        }
     }
 }
 export async function executeCoreMcpTool(store, auth, baseUrl, name, args) {
@@ -73,7 +80,7 @@ export async function executeCoreMcpTool(store, auth, baseUrl, name, args) {
             const now = nowSec();
             const takeId = globalThis.crypto.randomUUID();
             const jobId = globalThis.crypto.randomUUID();
-            const modelId = resolveDefaultModelId(name, args.model_id);
+            const modelId = resolveDefaultModelId(name, args.model_id, args);
             validateSafetensorsModelId(modelId);
             validateSafetensorsPolicy({ ...args, model_id: modelId });
             let sourceAssetId = typeof args.source_asset_id === 'string' ? args.source_asset_id.trim() : '';
@@ -210,7 +217,8 @@ export function createMcpJsonRpcHandler(opts) {
                     result: {
                         protocolVersion: MCP_PROTOCOL_VERSION,
                         capabilities: { tools: {}, resources: {} },
-                        serverInfo: { name: opts.serverName, version: opts.serverVersion }
+                        serverInfo: { name: opts.serverName, version: opts.serverVersion },
+                        instructions: opts.instructions ?? RTI_MCP_INSTRUCTIONS
                     }
                 };
             }

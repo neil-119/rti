@@ -32,6 +32,14 @@ pub struct MiniMaxChainedOptions<'a> {
     /// When present, overlays the base FL2VA DiT, samples with the `pi-Flow` Euler ODE schedule (`steps = 2` or `4`),
     /// and decodes pixels directly from the final step via `SolH3DWDHead` (skipping the 36-layer Video VAE).
     pub dwd_adapter_path: Option<&'a Path>,
+    /// Optional path to a LightX2V MiniMax-H3 Turbo LoRA adapter (e.g.
+    /// `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors` or
+    /// `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors`).
+    /// When present (without `dwd_adapter_path`), merges the LoRA onto the Ref2VA/FL2VA DiT,
+    /// samples with `lightx2v_turbo_sigmas` + `euler_flow_step` (CFG = 1.0), and decodes through
+    /// the full 36-layer Video VAE + 32 kHz BigVGAN Audio VAE (preserving `<Audio 1>` voice cloning
+    /// and multi-image `<Picture>` reference consistency).
+    pub lora_adapter_path: Option<&'a Path>,
     pub seed: Option<u64>,
     pub continuation: bool,
     pub enable_scene_cuts: bool,
@@ -578,6 +586,37 @@ pub fn piflow_sigmas(
     sigmas
 }
 
+/// Returns `(shift_video, shift_audio)` recommended by LightX2V `Minimax-H3-Turbo`:
+/// - `768p` checkpoints (`v1.0`/`v1.1` 768p): `(6.0, 3.0)`
+/// - `544p` checkpoints (`v0.1` / non-768p): `(12.0, 3.0)`
+pub fn lightx2v_turbo_shifts(adapter_path: Option<&Path>) -> (f64, f64) {
+    let is_768p = adapter_path
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase().contains("768p"))
+        .unwrap_or(false);
+    if is_768p {
+        (6.0, 3.0)
+    } else {
+        (12.0, 3.0)
+    }
+}
+
+/// Generates the exact LightX2V `Minimax-H3-Turbo` shifted Euler sigma schedule:
+/// `q_i = (N - i) / N` for `i = 0..N-1`, `sigma_i = (shift * q_i) / (1 + (shift - 1) * q_i)`,
+/// terminated with `0.0` (`N + 1` entries, `N` NFEs).
+pub fn lightx2v_turbo_sigmas(steps: usize, shift: f64) -> Vec<f64> {
+    let n = steps.max(1);
+    let mut sigmas = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let q = (n - i) as f64 / (n as f64);
+        let sigma = (shift * q) / (1.0 + (shift - 1.0) * q);
+        sigmas.push(sigma);
+    }
+    sigmas.push(0.0);
+    sigmas
+}
+
 /// Performs one 1st-order Flow Euler ODE step in MiniMax `CONST` parameterization
 /// (`denoised = x + v_pred * sigma`, derivative `d = -v_pred`, `x_next = x + (sigma - sigma_next) * v_pred`).
 pub fn euler_flow_step(
@@ -841,6 +880,49 @@ mod tests {
         for (a, b) in sa4_shifted.iter().zip(sa4_direct.iter()) {
             assert!((a - b).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn test_lightx2v_turbo_shifts_and_sigmas() {
+        assert_eq!(
+            lightx2v_turbo_shifts(Some(Path::new("minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"))),
+            (6.0, 3.0)
+        );
+        assert_eq!(
+            lightx2v_turbo_shifts(Some(Path::new("minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors"))),
+            (6.0, 3.0)
+        );
+        assert_eq!(
+            lightx2v_turbo_shifts(Some(Path::new("minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"))),
+            (12.0, 3.0)
+        );
+
+        // ModelTC README example: NFE=4, shift_v=12 -> [1, 0.9730, 0.9231, 0.8000, 0]
+        let sv12 = lightx2v_turbo_sigmas(4, 12.0);
+        assert_eq!(sv12.len(), 5);
+        assert!((sv12[0] - 1.0).abs() < 1e-9);
+        assert!((sv12[1] - (9.0 / 9.25)).abs() < 1e-9);
+        assert!((sv12[2] - (6.0 / 6.5)).abs() < 1e-9);
+        assert!((sv12[3] - 0.8).abs() < 1e-9);
+        assert_eq!(sv12[4], 0.0);
+
+        // NFE=4, shift_a=3 -> [1, 0.9000, 0.7500, 0.5000, 0]
+        let sa3 = lightx2v_turbo_sigmas(4, 3.0);
+        assert_eq!(sa3.len(), 5);
+        assert!((sa3[0] - 1.0).abs() < 1e-9);
+        assert!((sa3[1] - 0.9).abs() < 1e-9);
+        assert!((sa3[2] - 0.75).abs() < 1e-9);
+        assert!((sa3[3] - 0.5).abs() < 1e-9);
+        assert_eq!(sa3[4], 0.0);
+
+        // 768p NFE=4, shift_v=6 -> [1, 0.9474, 0.8571, 0.6667, 0]
+        let sv6 = lightx2v_turbo_sigmas(4, 6.0);
+        assert_eq!(sv6.len(), 5);
+        assert!((sv6[0] - 1.0).abs() < 1e-9);
+        assert!((sv6[1] - (4.5 / 4.75)).abs() < 1e-9);
+        assert!((sv6[2] - (3.0 / 3.5)).abs() < 1e-9);
+        assert!((sv6[3] - (1.5 / 2.25)).abs() < 1e-9);
+        assert_eq!(sv6[4], 0.0);
     }
 
     #[test]

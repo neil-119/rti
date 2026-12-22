@@ -1,3 +1,20 @@
+export const RTI_MCP_INSTRUCTIONS = [
+    'RTI MCP Server — Pure-Rust, strictly .safetensors-only local GPU media studio.',
+    '',
+    'MODEL SELECTION GUIDE (ask/guide the user before queueing video):',
+    '- Video WITH native voice cloning (<Audio 1>) or multi-image character/world references (<Picture 1..9>): use `minimax-h3-ref2va-turbo-4step-int8.safetensors` (fast 4-step 768p Turbo, default when refs/audio are provided) or `minimax-h3-ref2va-turbo-8step-int8.safetensors` (higher fidelity 8-step v1.1 Turbo).',
+    '- Fastest video WITHOUT voice cloning (T2VA / I2VA / FL2VA / 16-60s MovieRoll MultiDiffusion): use `minimax-h3-pi-4step-dwd-int8.safetensors` (default) or `minimax-h3-pi-2step-dwd-int8.safetensors` (ultra-fast draft). Do NOT pass reference_audio_path or reference_image_paths to pi-H3 DWD.',
+    '- Still images & multi-reference keyframe editing (up to 4K): `sensenova-u1.6-int8-convrot.safetensors` via rti_generate_image / rti_edit_image.',
+    '- Music / film scores (48 kHz stereo, 5-600s): `ace-music-v1-flash.safetensors` (default) or `ace-step-1.5-turbo.safetensors` via rti_generate_music.',
+    '- Standalone TTS / zero-shot voice cloning (44.1 kHz): `ming-3.0-tts-0.5b` (enable_video: false, enable_speech: true).',
+    '- 4K restoration / upscaling: `seedvr2-3b-int8-convrot.safetensors` via rti_upscale_take (video preset: batch_size=49, temporal_overlap=9, tile_size=1024, color_fix="wavelet").',
+    '',
+    'STRICT MINIMAX-H3 PROMPT FORMAT (required for pi-H3 1.5 and LightX2V Ref2VA Turbo):',
+    '- T2VA / I2VA / FL2VA (pi-H3 1.5): For I2VA start line 1 with `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.` followed by a blank line, then strictly: `integrated_multimodal_description: [Shot 1] ...` (use `(S1)`/`(S2)` and `<d>[Language] Spoken text.</d>`), `overall_soundscape: ...` (or `N/A` if silent), and `non_diegetic_music: N/A` (generate music separately with ACE Music V1 Flash).',
+    '- Ref2VA (LightX2V Ref2VA Turbo): Must use the exact 6-section format: `subject_definitions:` (binding every <Picture N> and <Audio 1>), `summary:`, `retention_analysis:`, `detailed_description:` (referencing <Picture N>, <Audio 1>, and `<d>[Language] Spoken text.</d>`), `overall_soundscape:`, and `non_diegetic_music: N/A`.',
+    '- Align durations to the 17k+5 frame grid at 24 fps (~5.17s, 10.13s, 15.08s) and resolutions to multiples of 32 (e.g. 960x544, 1280x704, 1344x768).',
+    '- Strictly .safetensors-only; never specify .ckpt/.pt/.bin/.pth/.pickle.'
+].join('\n');
 export const VALID_CLIP_TRANSITIONS = [
     'cut',
     'dissolve',
@@ -50,7 +67,7 @@ export const MCP_TOOLS = [
     },
     {
         name: 'rti_generate_take',
-        description: 'Enqueue a video/audio/keyframe generation take on an available local GPU runner. Automatically validates .safetensors model policy and returns the created take_id and job_id.',
+        description: 'Enqueue a video/audio/keyframe generation take on an available local GPU runner (.safetensors only). Model choice: use `minimax-h3-ref2va-turbo-4step-int8.safetensors` (or `8step`) whenever you need native `<Audio 1>` voice cloning or multi-image `<Picture 1..9>` consistency; use `minimax-h3-pi-4step-dwd-int8.safetensors` (or `2step`) for fastest video without voice cloning. Follow strict MiniMax-H3 structured prompt formatting.',
         inputSchema: {
             type: 'object',
             required: ['prompt'],
@@ -58,13 +75,13 @@ export const MCP_TOOLS = [
                 label: { type: 'string', description: 'Human-readable shot title (e.g., "Shot 1 - Opening Pitch")' },
                 prompt: {
                     type: 'string',
-                    description: 'Detailed continuous visual & audio prompt describing one coherent camera shot (use separate takes + rti_extract_continuation for multi-shot sequences).'
+                    description: 'Strict MiniMax-H3 structured prompt. For pi-H3 1.5 (FL2VA/I2VA): optional alignment line (`For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.`) + `integrated_multimodal_description: [Shot 1] ...` + `overall_soundscape: ...` + `non_diegetic_music: N/A`. For LightX2V Ref2VA Turbo: 6 sections (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music: N/A`). Put spoken lines inside `<d>[Language] ...</d>` with `(S1)`/`(S2)`.'
                 },
                 action: { type: 'string', description: 'Generation action (default: "Generate")' },
                 runner_id: { type: 'string', description: 'Optional specific runner ID' },
                 model_id: {
                     type: 'string',
-                    description: 'Model checkpoint (.safetensors only, default: minimax-h3-fl2va-int8.safetensors)'
+                    description: 'Model checkpoint (.safetensors only). Auto-selects `minimax-h3-ref2va-turbo-4step-int8.safetensors` when reference_audio_path or reference_image_paths is passed, otherwise `minimax-h3-pi-4step-dwd-int8.safetensors`. Use `minimax-h3-ref2va-turbo-8step-int8.safetensors` for higher-fidelity voice cloning.'
                 },
                 aspect_ratio: {
                     type: 'string',
@@ -83,11 +100,11 @@ export const MCP_TOOLS = [
                 reference_image_paths: {
                     type: 'array',
                     items: { type: 'string' },
-                    description: 'Optional character/style reference image filenames or paths'
+                    description: 'Optional character/style reference images (<Picture 1..9>). Requires Ref2VA (`minimax-h3-ref2va-turbo-4step-int8.safetensors` or `8step`, auto-selected if model_id omitted); unsupported on pi-H3 DWD.'
                 },
                 reference_audio_path: {
                     type: 'string',
-                    description: 'Optional voice/lip-sync WAV filename or path'
+                    description: 'Optional <Audio 1> voice-cloning/lip-sync WAV (<= 15s). Requires Ref2VA (`minimax-h3-ref2va-turbo-4step-int8.safetensors` or `8step`, auto-selected if model_id omitted); unsupported on pi-H3 DWD.'
                 },
                 reference_audio_tail_path: {
                     type: 'string',

@@ -3,7 +3,7 @@ import type { CoreRtiStore } from './store.js';
 export declare const CORE_MCP_TOOL_NAMES: Set<string>;
 export declare const JOB_QUEUE_TOOLS: Set<string>;
 export declare const CORE_MCP_TOOLS: McpToolDefinition[];
-export declare function resolveDefaultModelId(toolName: string, rawModelId?: unknown): string;
+export declare function resolveDefaultModelId(toolName: string, rawModelId?: unknown, args?: Record<string, unknown>): string;
 export declare function executeCoreMcpTool(store: CoreRtiStore, auth: AuthContext, baseUrl: string, name: string, args: Record<string, unknown>): Promise<unknown>;
 export interface McpResourceReadResult {
     uri: string;
@@ -13,6 +13,7 @@ export interface McpResourceReadResult {
 export interface CreateMcpJsonRpcHandlerOptions<TCtx> {
     serverName: string;
     serverVersion: string;
+    instructions?: string;
     tools: McpToolDefinition[];
     resources: McpResourceDefinition[];
     executeTool: (ctx: TCtx, name: string, args: Record<string, unknown>) => Promise<unknown> | unknown;

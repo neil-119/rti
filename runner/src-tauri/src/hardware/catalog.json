@@ -146,6 +146,152 @@
     ]
   },
   {
+    "id": "minimax-h3-ref2va-turbo-4step",
+    "name": "LightX2V MiniMax-H3 Ref2VA Turbo 4-Step (Voice Clone & Refs)",
+    "modality": "Video",
+    "author": "LightX2V / MiniMax",
+    "description": "Fast 4-step 768p distilled Ref2VA video+audio with native <Audio 1> voice cloning, lip-sync, and multi-image <Picture 1..9> reference consistency. Shares Ref2VA base, Qwen3-VL, and Video/Audio VAEs on disk.",
+    "is_preferred": true,
+    "quants": [
+      {
+        "quant_id": "lightx2v_ref2v_turbo_4step_bf16",
+        "filename": "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+        "huggingface_repo": "lightx2v/Minimax-h3-Turbo",
+        "huggingface_path": "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+        "download_url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+        "precision": "BF16 LightX2V Ref2VA Turbo 4-Step v1.0 768p LoRA (ComfyUI)",
+        "size_gb": 1.82,
+        "min_vram_gb": 24.0,
+        "recommended_for": "preferred",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "ref2va_pruned_int8_convrot",
+        "filename": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Ref2VA Base DiT (Shared with MiniMax-H3)",
+        "size_gb": 19.53,
+        "min_vram_gb": 24.0,
+        "recommended_for": "required_base",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "qwen3vl_32b_minimax_h3_int8_convrot",
+        "filename": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Text/Vision Encoder (Qwen3-VL 32B)",
+        "size_gb": 25.28,
+        "min_vram_gb": 16.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "minimax_h3_video_vae_int8_convrot",
+        "filename": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Video VAE (Required for Ref2VA)",
+        "size_gb": 2.62,
+        "min_vram_gb": 4.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "minimax_h3_audio_vae_fp32",
+        "filename": "minimax_h3_audio_vae_fp32.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "vae/minimax_h3_audio_vae_fp32.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
+        "precision": "FP32 Stereo Audio VAE (32 kHz, Voice Cloning & Output)",
+        "size_gb": 0.56,
+        "min_vram_gb": 2.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3"]
+      }
+    ]
+  },
+  {
+    "id": "minimax-h3-ref2va-turbo-8step",
+    "name": "LightX2V MiniMax-H3 Ref2VA Turbo 8-Step (High Fidelity Voice Clone)",
+    "modality": "Video",
+    "author": "LightX2V / MiniMax",
+    "description": "Higher-fidelity 8-step 768p distilled Ref2VA video+audio with native <Audio 1> voice cloning, lip-sync, and multi-image <Picture 1..9> reference consistency (v1.1 LoRA). Shares Ref2VA base and companions on disk.",
+    "is_preferred": true,
+    "quants": [
+      {
+        "quant_id": "lightx2v_ref2v_turbo_8step_bf16",
+        "filename": "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
+        "huggingface_repo": "lightx2v/Minimax-h3-Turbo",
+        "huggingface_path": "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
+        "download_url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
+        "precision": "BF16 LightX2V Ref2VA Turbo 8-Step v1.1 768p LoRA (ComfyUI)",
+        "size_gb": 1.82,
+        "min_vram_gb": 24.0,
+        "recommended_for": "quality",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "ref2va_pruned_int8_convrot",
+        "filename": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Ref2VA Base DiT (Shared with MiniMax-H3)",
+        "size_gb": 19.53,
+        "min_vram_gb": 24.0,
+        "recommended_for": "required_base",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "qwen3vl_32b_minimax_h3_int8_convrot",
+        "filename": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Text/Vision Encoder (Qwen3-VL 32B)",
+        "size_gb": 25.28,
+        "min_vram_gb": 16.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "minimax_h3_video_vae_int8_convrot",
+        "filename": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot Video VAE (Required for Ref2VA)",
+        "size_gb": 2.62,
+        "min_vram_gb": 4.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "minimax_h3_audio_vae_fp32",
+        "filename": "minimax_h3_audio_vae_fp32.safetensors",
+        "huggingface_repo": "Comfy-Org/MiniMax-H3",
+        "huggingface_path": "vae/minimax_h3_audio_vae_fp32.safetensors",
+        "download_url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
+        "precision": "FP32 Stereo Audio VAE (32 kHz, Voice Cloning & Output)",
+        "size_gb": 0.56,
+        "min_vram_gb": 2.0,
+        "always_compatible": true,
+        "recommended_for": "companion",
+        "storage_check_ids": ["minimax-h3"]
+      }
+    ]
+  },
+  {
     "id": "ace-music-v1-flash",
     "name": "ACE Music V1 Flash",
     "modality": "Audio & Music",

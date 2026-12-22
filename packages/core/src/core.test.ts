@@ -10,7 +10,7 @@ import {
   verifyFirebaseIdToken
 } from './auth.js';
 import { contentTypeForAsset, parseByteRange, readJsonObject, safeDecodeSegment } from './http.js';
-import { resolveDefaultModelId } from './mcp.js';
+import { createMcpJsonRpcHandler, resolveDefaultModelId } from './mcp.js';
 import { registerCoreControlPlaneRoutes } from './routes.js';
 import type { CoreRtiStore, CoreRunnerRecord } from './store.js';
 
@@ -56,7 +56,32 @@ test('resolveDefaultModelId returns strictly .safetensors defaults', () => {
   assert.equal(resolveDefaultModelId('rti_generate_music'), 'ace-music-v1-flash.safetensors');
   assert.equal(resolveDefaultModelId('rti_upscale_take'), 'seedvr2-3b-int8-convrot.safetensors');
   assert.equal(resolveDefaultModelId('rti_generate_take'), 'minimax-h3-pi-4step-dwd-int8.safetensors');
+  assert.equal(
+    resolveDefaultModelId('rti_generate_take', undefined, { reference_audio_path: 'maomao.wav' }),
+    'minimax-h3-ref2va-turbo-4step-int8.safetensors'
+  );
+  assert.equal(
+    resolveDefaultModelId('rti_generate_take', undefined, { reference_image_paths: ['ref.png'] }),
+    'minimax-h3-ref2va-turbo-4step-int8.safetensors'
+  );
   assert.equal(resolveDefaultModelId('rti_generate_take', 'custom.safetensors'), 'custom.safetensors');
+});
+
+test('createMcpJsonRpcHandler returns RTI_MCP_INSTRUCTIONS on initialize', async () => {
+  const handler = createMcpJsonRpcHandler({
+    serverName: 'test-mcp',
+    serverVersion: '1.0.0',
+    tools: [],
+    resources: [],
+    executeTool: () => ({}),
+    readResource: () => ({ uri: 'rti://test', mimeType: 'text/plain', text: '' })
+  });
+  const resp = await handler({}, { jsonrpc: '2.0', id: 1, method: 'initialize' });
+  const result = resp.result as Record<string, unknown>;
+  assert.equal(typeof result.instructions, 'string');
+  assert.match(String(result.instructions), /minimax-h3-ref2va-turbo-4step-int8\.safetensors/);
+  assert.match(String(result.instructions), /minimax-h3-pi-4step-dwd-int8\.safetensors/);
+  assert.match(String(result.instructions), /subject_definitions:/);
 });
 
 test('verifyFirebaseIdToken validates RS256 signatures and claims via Web Crypto', async () => {

@@ -13,8 +13,9 @@ pub use runner::{
 };
 pub use types::{
     adapt_ref_image_dims, align_frame_count, build_flow_matching_sigmas,
-    compute_multidiffusion_windows, euler_flow_step, load_latent_tail_safetensors,
-    piflow_dwd_max_raw_t, piflow_dwd_schedule_params, piflow_sigmas, raised_cosine_window_weights, res_multistep_step,
+    compute_multidiffusion_windows, euler_flow_step, lightx2v_turbo_shifts,
+    lightx2v_turbo_sigmas, load_latent_tail_safetensors, piflow_dwd_max_raw_t,
+    piflow_dwd_schedule_params, piflow_sigmas, raised_cosine_window_weights, res_multistep_step,
     save_latent_tail_safetensors, seeded_randn, simple_flow_sigmas, temporal_shape,
     video_latent_t, LoadedLatentTail, MdWindow, MiniMaxChainedOptions, AUDIO_LATENTS_PER_SEC,
     MINIMAX_FPS,

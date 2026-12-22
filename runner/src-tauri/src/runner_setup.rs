@@ -1111,7 +1111,12 @@ async fn ensure_model_tokenizer_assets(
 ) -> Result<(), String> {
     if matches!(
         model_id,
-        "minimax-h3" | "minimax-h3-pi-2step-dwd" | "minimax-h3-pi-4step-dwd" | "minimax-h3-fastvideo"
+        "minimax-h3"
+            | "minimax-h3-pi-2step-dwd"
+            | "minimax-h3-pi-4step-dwd"
+            | "minimax-h3-ref2va-turbo-4step"
+            | "minimax-h3-ref2va-turbo-8step"
+            | "minimax-h3-fastvideo"
     ) {
         let tok_dir = target_dir.join("tokenizer");
         for fname in ["tokenizer.json", "tokenizer_config.json"] {

@@ -1,4 +1,4 @@
-import { createMcpJsonRpcHandler } from '@rti/core';
+import { createMcpJsonRpcHandler, resolveDefaultModelId } from '@rti/core';
 import {
   AuthContext,
   MCP_PROTOCOL_VERSION,
@@ -194,7 +194,7 @@ function handleGenerateTake(ctx: McpExecutionContext, args: Record<string, unkno
     throw new Error('prompt is required');
   }
   const label = String(args.label || 'Take').trim();
-  const modelId = String(args.model_id || 'minimax-h3-fl2va-int8.safetensors');
+  const modelId = resolveDefaultModelId('rti_generate_take', args.model_id, args);
   const modelLower = modelId.toLowerCase();
   const isAceStep =
     modelLower.includes('ace-step') ||
@@ -296,6 +296,8 @@ function handleGenerateTake(ctx: McpExecutionContext, args: Record<string, unkno
       modelLower.includes('pi-2step-dwd') ||
       modelLower.includes('pi-4step-dwd') ||
       modelLower.includes('pi-h3') ||
+      modelLower.includes('ref2va-turbo') ||
+      modelLower.includes('ref2v_turbo') ||
       modelLower.includes('seedvr2') ||
       isSenseNova
         ? 1
@@ -304,6 +306,10 @@ function handleGenerateTake(ctx: McpExecutionContext, args: Record<string, unkno
     payload.steps = Math.min(maxSteps, Math.max(minSteps, Math.floor(args.steps)));
   } else if (modelLower.includes('seedvr2')) {
     payload.steps = 1;
+  } else if (modelLower.includes('ref2va-turbo-8step') || modelLower.includes('ref2v_turbo_8step')) {
+    payload.steps = 8;
+  } else if (modelLower.includes('ref2va-turbo') || modelLower.includes('ref2v_turbo')) {
+    payload.steps = 4;
   } else if (modelLower.includes('pi-4step-dwd')) {
     payload.steps = 4;
   } else if (modelLower.includes('pi-2step-dwd')) {

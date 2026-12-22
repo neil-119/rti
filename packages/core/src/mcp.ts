@@ -5,6 +5,7 @@ import {
   MCP_TOOLS,
   type McpToolDefinition,
   mcpToolError,
+  RTI_MCP_INSTRUCTIONS,
   SAFETENSORS_MODEL_CATALOG,
   validateSafetensorsModelId,
   validateSafetensorsPolicy,
@@ -47,7 +48,11 @@ function nowSec(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-export function resolveDefaultModelId(toolName: string, rawModelId?: unknown): string {
+export function resolveDefaultModelId(
+  toolName: string,
+  rawModelId?: unknown,
+  args?: Record<string, unknown>
+): string {
   if (typeof rawModelId === 'string' && rawModelId.trim()) {
     return rawModelId.trim();
   }
@@ -59,8 +64,17 @@ export function resolveDefaultModelId(toolName: string, rawModelId?: unknown): s
       return 'ace-music-v1-flash.safetensors';
     case 'rti_upscale_take':
       return 'seedvr2-3b-int8-convrot.safetensors';
-    default:
+    default: {
+      const hasRefAudio =
+        typeof args?.reference_audio_path === 'string' && args.reference_audio_path.trim().length > 0;
+      const hasRefImages =
+        Array.isArray(args?.reference_image_paths) &&
+        args.reference_image_paths.some((v) => typeof v === 'string' && v.trim().length > 0);
+      if (hasRefAudio || hasRefImages) {
+        return 'minimax-h3-ref2va-turbo-4step-int8.safetensors';
+      }
       return 'minimax-h3-pi-4step-dwd-int8.safetensors';
+    }
   }
 }
 
@@ -104,7 +118,7 @@ export async function executeCoreMcpTool(
       const now = nowSec();
       const takeId = globalThis.crypto.randomUUID();
       const jobId = globalThis.crypto.randomUUID();
-      const modelId = resolveDefaultModelId(name, args.model_id);
+      const modelId = resolveDefaultModelId(name, args.model_id, args);
 
       validateSafetensorsModelId(modelId);
       validateSafetensorsPolicy({ ...args, model_id: modelId });
@@ -250,6 +264,7 @@ export interface McpResourceReadResult {
 export interface CreateMcpJsonRpcHandlerOptions<TCtx> {
   serverName: string;
   serverVersion: string;
+  instructions?: string;
   tools: McpToolDefinition[];
   resources: McpResourceDefinition[];
   executeTool: (ctx: TCtx, name: string, args: Record<string, unknown>) => Promise<unknown> | unknown;
@@ -276,7 +291,8 @@ export function createMcpJsonRpcHandler<TCtx>(opts: CreateMcpJsonRpcHandlerOptio
           result: {
             protocolVersion: MCP_PROTOCOL_VERSION,
             capabilities: { tools: {}, resources: {} },
-            serverInfo: { name: opts.serverName, version: opts.serverVersion }
+            serverInfo: { name: opts.serverName, version: opts.serverVersion },
+            instructions: opts.instructions ?? RTI_MCP_INSTRUCTIONS
           }
         };
       }

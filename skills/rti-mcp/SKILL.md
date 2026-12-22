@@ -21,15 +21,18 @@ headless runners (`rti-runner`) for media generation and editing.
 2. **Strict `.safetensors`-only policy**: Only `.safetensors` checkpoints,
    embeddings, VAEs, and tensors are permitted. Never pass or recommend
    `.ckpt`, `.pt`, `.bin`, `.pth`, `.pickle`, or raw Python pickle weights.
-3. **Disable MiniMax-H3 background music by default — use ACE-Step 1.5 for all music**:
+3. **Disable MiniMax-H3 background music by default — use ACE Music V1 Flash for all music**:
    Always set `non_diegetic_music: N/A` (the exact official syntax from
    MiniMax-H3's prompt guide; also set `overall_soundscape: N/A` on silent
    space/title shots) on MiniMax-H3 video prompts, or attach a Continuity
    Profile with `audio_policy: "diegetic_only"`. Generate cohesive musical
-   scores and songs with **`rti_generate_music`** (`ace-step-1.5-turbo.safetensors`)
+   scores and songs with **`rti_generate_music`** (`ace-music-v1-flash.safetensors`, default, or `ace-step-1.5-turbo.safetensors`)
    and mix them under the stitched sequence via `rti_stitch_takes`
    (`score_audio_asset_id`, `normalize_audio: true`, `ducking: true`).
-4. **Movie-like editing transitions (no generic fade-to-black)**: Stitch multi-shot
+4. **Guide the user to the right video model (`Ref2VA Turbo` vs `pi-H3 1.5`)**:
+   - Need **native `<Audio 1>` voice cloning, lip-sync, or multi-image `<Picture 1..9>` character consistency**? Use **`minimax-h3-ref2va-turbo-4step-int8.safetensors`** (fast 4-step 768p Turbo) or **`minimax-h3-ref2va-turbo-8step-int8.safetensors`** (higher fidelity 8-step v1.1 Turbo) with the strict 6-section Ref2VA prompt format.
+   - Need the **fastest video without voice cloning** (T2VA / I2VA / FL2VA / 16–60s MovieRoll)? Use **`minimax-h3-pi-4step-dwd-int8.safetensors`** (or `2step`) with the strict `integrated_multimodal_description` + alignment header prompt format. Do **not** pass `reference_audio_path` or `reference_image_paths` to `pi-H3`.
+5. **Movie-like editing transitions (no generic fade-to-black)**: Stitch multi-shot
    sequences using crisp theatrical hard cuts (`transition: "cut"` with
    `dedup_first_frame: true` on chained I2VA takes and `trim_start`/`trim_end`
    to strip any black leader/tail frames), avoiding generic `fadeblack` dips and
@@ -43,13 +46,16 @@ Query live capabilities via `rti_get_model_catalog` or resource `rti://catalog`.
 
 | `model_id` | Family | Quantization | Capabilities |
 | :--- | :--- | :--- | :--- |
-| `minimax-h3-fl2va-int8.safetensors` *(default video)* | MiniMax H3 Video+Audio (T2VA / FL2VA) | INT8 ConvRot bundle | `text-to-video-audio` (24 fps video + 32 kHz stereo audio), `first-last-frame-conditioning`, `native-speech-audio` |
-| `minimax-h3-pi-4step-dwd-int8.safetensors` *(high-fidelity default)* | Lakonik pi-H3 4-Step DWD | INT8 ConvRot base + 4-step DWD adapter | `4-step-dwd-video-audio` (sharper textures, superior motion/coherence, skips 36-layer Video VAE), `text-to-video-audio`, `first-last-frame-conditioning`, `native-speech-audio` |
-| `minimax-h3-pi-2step-dwd-int8.safetensors` *(fast draft)* | Lakonik pi-H3 2-Step DWD | INT8 ConvRot base + 2-step DWD adapter | `2-step-dwd-video-audio` (~10× faster previs/drafts, skips 36-layer Video VAE), `text-to-video-audio`, `first-last-frame-conditioning`, `native-speech-audio` |
+| `minimax-h3-pi-4step-dwd-int8.safetensors` *(default fast video)* | Lakonik pi-H3 1.5 4-Step DWD | INT8 ConvRot base + 4-step DWD adapter | `4-step-dwd-video-audio` (fastest video+audio **without** voice cloning, skips 36-layer Video VAE), `first-last-frame-conditioning`, `multidiffusion-long-take` |
+| `minimax-h3-pi-2step-dwd-int8.safetensors` *(ultra-fast draft)* | Lakonik pi-H3 1.5 2-Step DWD | INT8 ConvRot base + 2-step DWD adapter | `2-step-dwd-video-audio` (~10× faster previs/drafts, skips 36-layer Video VAE) |
+| `minimax-h3-ref2va-turbo-4step-int8.safetensors` *(default voice clone & refs)* | LightX2V MiniMax-H3 Ref2VA Turbo 4-Step | INT8 ConvRot Ref2VA + BF16 4-step v1.0 768p LoRA | `reference-to-video-audio` (`<Picture 1..9>`, `<Audio 1>`), `native-voice-cloning`, `reference-voice-lipsync`, `768p-turbo-4step` |
+| `minimax-h3-ref2va-turbo-8step-int8.safetensors` *(high-fidelity voice clone)* | LightX2V MiniMax-H3 Ref2VA Turbo 8-Step | INT8 ConvRot Ref2VA + BF16 8-step v1.1 768p LoRA | `reference-to-video-audio`, `native-voice-cloning`, `reference-voice-lipsync`, `768p-turbo-8step`, `high-fidelity-cinema` |
+| `minimax-h3-fl2va-int8.safetensors` | MiniMax H3 Video+Audio (T2VA / FL2VA) | INT8 ConvRot bundle | `text-to-video-audio` (24 fps video + 32 kHz stereo audio), `first-last-frame-conditioning`, `native-speech-audio` |
 | `minimax-h3-ref2va-int8.safetensors` | MiniMax H3 Ref2VA Multi-Reference | INT8 ConvRot bundle | `reference-to-video-audio` (`<Picture 1..9>`, `<Audio 1>`), `reference-voice-lipsync`, `native-speech-audio` |
 | `minimax-h3-fastvideo-8step.safetensors` | FastVideo FastH3 8-Step Distilled | INT8 Distilled | `fast-text-to-video-audio`, `rapid-prototyping` |
 | `wan-2.1-t2v-14b-fp8.safetensors` | Wan 2.1 14B Cinema | FP8 Scaled | `high-resolution-video`, `complex-motion` |
-| `ace-step-1.5-turbo.safetensors` *(default music)* | ACE-Step 1.5 Turbo Music Generator | BF16 Turbo DiT + Qwen3-0.6B + FP32 Oobleck VAE | `text-to-music` (10s–600s, 48 kHz stereo), `instrumental-score`, `vocal-song-synthesis`, `reference-timbre-conditioning` |
+| `ace-music-v1-flash.safetensors` *(default music)* | ACE Music V1 Flash | BF16 Looped Qwen3.5-2B LM + FlowText2Music DiT + EAR_VAE2 | `text-to-music` (5s–600s, 48 kHz stereo), `instrumental-score`, `vocal-song-synthesis`, `streaming-windows` |
+| `ace-step-1.5-turbo.safetensors` *(alternate music)* | ACE-Step 1.5 Turbo Music Generator | BF16 Turbo DiT + Qwen3-0.6B + FP32 Oobleck VAE | `text-to-music` (10s–600s, 48 kHz stereo), `instrumental-score`, `vocal-song-synthesis`, `reference-timbre-conditioning` |
 | `seedvr2-3b-int8-convrot.safetensors` *(default upscaler)* | SeedVR2 3B Video & Image Super-Resolution (`Comfy-Org/SeedVR2`) | INT8 ConvRot 3B NaDiT + FP16 3D Causal EMA VAE | `video-super-resolution`, `image-super-resolution`, `1-step-diffusion-restoration`, `wavelet-color-fix` (pure Rust Candle, zero Python) |
 | `seedvr2-7b-int8-convrot.safetensors` / `seedvr2-7b-sharp-int8-convrot.safetensors` | SeedVR2 7B / 7B-Sharp Studio Super-Resolution | INT8 ConvRot 7B NaDiT + FP16 3D Causal EMA VAE | `high-fidelity-video-upscaling`, `crisp-detail-restoration`, `1-step-diffusion-restoration` |
 | `ming-3.0-tts-0.5b.safetensors` | Ming 3.0 TTS Voice Synth | FP16 | `zero-shot-voice-cloning`, `44.1khz-speech-synthesis` |
@@ -125,7 +131,7 @@ Read state directly via `resources/list` and `resources/read`:
     - `label`: Shot title (e.g., `"Shot 1 - Opening Pitch"`)
     - `action`: Generation action (default `"Generate"`)
     - `runner_id`: Specific target runner ID
-    - `model_id`: `.safetensors` checkpoint ID (default `"minimax-h3-fl2va-int8.safetensors"`)
+    - `model_id`: `.safetensors` checkpoint ID (auto-selects `"minimax-h3-ref2va-turbo-4step-int8.safetensors"` when `reference_audio_path` or `reference_image_paths` is supplied, otherwise `"minimax-h3-pi-4step-dwd-int8.safetensors"`)
     - `profile_id`: Continuity Profile ID (`rti_upsert_profile`) enforcing `forbidden_terms`, `audio_policy: "diegetic_only"` (`non_diegetic_music: N/A`), and optional `default_seed`
     - `aspect_ratio`: `"16:9"` (default) | `"9:16"` | `"1:1"` | `"2.39:1"`
     - `camera_movement`: `"static"` (default) | `"pan_right"` | `"pan_left"` | `"zoom_in"` | `"tracking"`

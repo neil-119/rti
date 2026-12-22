@@ -424,6 +424,18 @@ impl MiniMaxH3Pipeline {
             || requested_model.contains("pi_h3")
             || requested_model.contains("pi-h3")
             || requested_model.contains("dwd");
+        let use_ref2va_turbo_8step = requested_model.contains("ref2va-turbo-8step")
+            || requested_model.contains("ref2v_turbo_8step")
+            || requested_model.contains("ref2va_turbo_8step")
+            || requested_model.contains("ref2v-turbo-8step");
+        let use_ref2va_turbo_4step = requested_model.contains("ref2va-turbo-4step")
+            || requested_model.contains("ref2v_turbo_4step")
+            || requested_model.contains("ref2va_turbo_4step")
+            || requested_model.contains("ref2v-turbo-4step")
+            || ((requested_model.contains("ref2va") || requested_model.contains("ref2v"))
+                && requested_model.contains("turbo")
+                && !use_ref2va_turbo_8step);
+        let use_ref2va_turbo = !use_pi_dwd && (use_ref2va_turbo_4step || use_ref2va_turbo_8step);
 
         // Resolve and authorize optional first_frame, last_frame, reference_frames, reference_audio, and audio tail
         let resolved_first_frame = req
@@ -477,6 +489,7 @@ impl MiniMaxH3Pipeline {
             &self.manifest.directory,
             use_pi_dwd,
             use_pi_4step_dwd,
+            use_ref2va_turbo,
             needs_video_vae_encoder,
         )?;
 
@@ -513,10 +526,47 @@ impl MiniMaxH3Pipeline {
             None
         };
 
+        let lora_adapter_path = if use_ref2va_turbo {
+            let (preferred_filename, fallback_filename) = if use_ref2va_turbo_8step {
+                (
+                    "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors",
+                    "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+                )
+            } else {
+                (
+                    "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+                    "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+                )
+            };
+            let preferred = m_dir.join(preferred_filename);
+            let fallback = m_dir.join(fallback_filename);
+            let candidate = if preferred.is_file() {
+                preferred
+            } else if fallback.is_file() {
+                fallback
+            } else {
+                return Err(InferenceError::Config(format!(
+                    "Requested LightX2V Ref2VA Turbo {}-step model, but LoRA safetensors was not found at {:?} (or fallback {:?}). Download {} from lightx2v/Minimax-h3-Turbo.",
+                    if use_ref2va_turbo_8step { 8 } else { 4 },
+                    preferred,
+                    fallback,
+                    preferred_filename
+                )));
+            };
+            crate::model_store::ModelStore::validate_safetensors_extension(&candidate)?;
+            Some(candidate)
+        } else {
+            None
+        };
+
         let engine_steps = if use_pi_4step_dwd {
             req.steps.unwrap_or(4).clamp(1, 4)
         } else if use_pi_dwd {
             req.steps.unwrap_or(2).clamp(1, 4)
+        } else if use_ref2va_turbo_8step {
+            req.steps.unwrap_or(8).clamp(1, 16)
+        } else if use_ref2va_turbo_4step {
+            req.steps.unwrap_or(4).clamp(1, 16)
         } else {
             req.steps.unwrap_or(20).clamp(4, 50)
         };
@@ -556,6 +606,7 @@ impl MiniMaxH3Pipeline {
                 first_frame_path: resolved_first_frame.as_deref(),
                 last_frame_path: resolved_last_frame.as_deref(),
                 dwd_adapter_path: dwd_adapter_path.as_deref(),
+                lora_adapter_path: lora_adapter_path.as_deref(),
                 seed: req.seed,
                 continuation: req.continuation,
                 enable_scene_cuts: req.enable_scene_cuts.unwrap_or(false),
@@ -602,6 +653,10 @@ impl MiniMaxH3Pipeline {
                 "minimax-h3-pi-4step-dwd-int8.safetensors".to_string()
             } else if use_pi_dwd {
                 "minimax-h3-pi-2step-dwd-int8.safetensors".to_string()
+            } else if use_ref2va_turbo_8step {
+                "minimax-h3-ref2va-turbo-8step-int8.safetensors".to_string()
+            } else if use_ref2va_turbo_4step {
+                "minimax-h3-ref2va-turbo-4step-int8.safetensors".to_string()
             } else {
                 "minimax-h3".to_string()
             },
@@ -645,6 +700,7 @@ fn resolve_weights_in_candidates(
     manifest_dir: &std::path::Path,
     use_pi_dwd: bool,
     use_pi_4step_dwd: bool,
+    use_ref2va_turbo: bool,
     needs_video_vae_encoder: bool,
 ) -> Result<std::path::PathBuf, InferenceError> {
     candidates
@@ -653,6 +709,9 @@ fn resolve_weights_in_candidates(
             let has_dit = if use_pi_dwd {
                 d.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors").exists()
                     || d.join("minimax_h3_fl2va_pruned_bf16.safetensors").exists()
+            } else if use_ref2va_turbo {
+                d.join("minimax_h3_ref2va_pruned_int8_convrot.safetensors").exists()
+                    || d.join("minimax_h3_ref2va_pruned_bf16.safetensors").exists()
             } else {
                 d.join("minimax_h3_fl2va_pruned_int8_convrot.safetensors").exists()
                     || d.join("minimax_h3_ref2va_pruned_int8_convrot.safetensors").exists()
@@ -673,6 +732,8 @@ fn resolve_weights_in_candidates(
                     "pi-H3 4-step DWD"
                 } else if use_pi_dwd {
                     "pi-H3 2-step DWD"
+                } else if use_ref2va_turbo {
+                    "LightX2V Ref2VA Turbo"
                 } else {
                     "FL2VA/Ref2VA"
                 },
@@ -789,7 +850,7 @@ mod tests {
 
         let empty_dir = std::env::temp_dir().join(format!("minimax_h3_missing_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&empty_dir).unwrap();
-        let unlocked_res = resolve_weights_in_candidates(&[empty_dir.clone()], &empty_dir, true, false, false);
+        let unlocked_res = resolve_weights_in_candidates(&[empty_dir.clone()], &empty_dir, true, false, false, false);
         let _ = std::fs::remove_dir_all(&empty_dir);
         assert!(matches!(unlocked_res, Err(InferenceError::Config(_))));
 

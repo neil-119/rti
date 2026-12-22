@@ -58,22 +58,41 @@ async fn execute_generation_job(
         .and_then(|v| v.as_str())
         .unwrap_or("minimax-h3");
 
-    let (is_pi_dwd, is_pi_4step_dwd) = {
+    let (is_pi_dwd, is_pi_4step_dwd, is_ref2va_turbo, is_ref2va_turbo_8step) = {
         let lower = raw_model_id.to_ascii_lowercase();
         let is_4 = lower.contains("pi-4step-dwd") || lower.contains("4step_dwd") || lower.contains("4step-dwd");
         let is_dwd = is_4 || lower.contains("pi-2step-dwd") || lower.contains("pi_h3") || lower.contains("pi-h3");
-        (is_dwd, is_4)
+        let is_r8 = lower.contains("ref2va-turbo-8step")
+            || lower.contains("ref2v_turbo_8step")
+            || lower.contains("ref2va_turbo_8step")
+            || lower.contains("ref2v-turbo-8step");
+        let is_r4 = lower.contains("ref2va-turbo-4step")
+            || lower.contains("ref2v_turbo_4step")
+            || lower.contains("ref2va_turbo_4step")
+            || lower.contains("ref2v-turbo-4step")
+            || ((lower.contains("ref2va") || lower.contains("ref2v")) && lower.contains("turbo") && !is_r8);
+        (is_dwd, is_4, !is_dwd && (is_r4 || is_r8), !is_dwd && is_r8)
     };
     let steps = job
         .payload
         .get("steps")
         .and_then(|v| v.as_u64())
-        .unwrap_or(if is_pi_4step_dwd { 4 } else if is_pi_dwd { 2 } else { 20 }) as usize;
+        .unwrap_or(if is_pi_4step_dwd {
+            4
+        } else if is_pi_dwd {
+            2
+        } else if is_ref2va_turbo_8step {
+            8
+        } else if is_ref2va_turbo {
+            4
+        } else {
+            20
+        }) as usize;
     let guidance_scale = job
         .payload
         .get("guidance_scale")
         .and_then(|v| v.as_f64())
-        .unwrap_or(if is_pi_dwd { 1.0 } else { 7.5 });
+        .unwrap_or(if is_pi_dwd || is_ref2va_turbo { 1.0 } else { 7.5 });
     let num_frames = job.payload.get("num_frames").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
     let quant_id = job
         .payload

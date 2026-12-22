@@ -329,10 +329,21 @@ pub fn generate_minimax_h3_video_with_options(
     let effective_duration = (frame_count as f64) / MINIMAX_FPS;
 
     let dwd_adapter_path = opts.dwd_adapter_path;
+    let lora_adapter_path = opts.lora_adapter_path;
+    if dwd_adapter_path.is_some() && lora_adapter_path.is_some() {
+        return Err(candle_core::Error::Msg(
+            "Cannot specify both dwd_adapter_path (pi-H3 DWD) and lora_adapter_path (LightX2V Turbo) simultaneously.".into(),
+        ));
+    }
     let use_dwd = dwd_adapter_path.is_some();
+    let use_lora_turbo = lora_adapter_path.is_some();
+    let active_adapter_path = dwd_adapter_path.or(lora_adapter_path);
 
-    let shift_v = 12.0f64;
-    let shift_a = 3.0f64;
+    let (shift_v, shift_a) = if use_lora_turbo {
+        lightx2v_turbo_shifts(lora_adapter_path)
+    } else {
+        (12.0f64, 3.0f64)
+    };
     let sigmas_v = match custom_sigmas {
         Some(ref s) if s.len() >= 2 => s.clone(),
         _ if use_dwd => {
@@ -340,6 +351,7 @@ pub fn generate_minimax_h3_video_with_options(
             let (max_raw_t, final_step_size_scale) = piflow_dwd_schedule_params(dwd_steps, dwd_adapter_path);
             piflow_sigmas(dwd_steps, 0.0, max_raw_t, final_step_size_scale, shift_v)
         }
+        _ if use_lora_turbo => lightx2v_turbo_sigmas(steps.clamp(1, 16), shift_v),
         _ => simple_flow_sigmas(steps.clamp(4, 50), shift_v),
     };
     let total_steps = sigmas_v.len().saturating_sub(1);
@@ -452,8 +464,16 @@ pub fn generate_minimax_h3_video_with_options(
             "pi-H3 DWD adapter targets the MiniMax-H3 FL2VA/T2VA base checkpoint and does not support Ref2VA reference images or reference audio. Use minimax-h3-ref2va-int8.safetensors for Ref2VA.".into(),
         ));
     }
+    let lora_adapter_lower = lora_adapter_path
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let lora_is_ref2v = use_lora_turbo && lora_adapter_lower.contains("ref2v");
     let dit_path = if use_dwd {
         select_dit_checkpoint(models_dir, false, false)
+    } else if use_lora_turbo {
+        select_dit_checkpoint(models_dir, use_ref2va || lora_is_ref2v, false)
     } else {
         select_dit_checkpoint(models_dir, use_ref2va, custom_sigmas.is_some())
     };
@@ -480,6 +500,19 @@ pub fn generate_minimax_h3_video_with_options(
             (false, false, true) => "pi-H3 2-Step DWD (FL2VA)",
             (false, false, false) => "pi-H3 2-Step DWD (T2VA)",
         }
+    } else if use_lora_turbo {
+        let is_768p = lora_adapter_lower.contains("768p");
+        let is_8step = lora_adapter_lower.contains("8step") || total_steps >= 6;
+        match (lora_is_ref2v, is_8step, is_768p) {
+            (true, true, true) => "LightX2V Ref2VA Turbo 8-Step (768p)",
+            (true, true, false) => "LightX2V Ref2VA Turbo 8-Step (544p)",
+            (true, false, true) => "LightX2V Ref2VA Turbo 4-Step (768p)",
+            (true, false, false) => "LightX2V Ref2VA Turbo 4-Step (544p)",
+            (false, true, true) => "LightX2V FL2VA Turbo 8-Step (768p)",
+            (false, true, false) => "LightX2V FL2VA Turbo 8-Step (544p)",
+            (false, false, true) => "LightX2V FL2VA Turbo 4-Step (768p)",
+            (false, false, false) => "LightX2V FL2VA Turbo 4-Step (544p)",
+        }
     } else if use_ref2va {
         "Ref2VA"
     } else if first_frame_rgb.is_some() || last_frame_rgb.is_some() {
@@ -489,12 +522,14 @@ pub fn generate_minimax_h3_video_with_options(
     };
 
     println!("==================================================================");
-    if let Some(ap) = dwd_adapter_path {
+    if let Some(ap) = active_adapter_path {
         println!(
-            "[RTI Pure Rust MiniMax-H3] Mode: {} | Base: {:?} + Adapter: {:?}",
+            "[RTI Pure Rust MiniMax-H3] Mode: {} | Base: {:?} + Adapter: {:?} (shift_v={:.1}, shift_a={:.1})",
             mode_label,
             dit_path.file_name().unwrap_or_default(),
-            ap.file_name().unwrap_or_default()
+            ap.file_name().unwrap_or_default(),
+            shift_v,
+            shift_a
         );
     } else {
         println!(
@@ -814,7 +849,7 @@ pub fn generate_minimax_h3_video_with_options(
     });
 
     let (video_latents_cpu, audio_latents_cpu, dwd_features_cpu) = {
-        let adapter_key = dwd_adapter_path.map(|p| p.to_path_buf());
+        let adapter_key = active_adapter_path.map(|p| p.to_path_buf());
         let cached_hit = if let Ok(mut guard) = resident_cache().lock() {
             let matches = guard.dit.as_ref().map(|c| {
                 c.dit_path == dit_path
@@ -844,7 +879,7 @@ pub fn generate_minimax_h3_video_with_options(
             }
             _ => {
                 let d = Device::new_cuda(cuda_device_id)?;
-                let m = MiniMaxDiT::load_with_adapter(&dit_path, dwd_adapter_path, &d, dtype)?;
+                let m = MiniMaxDiT::load_with_adapter(&dit_path, active_adapter_path, &d, dtype)?;
                 (d, m)
             }
         };
@@ -1008,27 +1043,33 @@ pub fn generate_minimax_h3_video_with_options(
                     let v_pred_f32 = v_pred.to_dtype(DType::F32)?;
                     let a_pred_f32 = a_pred.to_dtype(DType::F32)?;
 
-                    let (next_v, den_v) = res_multistep_step(
-                        &video_x,
-                        &v_pred_f32,
-                        sigma_v_prev,
-                        sigma_v,
-                        sigma_v_next,
-                        old_den_v.as_ref(),
-                    )?;
-                    let (next_a, den_a) = res_multistep_step(
-                        &audio_x,
-                        &a_pred_f32,
-                        sigma_a_prev,
-                        sigma_a,
-                        sigma_a_next,
-                        old_den_a.as_ref(),
-                    )?;
+                    if use_lora_turbo {
+                        // LightX2V MiniMax-H3 Turbo uses Euler flow-matching ODE (CFG = 1.0)
+                        video_x = euler_flow_step(&video_x, &v_pred_f32, sigma_v, sigma_v_next)?;
+                        audio_x = euler_flow_step(&audio_x, &a_pred_f32, sigma_a, sigma_a_next)?;
+                    } else {
+                        let (next_v, den_v) = res_multistep_step(
+                            &video_x,
+                            &v_pred_f32,
+                            sigma_v_prev,
+                            sigma_v,
+                            sigma_v_next,
+                            old_den_v.as_ref(),
+                        )?;
+                        let (next_a, den_a) = res_multistep_step(
+                            &audio_x,
+                            &a_pred_f32,
+                            sigma_a_prev,
+                            sigma_a,
+                            sigma_a_next,
+                            old_den_a.as_ref(),
+                        )?;
 
-                    video_x = next_v;
-                    audio_x = next_a;
-                    old_den_v = Some(den_v);
-                    old_den_a = Some(den_a);
+                        video_x = next_v;
+                        audio_x = next_a;
+                        old_den_v = Some(den_v);
+                        old_den_a = Some(den_a);
+                    }
                 }
 
                 println!(
@@ -1149,7 +1190,11 @@ pub fn generate_minimax_h3_video_with_options(
                     let win_cond = MiniMaxPackedConditioning {
                         text_token_tags: Some(text_token_tags.clone()),
                         keyframes: win_kfs,
-                        refs: if win.index == 0 { refs_dev.clone() } else { Vec::new() },
+                        refs: if win.index == 0 || (use_lora_turbo && use_ref2va) {
+                            refs_dev.clone()
+                        } else {
+                            Vec::new()
+                        },
                         sink_latent: win_sink,
                         mid_anchors: mid_anchors_dev.clone(),
                         context_noise_sigma: opts.context_noise_sigma,
@@ -1304,6 +1349,9 @@ pub fn generate_minimax_h3_video_with_options(
                             .to_dtype(dtype)?;
                         captured_dwd = Some((hid_cpu, t_emb));
                     }
+                } else if use_lora_turbo {
+                    video_x = euler_flow_step(&video_x, &v_pred_global, sigma_v, sigma_v_next)?;
+                    audio_x = euler_flow_step(&audio_x, &a_pred_global, sigma_a, sigma_a_next)?;
                 } else {
                     let (next_v, den_v) = res_multistep_step(
                         &video_x,
