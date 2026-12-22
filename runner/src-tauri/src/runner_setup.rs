@@ -1109,7 +1109,10 @@ async fn ensure_model_tokenizer_assets(
     model_id: &str,
     target_dir: &Path,
 ) -> Result<(), String> {
-    if matches!(model_id, "minimax-h3" | "minimax-h3-pi-2step-dwd" | "minimax-h3-fastvideo") {
+    if matches!(
+        model_id,
+        "minimax-h3" | "minimax-h3-pi-2step-dwd" | "minimax-h3-pi-4step-dwd" | "minimax-h3-fastvideo"
+    ) {
         let tok_dir = target_dir.join("tokenizer");
         for fname in ["tokenizer.json", "tokenizer_config.json"] {
             let url = format!("https://huggingface.co/Qwen/Qwen3-VL-32B-Instruct/resolve/main/{}", fname);

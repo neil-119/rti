@@ -337,8 +337,8 @@ pub fn generate_minimax_h3_video_with_options(
         Some(ref s) if s.len() >= 2 => s.clone(),
         _ if use_dwd => {
             let dwd_steps = steps.clamp(1, 4);
-            let max_raw_t = piflow_dwd_max_raw_t(dwd_steps, dwd_adapter_path);
-            piflow_sigmas(dwd_steps, 0.0, max_raw_t, 0.6, shift_v)
+            let (max_raw_t, final_step_size_scale) = piflow_dwd_schedule_params(dwd_steps, dwd_adapter_path);
+            piflow_sigmas(dwd_steps, 0.0, max_raw_t, final_step_size_scale, shift_v)
         }
         _ => simple_flow_sigmas(steps.clamp(4, 50), shift_v),
     };
@@ -449,7 +449,7 @@ pub fn generate_minimax_h3_video_with_options(
     let use_ref2va = !ref_image_rgbs.is_empty() || has_ref_audio;
     if use_dwd && use_ref2va {
         return Err(candle_core::Error::Msg(
-            "pi-H3 2-step DWD adapter targets the MiniMax-H3 FL2VA/T2VA base checkpoint and does not support Ref2VA reference images or reference audio. Use minimax-h3-ref2va-int8.safetensors for Ref2VA.".into(),
+            "pi-H3 DWD adapter targets the MiniMax-H3 FL2VA/T2VA base checkpoint and does not support Ref2VA reference images or reference audio. Use minimax-h3-ref2va-int8.safetensors for Ref2VA.".into(),
         ));
     }
     let dit_path = if use_dwd {
@@ -463,17 +463,22 @@ pub fn generate_minimax_h3_video_with_options(
     let audio_vae_path = models_dir.join("minimax_h3_audio_vae_fp32.safetensors");
 
     let mode_label = if use_dwd {
-        let is_4step = dwd_adapter_path
+        let adapter_lower = dwd_adapter_path
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .map(|s| s.to_ascii_lowercase().contains("4step"))
-            .unwrap_or(false)
-            || total_steps >= 3;
-        match (is_4step, first_frame_rgb.is_some() || last_frame_rgb.is_some()) {
-            (true, true) => "pi-H3 4-Step DWD (FL2VA)",
-            (true, false) => "pi-H3 4-Step DWD (T2VA)",
-            (false, true) => "pi-H3 2-Step DWD (FL2VA)",
-            (false, false) => "pi-H3 2-Step DWD (T2VA)",
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_v1_5 = adapter_lower.contains("1_5") || adapter_lower.contains("1.5");
+        let is_4step = adapter_lower.contains("4step") || total_steps >= 3;
+        match (is_v1_5, is_4step, first_frame_rgb.is_some() || last_frame_rgb.is_some()) {
+            (true, true, true) => "pi-H3 1.5 4-Step DWD (FL2VA)",
+            (true, true, false) => "pi-H3 1.5 4-Step DWD (T2VA)",
+            (true, false, true) => "pi-H3 1.5 2-Step DWD (FL2VA)",
+            (true, false, false) => "pi-H3 1.5 2-Step DWD (T2VA)",
+            (false, true, true) => "pi-H3 4-Step DWD (FL2VA)",
+            (false, true, false) => "pi-H3 4-Step DWD (T2VA)",
+            (false, false, true) => "pi-H3 2-Step DWD (FL2VA)",
+            (false, false, false) => "pi-H3 2-Step DWD (T2VA)",
         }
     } else if use_ref2va {
         "Ref2VA"

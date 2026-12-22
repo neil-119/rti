@@ -2,14 +2,14 @@ export const SAFETENSORS_MODEL_CATALOG = [
     {
         model_id: 'minimax-h3-pi-4step-dwd-int8.safetensors',
         id: 'minimax-h3-pi-4step-dwd-int8.safetensors',
-        family: 'Lakonik pi-H3 4-Step DWD (High-Fidelity MiniMax H3 without Video VAE Decoder)',
+        family: 'Lakonik pi-H3 1.5 4-Step DWD (High-Fidelity MiniMax H3 without Video VAE Decoder)',
         modality: 'video+audio',
         weights_format: 'safetensors',
-        quantization: 'INT8 ConvRot base + pi-H3 4-step DWD INT8 ConvRot adapter safetensors',
+        quantization: 'INT8 ConvRot base + pi-H3 1.5 4-step DWD INT8 ConvRot adapter safetensors',
         recommended: true,
         files: [
             'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
-            'pi_h3_4step_dwd_adapter_int8_convrot.safetensors',
+            'pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors',
             'minimax_h3_audio_vae_fp32.safetensors',
             'qwen3vl_32b_minimax_h3_int8_convrot.safetensors'
         ],
@@ -31,14 +31,14 @@ export const SAFETENSORS_MODEL_CATALOG = [
     {
         model_id: 'minimax-h3-pi-2step-dwd-int8.safetensors',
         id: 'minimax-h3-pi-2step-dwd-int8.safetensors',
-        family: 'Lakonik pi-H3 2-Step DWD (MiniMax H3 without Video VAE Decoder)',
+        family: 'Lakonik pi-H3 1.5 2-Step DWD (MiniMax H3 without Video VAE Decoder)',
         modality: 'video+audio',
         weights_format: 'safetensors',
-        quantization: 'INT8 ConvRot base + pi-H3 2-step DWD INT8 ConvRot adapter safetensors',
+        quantization: 'INT8 ConvRot base + pi-H3 1.5 2-step DWD INT8 ConvRot adapter safetensors',
         recommended: true,
         files: [
             'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
-            'pi_h3_2step_dwd_adapter_int8_convrot.safetensors',
+            'pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors',
             'minimax_h3_audio_vae_fp32.safetensors',
             'qwen3vl_32b_minimax_h3_int8_convrot.safetensors'
         ],

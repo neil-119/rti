@@ -249,14 +249,14 @@ pub fn get_auto_mode_recommendation(
         let mut selected = vec![
             SelectedModelPlan {
                 model_id: "minimax-h3-pi-2step-dwd".to_string(),
-                model_name: "Lakonik pi-H3 2-Step DWD (Preferred)".to_string(),
+                model_name: "Lakonik pi-H3 1.5 2-Step DWD (Preferred)".to_string(),
                 modality: "Video".to_string(),
                 quant_id: "pi_h3_2step_dwd_int8_convrot".to_string(),
-                filename: "pi_h3_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
-                precision: "INT8 ConvRot 2-Step DWD Adapter".to_string(),
-                size_gb: 2.09,
-                download_url: "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
-                is_downloaded: check_model_downloaded("minimax-h3", "pi_h3_2step_dwd_adapter_int8_convrot.safetensors", &models_dir),
+                filename: "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
+                precision: "INT8 ConvRot pi-H3 1.5 2-Step DWD Adapter".to_string(),
+                size_gb: 2.04,
+                download_url: "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
+                is_downloaded: check_model_downloaded("minimax-h3", "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors", &models_dir),
             },
             SelectedModelPlan {
                 model_id: "minimax-h3-pi-2step-dwd".to_string(),
@@ -364,14 +364,14 @@ pub fn get_auto_mode_recommendation(
         let selected = vec![
             SelectedModelPlan {
                 model_id: "minimax-h3-pi-2step-dwd".to_string(),
-                model_name: "Lakonik pi-H3 2-Step DWD (Recommended)".to_string(),
+                model_name: "Lakonik pi-H3 1.5 2-Step DWD (Recommended)".to_string(),
                 modality: "Video".to_string(),
                 quant_id: "pi_h3_2step_dwd_int8_convrot".to_string(),
-                filename: "pi_h3_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
-                precision: "INT8 ConvRot 2-Step DWD".to_string(),
-                size_gb: 2.09,
-                download_url: "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
-                is_downloaded: check_model_downloaded("minimax-h3", "pi_h3_2step_dwd_adapter_int8_convrot.safetensors", &models_dir),
+                filename: "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
+                precision: "INT8 ConvRot pi-H3 1.5 2-Step DWD".to_string(),
+                size_gb: 2.04,
+                download_url: "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors".to_string(),
+                is_downloaded: check_model_downloaded("minimax-h3", "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors", &models_dir),
             },
             SelectedModelPlan {
                 model_id: "minimax-h3-pi-2step-dwd".to_string(),
@@ -510,7 +510,7 @@ pub fn get_auto_download_plan(
             .ok_or_else(|| "pi-H3 4-step DWD adapter quant not found".to_string())?;
         let companions = pih3_4.quants.iter().filter(|q| q.quant_id != adapter.quant_id).cloned().collect();
         let explanation = format!(
-            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected High-Fidelity Lakonik pi-H3 4-Step DWD adapter ({:.2} GB) + shared MiniMax-H3 FL2VA INT8 base & Qwen3-VL/VAE companions for sharper textures and stronger motion coherence without Video VAE decoding.",
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected High-Fidelity Lakonik pi-H3 1.5 4-Step DWD adapter ({:.2} GB) + shared MiniMax-H3 FL2VA INT8 base & Qwen3-VL/VAE companions for sharper textures, improved I2V consistency, and reduced flicker without Video VAE decoding.",
             specs.gpu_name, specs.gpu_vram_gb, adapter.size_gb
         );
         return Ok(AutoDownloadPlan {
@@ -528,7 +528,7 @@ pub fn get_auto_download_plan(
             .ok_or_else(|| "pi-H3 2-step DWD adapter quant not found".to_string())?;
         let companions = pih3.quants.iter().filter(|q| q.quant_id != adapter.quant_id).cloned().collect();
         let explanation = format!(
-            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected Preferred Lakonik pi-H3 2-Step DWD adapter ({:.2} GB) + shared MiniMax-H3 FL2VA INT8 base & Qwen3-VL/VAE companions for 10x faster 2-step video+audio generation.",
+            "Hardware Auto-Detection ({} with {:.1} GB VRAM): Selected Preferred Lakonik pi-H3 1.5 2-Step DWD adapter ({:.2} GB) + shared MiniMax-H3 FL2VA INT8 base & Qwen3-VL/VAE companions for 10x faster 2-step video+audio generation with improved I2V consistency.",
             specs.gpu_name, specs.gpu_vram_gb, adapter.size_gb
         );
         return Ok(AutoDownloadPlan {
@@ -723,7 +723,7 @@ mod tests {
         let first = &catalog.models[0];
         assert_eq!(first.id, "minimax-h3-pi-2step-dwd");
         assert!(first.is_preferred);
-        assert!(first.quants.iter().any(|q| q.filename == "pi_h3_2step_dwd_adapter_int8_convrot.safetensors"));
+        assert!(first.quants.iter().any(|q| q.filename == "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors"));
         assert!(first.quants.iter().any(|q| q.filename == "minimax_h3_fl2va_pruned_int8_convrot.safetensors"));
 
         let vanilla = catalog.models.iter().find(|m| m.id == "minimax-h3").expect("vanilla minimax-h3 present");

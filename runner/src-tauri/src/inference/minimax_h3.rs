@@ -481,20 +481,32 @@ impl MiniMaxH3Pipeline {
         )?;
 
         let dwd_adapter_path = if use_pi_dwd {
-            let adapter_filename = if use_pi_4step_dwd {
-                "pi_h3_4step_dwd_adapter_int8_convrot.safetensors"
+            let (preferred_filename, legacy_filename) = if use_pi_4step_dwd {
+                (
+                    "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors",
+                    "pi_h3_4step_dwd_adapter_int8_convrot.safetensors",
+                )
             } else {
-                "pi_h3_2step_dwd_adapter_int8_convrot.safetensors"
+                (
+                    "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors",
+                    "pi_h3_2step_dwd_adapter_int8_convrot.safetensors",
+                )
             };
-            let candidate = m_dir.join(adapter_filename);
-            if !candidate.is_file() {
+            let preferred = m_dir.join(preferred_filename);
+            let legacy = m_dir.join(legacy_filename);
+            let candidate = if preferred.is_file() {
+                preferred
+            } else if legacy.is_file() {
+                legacy
+            } else {
                 return Err(InferenceError::Config(format!(
-                    "Requested pi-H3 {}-step DWD model, but adapter safetensors was not found at {:?}. Download {} from Lakonik/pi-H3.",
+                    "Requested pi-H3 {}-step DWD model, but adapter safetensors was not found at {:?} (or legacy {:?}). Download {} from Lakonik/pi-H3.",
                     if use_pi_4step_dwd { 4 } else { 2 },
-                    candidate,
-                    adapter_filename
+                    preferred,
+                    legacy,
+                    preferred_filename
                 )));
-            }
+            };
             crate::model_store::ModelStore::validate_safetensors_extension(&candidate)?;
             Some(candidate)
         } else {

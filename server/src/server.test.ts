@@ -934,7 +934,7 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
       (m) => m.model_id === 'minimax-h3-pi-2step-dwd-int8.safetensors'
     );
     assert.ok(piEntry, 'pi-H3 2-step DWD model missing from catalog');
-    assert.ok(piEntry.files.includes('pi_h3_2step_dwd_adapter_int8_convrot.safetensors'));
+    assert.ok(piEntry.files.includes('pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors'));
 
     const dwdRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
@@ -971,7 +971,7 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
       (m) => m.model_id === 'minimax-h3-pi-4step-dwd-int8.safetensors'
     );
     assert.ok(pi4Entry, 'pi-H3 4-step DWD model missing from catalog');
-    assert.ok(pi4Entry.files.includes('pi_h3_4step_dwd_adapter_int8_convrot.safetensors'));
+    assert.ok(pi4Entry.files.includes('pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors'));
 
     const dwd4Res = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',

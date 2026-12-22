@@ -521,19 +521,28 @@ pub fn build_flow_matching_sigmas(steps: usize, shift: f64) -> Vec<f64> {
     simple_flow_sigmas(steps, shift)
 }
 
-/// Selects the official Lakonik `pi-H3` `max_raw_t` parameter (`0.93` for 2-step, `0.96` for 4-step),
-/// matching `MAX_RAW_T = {2: 0.93, 4: 0.96}` in `Lakonik/pi-H3` and `ComfyUI-piFlow`.
-pub fn piflow_dwd_max_raw_t(steps: usize, adapter_path: Option<&Path>) -> f64 {
-    let is_4step_adapter = adapter_path
+/// Selects the official Lakonik `pi-H3` `(max_raw_t, final_step_size_scale)` schedule parameters:
+/// - `pi-H3 1.5` (`1_5` / `1.5` in adapter filename): `(1.0, 0.5)` for both 2-step and 4-step.
+/// - Legacy `pi-H3 1.0`: `(0.96, 0.6)` for 4-step, `(0.93, 0.6)` for 2-step.
+pub fn piflow_dwd_schedule_params(steps: usize, adapter_path: Option<&Path>) -> (f64, f64) {
+    let fname = adapter_path
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
-        .map(|s| s.to_ascii_lowercase().contains("4step"))
-        .unwrap_or(false);
-    if steps >= 3 || is_4step_adapter {
-        0.96
-    } else {
-        0.93
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if fname.contains("1_5") || fname.contains("1.5") {
+        return (1.0, 0.5);
     }
+    if steps >= 3 || fname.contains("4step") {
+        (0.96, 0.6)
+    } else {
+        (0.93, 0.6)
+    }
+}
+
+/// Selects the official Lakonik `pi-H3` `max_raw_t` parameter (`1.0` for v1.5; `0.93` / `0.96` for legacy v1.0).
+pub fn piflow_dwd_max_raw_t(steps: usize, adapter_path: Option<&Path>) -> f64 {
+    piflow_dwd_schedule_params(steps, adapter_path).0
 }
 
 /// Computes `pi-Flow` scheduler sigmas matching `get_piflow_schedule` in `Lakonik/ComfyUI-piFlow/piflow_scheduler.py`
@@ -785,6 +794,53 @@ mod tests {
             .into_iter()
             .fold(0.0f32, f32::max);
         assert!(max_err < 1e-5, "4-step euler_flow_step error: {}", max_err);
+    }
+
+    #[test]
+    fn test_piflow_dwd_1_5_schedule_params_and_sigmas() {
+        // v1.5 uses (max_raw_t = 1.0, final_step_size_scale = 0.5) for both 2-step and 4-step
+        assert_eq!(
+            piflow_dwd_schedule_params(2, Some(Path::new("pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors"))),
+            (1.0, 0.5)
+        );
+        assert_eq!(
+            piflow_dwd_schedule_params(4, Some(Path::new("pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors"))),
+            (1.0, 0.5)
+        );
+        assert_eq!(
+            piflow_dwd_max_raw_t(2, Some(Path::new("pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors"))),
+            1.0
+        );
+        // Legacy v1.0 stays backward-compatible
+        assert_eq!(
+            piflow_dwd_schedule_params(2, Some(Path::new("pi_h3_2step_dwd_adapter_int8_convrot.safetensors"))),
+            (0.93, 0.6)
+        );
+        assert_eq!(
+            piflow_dwd_schedule_params(4, Some(Path::new("pi_h3_4step_dwd_adapter_int8_convrot.safetensors"))),
+            (0.96, 0.6)
+        );
+
+        // 2-step v1.5: raw_t = [1.0, 1/3] -> shift 12.0: [1.0, 12/14, 0.0]
+        let sv2 = piflow_sigmas(2, 0.0, 1.0, 0.5, 12.0);
+        assert_eq!(sv2.len(), 3);
+        assert!((sv2[0] - 1.0).abs() < 1e-9);
+        assert!((sv2[1] - (12.0 / 14.0)).abs() < 1e-9);
+        assert_eq!(sv2[2], 0.0);
+
+        // 4-step v1.5: raw_t = [1.0, 5/7, 3/7, 1/7]
+        let sv4 = piflow_sigmas(4, 0.0, 1.0, 0.5, 12.0);
+        let sa4_shifted: Vec<f64> = sv4
+            .iter()
+            .map(|&sv| if sv <= 0.0 { 0.0 } else { time_shift_sigma(sv, 12.0, 3.0) })
+            .collect();
+        let sa4_direct = piflow_sigmas(4, 0.0, 1.0, 0.5, 3.0);
+        assert_eq!(sv4.len(), 5);
+        assert!((sv4[0] - 1.0).abs() < 1e-9);
+        assert_eq!(sv4[4], 0.0);
+        for (a, b) in sa4_shifted.iter().zip(sa4_direct.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
     }
 
     #[test]

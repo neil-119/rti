@@ -1,20 +1,20 @@
 [
   {
     "id": "minimax-h3-pi-2step-dwd",
-    "name": "Lakonik pi-H3 2-Step DWD",
+    "name": "Lakonik pi-H3 1.5 2-Step DWD",
     "modality": "Video",
     "author": "Lakonik / MiniMax",
-    "description": "Fast draft/previs video+audio engine. 2-step pi-Flow v2 + DWD adapter with an 8-layer pixel decoder head — 10x faster than vanilla 20-step MiniMax-H3 and skips Video VAE decoding on T2VA. Shares base and companion weights with vanilla MiniMax-H3 on disk.",
+    "description": "Fast draft/previs video+audio engine (pi-H3 1.5). Improved I2V consistency and reduced DWD flicker via self-distillation with simplified schedule (max_raw_t=1.0, final_step_size_scale=0.5). 2-step pi-Flow v2 + DWD adapter skipping Video VAE decoding. Shares base and companion weights with vanilla MiniMax-H3 on disk.",
     "is_preferred": true,
     "quants": [
       {
         "quant_id": "pi_h3_2step_dwd_int8_convrot",
-        "filename": "pi_h3_2step_dwd_adapter_int8_convrot.safetensors",
+        "filename": "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors",
         "huggingface_repo": "Lakonik/pi-H3",
-        "huggingface_path": "pi_h3_2step_dwd_adapter_int8_convrot.safetensors",
-        "download_url": "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_2step_dwd_adapter_int8_convrot.safetensors",
-        "precision": "INT8 ConvRot 2-Step DWD Adapter + 8-Layer Pixel Head",
-        "size_gb": 2.09,
+        "huggingface_path": "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot pi-H3 1.5 2-Step DWD Adapter + 8-Layer Pixel Head",
+        "size_gb": 2.04,
         "min_vram_gb": 24.0,
         "recommended_for": "preferred",
         "storage_check_ids": ["minimax-h3"]
@@ -74,20 +74,20 @@
   },
   {
     "id": "minimax-h3-pi-4step-dwd",
-    "name": "Lakonik pi-H3 4-Step DWD (High Fidelity)",
+    "name": "Lakonik pi-H3 1.5 4-Step DWD (High Fidelity)",
     "modality": "Video",
     "author": "Lakonik / MiniMax",
-    "description": "Highest-fidelity few-step video+audio engine. 4-step pi-Flow v2 + DWD adapter with an 8-layer windowed-transformer pixel head — sharper textures, stronger prompt/motion coherence, and cleaner audio than 2-step while skipping the 36-layer Video VAE. Shares base and companion weights with MiniMax-H3 on disk.",
+    "description": "Highest-fidelity few-step video+audio engine (pi-H3 1.5). Improved I2V consistency and reduced DWD flicker via self-distillation with simplified schedule (max_raw_t=1.0, final_step_size_scale=0.5). 4-step pi-Flow v2 + DWD adapter skipping the 36-layer Video VAE. Shares base and companion weights with MiniMax-H3 on disk.",
     "is_preferred": true,
     "quants": [
       {
         "quant_id": "pi_h3_4step_dwd_int8_convrot",
-        "filename": "pi_h3_4step_dwd_adapter_int8_convrot.safetensors",
+        "filename": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors",
         "huggingface_repo": "Lakonik/pi-H3",
-        "huggingface_path": "pi_h3_4step_dwd_adapter_int8_convrot.safetensors",
-        "download_url": "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_4step_dwd_adapter_int8_convrot.safetensors",
-        "precision": "INT8 ConvRot 4-Step DWD Adapter + 8-Layer Pixel Head",
-        "size_gb": 2.09,
+        "huggingface_path": "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors",
+        "download_url": "https://huggingface.co/Lakonik/pi-H3/resolve/main/pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors",
+        "precision": "INT8 ConvRot pi-H3 1.5 4-Step DWD Adapter + 8-Layer Pixel Head",
+        "size_gb": 2.04,
         "min_vram_gb": 24.0,
         "recommended_for": "quality",
         "storage_check_ids": ["minimax-h3"]

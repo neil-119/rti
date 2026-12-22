@@ -587,7 +587,7 @@ let activeModalityFilter = "recommended";
 const MODEL_CATEGORY_META = {
   recommended: {
     title: "Recommended Standard",
-    subtitle: "Our default, production-tested 4-model stack: pi-H3 (Video), SenseNova-U1.6 (Image Gen & Editing), ACE Music V1 Flash (Music), and Ming 3.0 TTS (Voice).",
+    subtitle: "Our default, production-tested 4-model stack: pi-H3 1.5 (Video), SenseNova-U1.6 (Image Gen & Editing), ACE Music V1 Flash (Music), and Ming 3.0 TTS (Voice).",
     showHero: true,
   },
   video: {
@@ -869,9 +869,9 @@ function renderModelCatalog(catalog) {
         familyBtn.onclick = () => installModelFamily(model.id, familyBtn);
 
         const bundleDesc = model.id === "minimax-h3-pi-4step-dwd"
-          ? "Downloads pi-H3 4-Step DWD adapter + shared MiniMax-H3 base DiT, Qwen3-VL, and Audio/Video VAEs."
+          ? "Downloads pi-H3 1.5 4-Step DWD adapter + shared MiniMax-H3 base DiT, Qwen3-VL, and Audio/Video VAEs."
           : model.id === "minimax-h3-pi-2step-dwd"
-            ? "Downloads pi-H3 2-Step DWD adapter + shared MiniMax-H3 base DiT, Qwen3-VL, and Audio/Video VAEs."
+            ? "Downloads pi-H3 1.5 2-Step DWD adapter + shared MiniMax-H3 base DiT, Qwen3-VL, and Audio/Video VAEs."
             : model.id === "ace-music-v1-flash"
               ? "Downloads FlowText2Music DiT, Looped Qwen3.5-2B LM, and EAR_VAE2 48 kHz spectral decoder."
               : model.id === "ming-3.0-tts-0.5b"
