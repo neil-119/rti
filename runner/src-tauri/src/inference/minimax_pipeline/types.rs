@@ -15,6 +15,8 @@ pub const AUDIO_LATENTS_PER_SEC: f64 = 40.0;
 pub(crate) const CANVAS_MULTIPLE: usize = 32;
 /// Maximum reference image count per request (matching `MiniMaxH3ReferenceToVideo`, `max=9`).
 pub(crate) const MAX_REF_IMAGES: usize = 9;
+/// Maximum reference audio count per request (matching `MiniMaxH3ReferenceToVideo`, `max=3`).
+pub(crate) const MAX_REF_AUDIOS: usize = 3;
 /// Maximum reference audio duration in seconds supported by MiniMax H3 (`<= 15.0s`).
 pub(crate) const MAX_REF_AUDIO_SECS: f64 = 15.0;
 
@@ -24,6 +26,9 @@ pub struct MiniMaxChainedOptions<'a> {
     pub custom_sigmas: Option<Vec<f64>>,
     pub on_progress: Option<&'a dyn Fn(ProgressUpdate)>,
     pub reference_audio_path: Option<&'a Path>,
+    /// Optional list of up to 3 reference audio paths (`<Audio 1>`, `<Audio 2>`, `<Audio 3>`).
+    /// When provided and non-empty, supersedes `reference_audio_path`.
+    pub reference_audio_paths: Option<&'a [PathBuf]>,
     pub reference_audio_tail_path: Option<&'a Path>,
     pub reference_image_paths: Option<&'a [PathBuf]>,
     pub first_frame_path: Option<&'a Path>,

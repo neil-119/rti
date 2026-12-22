@@ -497,6 +497,29 @@ pub fn encode_minimax_qwen3vl_with_vision_progress(
     dtype: DType,
     on_layer: Option<&dyn Fn(usize, usize)>,
 ) -> CandleResult<(Tensor, Vec<usize>)> {
+    encode_minimax_qwen3vl_with_refs_progress(
+        prompt,
+        images,
+        usize::from(has_ref_audio),
+        safetensor_path,
+        tokenizer_path,
+        device,
+        dtype,
+        on_layer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_minimax_qwen3vl_with_refs_progress(
+    prompt: &str,
+    images: &[(Vec<u8>, usize, usize)],
+    ref_audio_count: usize,
+    safetensor_path: &Path,
+    tokenizer_path: &Path,
+    device: &Device,
+    dtype: DType,
+    on_layer: Option<&dyn Fn(usize, usize)>,
+) -> CandleResult<(Tensor, Vec<usize>)> {
     let t0 = Instant::now();
     let tokenizer = load_minimax_tokenizer(tokenizer_path)?;
     let h_256 = build_hadamard_matrix(256, device, dtype)?;
@@ -566,10 +589,10 @@ pub fn encode_minimax_qwen3vl_with_vision_progress(
         cur_len += 1;
     }
 
-    if has_ref_audio {
-        let audio_label = "<Audio 1>: ";
+    for audio_idx in 0..ref_audio_count {
+        let audio_label = format!("<Audio {}>: ", audio_idx + 1);
         let enc = tokenizer
-            .encode(audio_label, false)
+            .encode(audio_label.as_str(), false)
             .map_err(|e| candle_core::Error::Msg(format!("Tokenization failed: {}", e)))?;
         let a_ids = enc.get_ids();
         if !a_ids.is_empty() {

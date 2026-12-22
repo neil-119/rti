@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::inference::minimax_audio_vae::{BigVGANAudioDecoder, BigVGANAudioEncoder};
 use crate::inference::minimax_dit::{detect_hardware_opt_profile, time_shift_sigma, MiniMaxDiT, MiniMaxKeyframeCond, MiniMaxPackedConditioning, MiniMaxRefCond};
 use crate::inference::minimax_dwd::MiniMaxH3DWD;
-use crate::inference::minimax_qwen::encode_minimax_qwen3vl_with_vision_progress;
+use crate::inference::minimax_qwen::encode_minimax_qwen3vl_with_refs_progress;
 use crate::inference::minimax_vae::MiniMaxH3VideoVAE;
 use crate::inference::ProgressUpdate;
 
@@ -432,15 +432,21 @@ pub fn generate_minimax_h3_video_with_options(
         qwen_images.push((rgb.clone(), *tw, *th));
     }
 
-    let ref_audio_pcm_32k = if let Some(ap) = opts.reference_audio_path {
-        if ap.is_file() {
-            Some((decode_audio_32k_stereo(ap, MAX_REF_AUDIO_SECS)?, ap.to_path_buf()))
-        } else {
-            None
+    let mut ref_audio_pcms_32k: Vec<(Vec<f32>, PathBuf)> = Vec::new();
+    if let Some(paths) = opts.reference_audio_paths {
+        for ap in paths.iter().take(MAX_REF_AUDIOS) {
+            if ap.is_file() {
+                ref_audio_pcms_32k.push((decode_audio_32k_stereo(ap, MAX_REF_AUDIO_SECS)?, ap.to_path_buf()));
+            }
         }
-    } else {
-        None
-    };
+    }
+    if ref_audio_pcms_32k.is_empty() {
+        if let Some(ap) = opts.reference_audio_path {
+            if ap.is_file() {
+                ref_audio_pcms_32k.push((decode_audio_32k_stereo(ap, MAX_REF_AUDIO_SECS)?, ap.to_path_buf()));
+            }
+        }
+    }
 
     let tail_audio_pcm_32k = if let Some(tp) = opts.reference_audio_tail_path {
         if tp.is_file() {
@@ -457,7 +463,8 @@ pub fn generate_minimax_h3_video_with_options(
         None
     };
 
-    let has_ref_audio = ref_audio_pcm_32k.is_some();
+    let ref_audio_count = ref_audio_pcms_32k.len();
+    let has_ref_audio = ref_audio_count > 0;
     let use_ref2va = !ref_image_rgbs.is_empty() || has_ref_audio;
     if use_dwd && use_ref2va {
         return Err(candle_core::Error::Msg(
@@ -629,10 +636,15 @@ pub fn generate_minimax_h3_video_with_options(
                 }
             };
             let imgs_slice: &[(Vec<u8>, usize, usize)] = if *attach_imgs { &qwen_images } else { &[] };
-            let (embed, tags) = encode_minimax_qwen3vl_with_vision_progress(
+            let spec_ref_audio_count = if has_ref_audio && spec_idx == 0 {
+                ref_audio_count
+            } else {
+                0
+            };
+            let (embed, tags) = encode_minimax_qwen3vl_with_refs_progress(
                 spec_prompt,
                 imgs_slice,
-                has_ref_audio && spec_idx == 0,
+                spec_ref_audio_count,
                 &text_path,
                 &tok_path,
                 &dev1,
@@ -782,14 +794,15 @@ pub fn generate_minimax_h3_video_with_options(
         opts.hierakv_shallow_blocks
     };
 
-    if ref_audio_pcm_32k.is_some() || tail_audio_pcm_32k.is_some() {
+    if !ref_audio_pcms_32k.is_empty() || tail_audio_pcm_32k.is_some() {
         if audio_vae_path.exists() {
             let dev_aenc = Device::new_cuda(cuda_device_id)?;
             let audio_enc = BigVGANAudioEncoder::load(&audio_vae_path, &dev_aenc)?;
-            if let Some((ref pcm, ref p)) = ref_audio_pcm_32k {
+            for (idx, (pcm, p)) in ref_audio_pcms_32k.iter().enumerate() {
                 let z_aud = audio_enc.encode(pcm, 2, &dev_aenc)?.to_device(&Device::Cpu)?;
                 println!(
-                    "[RTI Pure Rust MiniMax-H3] Encoded <Audio 1> ({:.2}s, {:?}) -> latent {:?}",
+                    "[RTI Pure Rust MiniMax-H3] Encoded <Audio {}> ({:.2}s, {:?}) -> latent {:?}",
+                    idx + 1,
                     pcm.len() as f64 / 64000.0,
                     p.file_name().unwrap_or_default(),
                     z_aud.dims()
@@ -998,10 +1011,11 @@ pub fn generate_minimax_h3_video_with_options(
                 let block_cb_opt = on_progress.map(|_| &block_cb as &dyn Fn(usize, usize));
 
                 if use_dwd {
-                    let step_out = dit.forward_step_packed_dwd_with_progress(
+                    let step_out = dit.forward_step_packed_dwd_with_audio_sigma_progress(
                         &v_in,
                         &a_in,
                         sigma_v,
+                        Some(sigma_a),
                         refined_text,
                         &packed_cond,
                         is_last_step,
@@ -1025,10 +1039,11 @@ pub fn generate_minimax_h3_video_with_options(
                         ));
                     }
                 } else {
-                    let step_out = dit.forward_step_packed_dwd_with_progress(
+                    let step_out = dit.forward_step_packed_dwd_with_audio_sigma_progress(
                         &v_in,
                         &a_in,
                         sigma_v,
+                        Some(sigma_a),
                         refined_text,
                         &packed_cond,
                         false,
@@ -1230,10 +1245,11 @@ pub fn generate_minimax_h3_video_with_options(
                     };
                     let block_cb_opt = on_progress.map(|_| &block_cb as &dyn Fn(usize, usize));
 
-                    let step_out = dit.forward_step_packed_dwd_with_progress(
+                    let step_out = dit.forward_step_packed_dwd_with_audio_sigma_progress(
                         &v_win_in,
                         &a_win_in,
                         sigma_v,
+                        Some(sigma_a),
                         refined_text,
                         &win_cond,
                         is_last_step && use_dwd,

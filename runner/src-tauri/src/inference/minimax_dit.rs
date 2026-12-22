@@ -160,6 +160,15 @@ pub fn time_shift_sigma(sigma: f64, from_shift: f64, to_shift: f64) -> f64 {
     (to_shift * base) / (1.0 + (to_shift - 1.0) * base)
 }
 
+/// Resolves the audio-stream sigma for packed DiT denoising.
+/// When an explicit `audio_sigma_override` is provided (e.g. LightX2V `768p` with `shift_v = 6.0, shift_a = 3.0`),
+/// uses that exact sigma instead of assuming the base `shift_v = 12.0 -> shift_a = 3.0` mapping.
+pub fn resolve_packed_audio_sigma(sigma_v: f64, audio_sigma_override: Option<f64>) -> f64 {
+    audio_sigma_override
+        .unwrap_or_else(|| time_shift_sigma(sigma_v, 12.0, 3.0))
+        .clamp(0.0, 1.0)
+}
+
 /// Patchifies a 5D video latent [1, C, T, H, W] into 2D rows [T * (H/2) * (W/2), C * 1 * 2 * 2]
 pub fn patchify_video(latent: &Tensor) -> CandleResult<Tensor> {
     let dims = latent.dims();
@@ -1685,6 +1694,34 @@ impl MiniMaxDiT {
         device: &Device,
         on_block: Option<&dyn Fn(usize, usize)>,
     ) -> CandleResult<DiTStepOutput> {
+        self.forward_step_packed_dwd_with_audio_sigma_progress(
+            video_latents,
+            audio_latents,
+            sigma_val,
+            None,
+            refined_text,
+            cond,
+            capture_dwd,
+            device,
+            on_block,
+        )
+    }
+
+    /// Executes one packed flow-matching forward step with an explicit audio-stream sigma override,
+    /// optional DWD capture, and per-block progress callback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_packed_dwd_with_audio_sigma_progress(
+        &self,
+        video_latents: &Tensor,
+        audio_latents: &Tensor,
+        sigma_val: f64,
+        audio_sigma_override: Option<f64>,
+        refined_text: &Tensor,
+        cond: &MiniMaxPackedConditioning,
+        capture_dwd: bool,
+        device: &Device,
+        on_block: Option<&dyn Fn(usize, usize)>,
+    ) -> CandleResult<DiTStepOutput> {
         if cond.keyframes.is_empty()
             && cond.refs.is_empty()
             && cond.sink_latent.is_none()
@@ -1695,7 +1732,7 @@ impl MiniMaxDiT {
                 video_latents,
                 audio_latents,
                 sigma_val,
-                None,
+                audio_sigma_override,
                 refined_text,
                 0.0,
                 capture_dwd,
@@ -1959,11 +1996,9 @@ impl MiniMaxDiT {
         let h = Tensor::cat(&h_refs, 0)?;
         let pos_ids = Tensor::from_vec(coords, (total_seq, 3), device)?;
 
-        let shift_v = 12.0f64;
-        let shift_a = 3.0f64;
         let sigma_v = sigma_val.max(1e-6);
         let t_v = 1.0 - sigma_v;
-        let sigma_a = time_shift_sigma(sigma_v, shift_v, shift_a).clamp(0.0, 1.0);
+        let sigma_a = resolve_packed_audio_sigma(sigma_v, audio_sigma_override);
         let t_a = 1.0 - sigma_a;
         let t_cond_v = t_v.max(VISUAL_COND_TIMESTEP);
         let t_cond_a = t_a.max(AUDIO_COND_TIMESTEP);
@@ -2310,5 +2345,22 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(max_err < 1e-6, "merge_dense_lora max err too high: {}", max_err);
         Ok(())
+    }
+
+    #[test]
+    fn resolve_packed_audio_sigma_respects_explicit_override() {
+        // LightX2V 768p uses shift_v = 6.0, shift_a = 3.0:
+        // at q = 0.25, sigma_v = 6*0.25 / (1 + 5*0.25) = 2/3, sigma_a = 3*0.25 / (1 + 2*0.25) = 0.5
+        let sigma_v = 2.0 / 3.0;
+        let explicit_a = resolve_packed_audio_sigma(sigma_v, Some(0.5));
+        assert!((explicit_a - 0.5).abs() < 1e-9, "expected 0.5, got {}", explicit_a);
+
+        // Fallback (None) retains stock shift_v = 12.0 -> shift_a = 3.0 (gives 1/3 at sigma_v = 2/3)
+        let fallback_a = resolve_packed_audio_sigma(sigma_v, None);
+        assert!(
+            (fallback_a - (1.0 / 3.0)).abs() < 1e-6,
+            "expected ~0.333333, got {}",
+            fallback_a
+        );
     }
 }

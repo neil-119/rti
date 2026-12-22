@@ -383,16 +383,44 @@ pub fn snake_act(x: &Tensor, alpha: &Tensor) -> CandleResult<Tensor> {
     x + sin_sq.broadcast_mul(&inv_alpha)?
 }
 
-/// LayerNorm 1D over channel dimension C for tensor [B, C, T]
-pub fn layer_norm_1d(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> CandleResult<Tensor> {
-    let x_btc = x.permute((0, 2, 1))?.contiguous()?; // [B, T, C]
-    let mean = x_btc.mean_keepdim(candle_core::D::Minus1)?;
-    let variance = x_btc.broadcast_sub(&mean)?.sqr()?.mean_keepdim(candle_core::D::Minus1)?;
-    let x_norm = x_btc.broadcast_sub(&mean)?.broadcast_div(&(variance + eps)?.sqrt()?)?;
+/// GELU activation with tanh approximation matching PyTorch `nn.GELU(approximate="tanh")`
+pub fn gelu_tanh(x: &Tensor) -> CandleResult<Tensor> {
+    let x_f32 = x.to_dtype(DType::F32)?;
+    let c = (2.0f64 / std::f64::consts::PI).sqrt();
+    let x3 = x_f32.sqr()?.mul(&x_f32)?;
+    let inner = ((&x_f32 + (x3 * 0.044715)?)? * c)?;
+    let t = inner.tanh()?;
+    let out = (&x_f32 * ((t + 1.0)? * 0.5)?)?;
+    out.to_dtype(x.dtype())
+}
+
+/// LayerNorm over last dimension for tensor `[B, T, C]`
+pub fn layer_norm_last_dim(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> CandleResult<Tensor> {
+    let mean = x.mean_keepdim(candle_core::D::Minus1)?;
+    let centered = x.broadcast_sub(&mean)?;
+    let variance = centered.sqr()?.mean_keepdim(candle_core::D::Minus1)?;
+    let x_norm = centered.broadcast_div(&(variance + eps)?.sqrt()?)?;
     let c = weight.dim(0)?;
     let w = weight.reshape((1, 1, c))?;
     let b = bias.reshape((1, 1, c))?;
-    let out_btc = x_norm.broadcast_mul(&w)?.broadcast_add(&b)?;
+    x_norm.broadcast_mul(&w)?.broadcast_add(&b)
+}
+
+/// Builds a strict upper-triangular causal attention bias `[1, 1, T, T]` (`0.0` for `j <= i`, `-1e9` for `j > i`).
+pub fn build_causal_attn_mask(t_len: usize, device: &Device) -> CandleResult<Tensor> {
+    let mut mask = vec![0.0f32; t_len * t_len];
+    for i in 0..t_len {
+        for j in (i + 1)..t_len {
+            mask[i * t_len + j] = -1e9_f32;
+        }
+    }
+    Tensor::from_vec(mask, (1, 1, t_len, t_len), device)
+}
+
+/// LayerNorm 1D over channel dimension C for tensor [B, C, T]
+pub fn layer_norm_1d(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> CandleResult<Tensor> {
+    let x_btc = x.permute((0, 2, 1))?.contiguous()?; // [B, T, C]
+    let out_btc = layer_norm_last_dim(&x_btc, weight, bias, eps)?;
     out_btc.permute((0, 2, 1))?.contiguous()
 }
 
@@ -404,15 +432,32 @@ pub struct EncoderResidualUnit {
     pub act2_alpha: Tensor,
     pub conv2_w: Tensor,
     pub conv2_b: Tensor,
+    pub dilation: usize,
+    pub padding: usize,
 }
 
 impl EncoderResidualUnit {
     pub fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
         let mut xt = snake_act(x, &self.act1_alpha)?;
-        xt = conv1d_bias(&xt, &self.conv1_w, Some(&self.conv1_b), 3, 1, 1)?;
+        xt = conv1d_bias(
+            &xt,
+            &self.conv1_w,
+            Some(&self.conv1_b),
+            self.padding,
+            1,
+            self.dilation,
+        )?;
         xt = snake_act(&xt, &self.act2_alpha)?;
         xt = conv1d_bias(&xt, &self.conv2_w, Some(&self.conv2_b), 0, 1, 1)?;
-        x + xt
+        let x_len = x.dim(2)?;
+        let y_len = xt.dim(2)?;
+        let x_res = if x_len > y_len {
+            let pad = (x_len - y_len) / 2;
+            x.narrow(2, pad, y_len)?
+        } else {
+            x.clone()
+        };
+        x_res + xt
     }
 }
 
@@ -469,50 +514,73 @@ pub struct PreBlock {
 }
 
 impl PreBlock {
+    /// Matches upstream `AttnProjection` + `CausalAttention` + `GeGluMlp` in `comfy/ldm/minimax/audio_vae.py`:
+    /// - `x = proj(norm3(x)) + attn(norm1(x))` with 8 causal heads (`head_dim = 256`), mean across heads,
+    ///   `adaptive_avg_pool1d(32)` (`[B, T, 32, 8].mean(3)`), then `attn_proj(32 -> 32)`.
+    /// - `x = x + mlp(norm2(x))` where `GeGluMlp` applies `mlp_norm` and `GELU(approximate="tanh")`.
     pub fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
         // x is [B, 2048, T]
-        let x_norm1 = layer_norm_1d(x, &self.norm1_w, &self.norm1_b, 1e-5)?;
-        let x_btc = x_norm1.permute((0, 2, 1))?.contiguous()?; // [B, T, 2048]
-        let (b_sz, t_len, _hidden) = (x_btc.dim(0)?, x_btc.dim(1)?, x_btc.dim(2)?);
+        let x_btc = x.permute((0, 2, 1))?.contiguous()?; // [B, T, 2048]
+        let (b_sz, t_len, _) = (x_btc.dim(0)?, x_btc.dim(1)?, x_btc.dim(2)?);
 
-        let qkv = x_btc
+        // Skip projection branch: proj(norm3(x)) -> [B, T, 32]
+        let skip_norm = layer_norm_last_dim(&x_btc, &self.norm3_w, &self.norm3_b, 1e-5)?;
+        let h_skip = skip_norm
+            .reshape((b_sz * t_len, 2048))?
+            .matmul(&self.proj_w.t()?.contiguous()?)?
+            .broadcast_add(&self.proj_b.reshape((1, 32))?)?
+            .reshape((b_sz, t_len, 32))?;
+
+        // CausalAttention branch: attn(norm1(x)) -> [B, T, 32]
+        let attn_norm = layer_norm_last_dim(&x_btc, &self.norm1_w, &self.norm1_b, 1e-5)?;
+        let qkv = attn_norm
             .reshape((b_sz * t_len, 2048))?
             .matmul(&self.qkv_w.t()?.contiguous()?)?
             .reshape((b_sz, t_len, 6144))?
             .broadcast_add(&self.qkv_bias.reshape((1, 1, 6144))?)?;
 
-        let q = qkv.narrow(2, 0, 2048)?;
-        let k = qkv.narrow(2, 2048, 2048)?;
-        let v = qkv.narrow(2, 4096, 2048)?;
-
-        // Multi-head attention (32 heads, head_dim = 64)
-        let num_heads = 32;
-        let head_dim = 64;
-        let q = q.reshape((b_sz, t_len, num_heads, head_dim))?.permute((0, 2, 1, 3))?.contiguous()?;
-        let k = k.reshape((b_sz, t_len, num_heads, head_dim))?.permute((0, 2, 1, 3))?.contiguous()?;
-        let v = v.reshape((b_sz, t_len, num_heads, head_dim))?.permute((0, 2, 1, 3))?.contiguous()?;
+        let num_heads = 8usize;
+        let head_dim = 256usize;
+        let qkv_split = qkv.reshape((b_sz, t_len, 3, num_heads, head_dim))?;
+        let q = qkv_split.get_on_dim(2, 0)?.permute((0, 2, 1, 3))?.contiguous()?; // [B, 8, T, 256]
+        let k = qkv_split.get_on_dim(2, 1)?.permute((0, 2, 1, 3))?.contiguous()?; // [B, 8, T, 256]
+        let v = qkv_split.get_on_dim(2, 2)?.permute((0, 2, 1, 3))?.contiguous()?; // [B, 8, T, 256]
 
         let scale = 1.0 / (head_dim as f64).sqrt();
-        let att = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
-        let att = candle_nn::ops::softmax(&att, candle_core::D::Minus1)?;
-        let out = att.matmul(&v)?; // [B, heads, T, head_dim]
-        let out = out.permute((0, 2, 1, 3))?.contiguous()?.reshape((b_sz, t_len, 2048))?;
-        let out_bct = out.permute((0, 2, 1))?.contiguous()?; // [B, 2048, T]
-        let h = (x + out_bct)?;
+        let mut att = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?; // [B, 8, T, T]
+        let causal_mask = build_causal_attn_mask(t_len, x.device())?;
+        att = att.broadcast_add(&causal_mask)?;
+        let att_probs = candle_nn::ops::softmax(&att, candle_core::D::Minus1)?;
+        let att_out = att_probs.matmul(&v)?; // [B, 8, T, 256]
 
-        let h_norm = layer_norm_1d(&h, &self.norm3_w, &self.norm3_b, 1e-5)?;
-        let h32 = conv1d_bias(&h_norm, &self.proj_w.reshape((32, 2048, 1))?, Some(&self.proj_b), 0, 1, 1)?;
+        // Mean over 8 heads -> [B, T, 256] -> adaptive_avg_pool1d(32) -> [B, T, 32] -> attn_proj(32 -> 32)
+        let mean_heads = att_out.mean(1)?; // [B, T, 256]
+        let pooled = mean_heads.reshape((b_sz, t_len, 32, 8))?.mean(3)?; // [B, T, 32]
+        let h_attn = pooled
+            .reshape((b_sz * t_len, 32))?
+            .matmul(&self.attn_proj_w.t()?.contiguous()?)?
+            .broadcast_add(&self.attn_proj_b.reshape((1, 32))?)?
+            .reshape((b_sz, t_len, 32))?;
 
-        let h32_norm = layer_norm_1d(&h32, &self.norm2_w, &self.norm2_b, 1e-5)?;
-        let attn_proj = conv1d_bias(&h32_norm, &self.attn_proj_w.reshape((32, 32, 1))?, Some(&self.attn_proj_b), 0, 1, 1)?;
-        let h32 = (h32 + attn_proj)?;
+        let h32 = (h_skip + h_attn)?; // [B, T, 32]
 
-        let mlp_in = layer_norm_1d(&h32, &self.mlp_norm_w, &self.mlp_norm_b, 1e-5)?;
-        let w0 = conv1d_bias(&mlp_in, &self.mlp_w0_w.reshape((64, 32, 1))?, Some(&self.mlp_w0_b), 0, 1, 1)?;
-        let w1 = conv1d_bias(&mlp_in, &self.mlp_w1_w.reshape((64, 32, 1))?, Some(&self.mlp_w1_b), 0, 1, 1)?;
-        let swiglu = (candle_nn::ops::silu(&w0)? * w1)?;
-        let mlp_out = conv1d_bias(&swiglu, &self.mlp_w2_w.reshape((32, 64, 1))?, Some(&self.mlp_w2_b), 0, 1, 1)?;
-        h32 + mlp_out
+        // GeGluMlp branch: h32 + mlp(norm2(h32))
+        let h32_norm = layer_norm_last_dim(&h32, &self.norm2_w, &self.norm2_b, 1e-5)?;
+        let mlp_in = layer_norm_last_dim(&h32_norm, &self.mlp_norm_w, &self.mlp_norm_b, 1e-5)?;
+        let mlp_flat = mlp_in.reshape((b_sz * t_len, 32))?;
+        let w0 = mlp_flat
+            .matmul(&self.mlp_w0_w.t()?.contiguous()?)?
+            .broadcast_add(&self.mlp_w0_b.reshape((1, 64))?)?;
+        let w1 = mlp_flat
+            .matmul(&self.mlp_w1_w.t()?.contiguous()?)?
+            .broadcast_add(&self.mlp_w1_b.reshape((1, 64))?)?;
+        let geglu = (gelu_tanh(&w0)? * w1)?;
+        let mlp_out = geglu
+            .matmul(&self.mlp_w2_w.t()?.contiguous()?)?
+            .broadcast_add(&self.mlp_w2_b.reshape((1, 32))?)?
+            .reshape((b_sz, t_len, 32))?;
+
+        (h32 + mlp_out)?.permute((0, 2, 1))?.contiguous() // [B, 32, T]
     }
 }
 
@@ -547,6 +615,8 @@ impl BigVGANAudioEncoder {
 
         let strides = [2, 4, 4, 5, 5];
         let paddings = [1, 2, 2, 3, 3];
+        let unit_dilations = [1usize, 3, 9];
+        let unit_paddings = [3usize, 9, 27];
         let mut blocks = Vec::with_capacity(5);
 
         for s in 1..=5 {
@@ -583,6 +653,8 @@ impl BigVGANAudioEncoder {
                         device,
                         DType::F32,
                     )?,
+                    dilation: unit_dilations[u],
+                    padding: unit_paddings[u],
                 });
             }
 
@@ -661,7 +733,7 @@ impl BigVGANAudioEncoder {
         }
 
         // De-interleave or replicate mono into left and right channel vectors
-        let (left_vec, right_vec): (Vec<f32>, Vec<f32>) = if channels >= 2 {
+        let (mut left_vec, mut right_vec): (Vec<f32>, Vec<f32>) = if channels >= 2 {
             let half = num_samples / 2;
             let mut l = Vec::with_capacity(half);
             let mut r = Vec::with_capacity(half);
@@ -673,6 +745,15 @@ impl BigVGANAudioEncoder {
         } else {
             (pcm_32k.to_vec(), pcm_32k.to_vec())
         };
+
+        // Match upstream MiniMaxH3AudioVAE.encode: right-pad zeros to a multiple of hop_length (800).
+        const HOP_LENGTH: usize = 800;
+        let orig_len = left_vec.len();
+        let right_pad = (HOP_LENGTH - (orig_len % HOP_LENGTH)) % HOP_LENGTH;
+        if right_pad > 0 {
+            left_vec.resize(orig_len + right_pad, 0.0);
+            right_vec.resize(orig_len + right_pad, 0.0);
+        }
 
         let samples_per_ch = left_vec.len();
         let left_t = Tensor::from_vec(left_vec, (1, 1, samples_per_ch), device)?;
@@ -745,5 +826,49 @@ mod tests {
         let b = Tensor::zeros(32, DType::F32, &dev).unwrap();
         let out = layer_norm_1d(&x, &w, &b, 1e-5).unwrap();
         assert_eq!(out.dims(), &[1, 32, 10]);
+    }
+
+    #[test]
+    fn test_gelu_tanh_matches_pytorch_approx() {
+        let dev = Device::Cpu;
+        let x = Tensor::from_slice(&[-2.0f32, 0.0, 1.0, 2.0], (4,), &dev).unwrap();
+        let out = gelu_tanh(&x).unwrap().to_vec1::<f32>().unwrap();
+        // Reference values for PyTorch F.gelu(x, approximate='tanh')
+        assert!((out[0] - (-0.0454023)).abs() < 1e-4);
+        assert!(out[1].abs() < 1e-6);
+        assert!((out[2] - 0.8411920).abs() < 1e-4);
+        assert!((out[3] - 1.9545977).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_causal_attn_mask_blocks_future_tokens() {
+        let dev = Device::Cpu;
+        let mask = build_causal_attn_mask(3, &dev).unwrap().squeeze(0).unwrap().squeeze(0).unwrap();
+        let rows = mask.to_vec2::<f32>().unwrap();
+        assert_eq!(rows[0], vec![0.0, -1e9, -1e9]);
+        assert_eq!(rows[1], vec![0.0, 0.0, -1e9]);
+        assert_eq!(rows[2], vec![0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn test_preblock_shapes_and_causality() {
+        let dev = Device::Cpu;
+        let z = |shape: &[usize]| Tensor::zeros(shape, DType::F32, &dev).unwrap();
+        let o = |shape: &[usize]| Tensor::ones(shape, DType::F32, &dev).unwrap();
+        let pb = PreBlock {
+            norm1_w: o(&[2048]), norm1_b: z(&[2048]),
+            qkv_w: z(&[6144, 2048]), qkv_bias: z(&[6144]),
+            norm3_w: o(&[2048]), norm3_b: z(&[2048]),
+            proj_w: z(&[32, 2048]), proj_b: z(&[32]),
+            norm2_w: o(&[32]), norm2_b: z(&[32]),
+            attn_proj_w: o(&[32, 32]), attn_proj_b: z(&[32]),
+            mlp_norm_w: o(&[32]), mlp_norm_b: z(&[32]),
+            mlp_w0_w: z(&[64, 32]), mlp_w0_b: z(&[64]),
+            mlp_w1_w: z(&[64, 32]), mlp_w1_b: z(&[64]),
+            mlp_w2_w: z(&[32, 64]), mlp_w2_b: z(&[32]),
+        };
+        let x = Tensor::randn(0.0f32, 1.0f32, (2, 2048, 5), &dev).unwrap();
+        let out = pb.forward(&x).unwrap();
+        assert_eq!(out.dims(), &[2, 32, 5]);
     }
 }

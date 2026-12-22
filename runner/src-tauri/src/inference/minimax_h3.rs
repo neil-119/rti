@@ -601,6 +601,7 @@ impl MiniMaxH3Pipeline {
                 custom_sigmas: None,
                 on_progress: cb_ref,
                 reference_audio_path: resolved_ref_audio.as_deref(),
+                reference_audio_paths: None,
                 reference_audio_tail_path: resolved_ref_audio_tail.as_deref(),
                 reference_image_paths: Some(&resolved_ref_images),
                 first_frame_path: resolved_first_frame.as_deref(),
