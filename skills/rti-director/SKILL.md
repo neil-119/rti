@@ -148,10 +148,13 @@ Controlled A/B tests on `MiniMax-H3 Ref2VA` (Base 20-step `res_multistep` vs. `L
 1. **Always use the strict 6-section Ref2VA schema** (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music: N/A`) whenever passing `reference_image_paths` or `reference_audio_path`. Never fall back to the 3-field `integrated_multimodal_description:` format on Ref2VA.
 2. **Use tight bust / upper-body portraits — never stiff full-body A-pose character sheets:** Full-body standing cutouts on plain studio backgrounds cause `CFG=1.0` Turbo to copy-paste characters facing straight at the camera — and the video can even hard-cut directly onto the reference sheet's plain studio background! Crop character refs tightly (head-to-chest/shoulders + signature weapon/emblem) and mark environment plates `partially_preserved` in `retention_analysis:` so the camera stays free to move in 3D space.
 3. **Equal-head-scale ref crops & explicit stature parity:** Ref2VA maps reference pixel proportions *and* adjectives directly into world scale. Crop every character bust ref so **head/eye/shoulder heights occupy matching pixel proportions** inside their squares, and state relative stature symmetrically (e.g., `"two tall lean fighters of identical height and stature"` — never call only one character `"tall"`). On face-to-face standoffs, specify `"exact same eye level and equal height"`.
-4. **32×32 px tiny-prop resolution rule:** Because the `16×` Video VAE + `2×2` DiT patch grid yields **`32×32` px tokens**, small props (playing cards, coins, throwing knives, small vials) cannot render cleanly inside wide full-body shots at `960×544` — MiniMax-H3 inflates them to torso-sized posters so they remain legible. Show tiny props **only** in tight close-ups or **extreme foreground forced perspective** (e.g., `"a single white playing card streaks huge in extreme foreground perspective inches past the camera lens and splits in half"`).
+4. **32×32 px tiny-prop resolution rule (use energy streaks/darts, even at 720p+):** Because the `16×` Video VAE + `2×2` DiT patch grid yields **`32×32` px tokens**, rendering at **`1280×704` or `1344×768`** shrinks each patch from `5.9%` down to `4.2–4.5%` of frame height (sharper faces & hands), **but** paper-thin projectiles (playing cards, coins, needles) still inflate into poster-sized objects if prompted as readable props in wide/medium shots — even when asking for "foreground forced perspective." Describe flying small projectiles as **razor-thin glowing energy streaks / darts** in flight, and show actual cards/props **only** in extreme close-ups of a character's fingers gripping them.
 5. **Tight-cut sakuga grammar (avoid wide full-body sprint cycles):** Never hold multi-second wide side-profile full-body running or two-body martial-arts cycles — limbs turn stiff and puppet-like. Use authentic anime impact editing instead: **angled OTS setup → extreme close-up boot/puddle slam → tight upper-torso tracking weapon swing → foreground forced-perspective prop slice → tight upward aerial twist → equal-eye-level close-up clash**.
 6. **Break every 10–15s take into 4–5 rapid timed multi-shot cuts** (`[Shot 1]`, `[Shot 2] At 00:02.400, the camera cuts to ...`, every ~1.6–3.5s) with deliberate camera angle diversity (**low-angle over-the-shoulder**, **extreme low-angle insert**, **tight upper-torso tracking**, **Dutch-angle upward tilt**, **equal-eye-level close-up**), pairing every cut with `Motion Type + Amplitude + Speed` action verbs. Single `[Shot 1]` prompts collapse 15s fights into flat stage theater.
-7. **Anchor Shot 1 with a dynamic angled keyframe (`first_frame_path`) when framing matters:** Generate a 16:9 low-angle or over-the-shoulder opening keyframe via **`rti_generate_image` / `rti_edit_image` (SenseNova-U1.6-8B-MoT)** and pass it as `first_frame_path` (`<Picture 1>`, `fully_preserved`) alongside equal-head-scale bust portrait refs (`<Picture 2>`, `<Picture 3>`). In head-to-head A/B tests, the angled `first_frame_path` immediately locked Shot 1's depth, produced wilder aerial foreshortening, and delivered cleaner anime impact smears.
+7. **SenseNova-U1.6 Keyframe Anatomy & Quality Gate (before `first_frame_path`):**
+   - Generate `first_frame_path` keyframes at native **1M+ resolution (`1280×704` or `1344×768`, never sub-720p `960×544`)** using **`fast_lora: "none"` (`num_steps: 30–50`, `cfg_scale: 4.0`)** for multi-character or complex-anatomy shots (`CFG=1.0` 4/8-step LoRAs warp small faces and hands).
+   - Frame keyframes around **1 hero subject** (or clean close OTS separation) so faces have `>= 100×100` px; never cram 2 distant twisting full bodies into one wide keyframe.
+   - **Mandatory visual QA gate (zero exceptions):** inspect every face, hand, physical anchor (e.g., rope/elastic physically gripped inside a hand — never decorative floating rings), and narrative timing (**never put a summoned character in Frame 0 before their summon command!**). Re-roll immediately until 100% clean before passing as `fully_preserved` `first_frame_path`.
 8. **Swappable & stackable `.safetensors` LoRA selection table (check `rti_list_runners` first!):**
    Pass adapters via the `loras: [{ name, strength, start_step?, end_step? }]` parameter on `rti_generate_take` (all strictly `.safetensors`, filename-only, resolved in `minimax-h3/loras/` or `minimax-h3/`). **If a recommended LoRA is absent from `available_loras` — or if a runner returns `LORA_NOT_INSTALLED` — prompt the user to install it from the RTI Runner UI (LoRAs / Action & Anime Pack) or confirm proceeding without it.**
 
@@ -163,10 +166,10 @@ Controlled A/B tests on `MiniMax-H3 Ref2VA` (Base 20-step `res_multistep` vs. `L
    | `H3_COMBAT_V3.safetensors` | `JOKER141/MiniMax-H3-Combat-Base-V2` | Latest Combat V3 action booster | `0.5–0.8` | `prfight2` / `prfin1` | Optional upgrade over V2 |
    | `h3_anime_lora.safetensors` | `JOKER141/H3-ANIME-LORA` | Crisp 2D anime motion & sakuga styling (no plastic CG) | `0.55` (single-pass fused with Turbo `0.85` + Combat V2 `0.65`) | *(none — zero trigger)* | Works cleanly with user character refs |
 
-9. **Empirically Verified Winning Anime Fight Preset ("Arm E — Single-Pass Fused Stack"), Beat-Time Budget & A/B Findings:**
+9. **Two Proven MiniMax-H3 Anime Presets & Beat-Time Budget:**
    - **Never stretch one strike across 1.6–2.5s** (forces bullet-time slow motion even at 20 steps!). Budget **`0.3–0.6s` (7–14 frames)** per strike/dash, using stillness → explosive lunge → impact smear → recoil/hold rhythm.
-   - **ACTION → DIALOGUE:** Complete physical strikes *before* spoken `<Audio>` syllables begin; overlapping fast combat with voice-ref dialogue drags MiniMax-H3 back into slow-motion pacing.
-   - **Proven Default Recipe (Single-Pass Fused Stack — Arm E):** Leave all three LoRAs active for the entire 8-step run (no `start_step`/`end_step`) so the runner fuses them once into BF16 weights:
+   - **ACTION → DIALOGUE:** Complete physical strikes *before* spoken `<Audio>` syllables begin; overlapping fast combat with voice-ref dialogue freezes torsos/shoulders for lip-sync and drags MiniMax-H3 back into slow-motion pacing.
+   - **Preset A — Fast 8-Step Preview/Action (`~16 min / 10s`, Arm E fused stack):** Leave all three LoRAs active for the full 8-step run (no `start_step`/`end_step`):
      ```json
      {
        "model_id": "minimax-h3-ref2va-turbo-8step-int8.safetensors",
@@ -182,12 +185,27 @@ Controlled A/B tests on `MiniMax-H3 Ref2VA` (Base 20-step `res_multistep` vs. `L
        ]
      }
      ```
-     *Note:* Pair with `960×544` (or `1344×768`), `243` frames (`17k+5` @ `24 fps`), `prfight2` on combat exchanges (`prfight2, prfin1` on finishers), tight equal-head-scale bust refs, and an angled 16:9 `first_frame_path`.
-   - **Controlled A/B Evidence (Arms C / D / E / F, `seed=73001`, `960×544`, `10.125s`):**
-     - **Arm E (`stacked`, full-run fused):** `16m52s` (`1008s`), `tblend` YAVG **`23.89`** (intra-shot `16.60`, `p90=57.06`) — **>2× Arm D motion energy** (`11.63`, `shift_v=6.0`, no Combat LoRA) and **1.55× Arm C** (`15.39`, Base 20-step, old beats), **17% faster** than Arm F, preserved `first_frame_path` framing, crisp sakuga smears, and clean Japanese VO/SFX.
-     - **WARNING — Do NOT drop Turbo during steps `0..5` of an 8-step Ref2VA run (Arm F):** Step-gating `H3_Combat_V2 @ 0.70` + `h3_anime_lora @ 0.65` on steps `0..5` without Turbo stabilization under `shift_v=12.0` ran slower (`19m43s`, dynamic un-fused matmuls), dropped the opening `first_frame_path` OTS framing, and caused blinding white/orange/red/magenta impact-flash washouts across most of the slash sequence (inflated `YAVG=43.68`). Reserve `start_step`/`end_step` 2-stage schedules for 20-step Base runs or low-noise polish tweaks where Turbo remains stabilized.
+   - **Preset B — Full-Quality Base 20-Step (`~24–31 min / 5–7s @ 1280×704`, best biomechanics & voice timbre):** Omit Turbo and Combat LoRAs and run **`h3_anime_lora.safetensors` alone at `0.60`** (zero trigger word; per `JOKER141/H3-ANIME-LORA` model card, recommended `0.6–0.7` high-noise / `0.3` low-noise or `0.60` fused for authentic 2D hand-drawn sakuga motion and smears):
+     ```json
+     {
+       "model_id": "minimax-h3-ref2va-int8.safetensors",
+       "width": 1280,
+       "height": 704,
+       "steps": 20,
+       "video_shift": 12.0,
+       "audio_shift": 3.0,
+       "sampler": "res_multistep",
+       "loras": [
+         { "name": "h3_anime_lora.safetensors", "strength": 0.60 }
+       ]
+     }
+     ```
+   - **WARNING — Do NOT drop Turbo during steps `0..5` of an 8-step Ref2VA run (Arm F):** Step-gating un-stabilized Combat+Anime LoRAs under `shift_v=12.0` on an 8-step schedule ran slower (`19m43s`), dropped opening `first_frame_path` framing, and caused blinding impact-flash washouts. Reserve `start_step`/`end_step` 2-stage schedules for 20-step Base runs.
 10. **Strictly positive-only visual phrasing:** Never write negated visual words such as `"no tail"`, `"no animal ears"`, `"no second table"`, `"no crossfade"`, `"no extra people"`, or `"zero distortion"` — MiniMax-H3's text encoder leaks those named concepts directly into rendered frames (e.g., generating unwanted tails, ears, or extra props). Describe only what *is* visibly present and steady in the scene.
-11. **Voice reference audio & stitch hygiene:** Supply clean, SFX-free **true `32 kHz` stereo WAV** voice clips (`<= 15.0s`, trimmed before trailing SFX or music; verify `-ar 32000` *after* `loudnorm`, which otherwise upsamples to `192 kHz`). Pass multiple voice refs in order via `reference_audio_paths` (`<Audio 1>`, `<Audio 2>`, up to 3). During FFmpeg stitching, apply `atrim=0:${vdurFmt}` per clip to match exact video stream duration and eliminate cumulative A/V drift across cuts.
+11. **Single-speaker `<Audio 1>` isolation, vocal register matching & stitch hygiene:**
+    - Because MiniMax-H3 concatenates multiple `RefAudio` latents without Qwen3-VL audio embeddings, multi-speaker conditioning (`<Audio 1>` + `<Audio 2>`) bleeds toward `<Audio 1>` / generic voices when speakers have contrasting timbres. For maximum voice-cloning fidelity (especially breathy/whispered voices), **render each speaker's dialogue in separate shots where the active speaker is ALWAYS `<Audio 1>` alone** (`reference_audio_paths: [speaker_wav]`), and render pure-action sakuga shots with **zero reference audio**.
+    - **Match scripted energy to the reference clip's acoustic register:** a hushed/breathy whispered reference must drive hushed/breathy lines — never shouting.
+    - Supply clean, SFX-free **true `32 kHz` stereo WAV** voice clips (`<= 15.0s`; place `-ar 32000` *after* `loudnorm`). During FFmpeg stitching, probe each MP4 directly and apply `atrim=0:${vdurFmt}` per clip to prevent cumulative A/V drift across cuts.
 
 ### D. Duration Grid, Cinema Editing Transitions & ACE-Step 1.5 Music Scoring
 1. **Configurable `5.0s–15.0s` Durations**: MiniMax H3 natively generates single-pass continuous multi-shot audio+video takes at `24 fps` aligned to its `17k + 5` frame grid (`124` frames = `5.17s`, `192` frames = `8.00s`, `243` frames = `10.13s`, `362` frames = `15.08s`) with synchronized `40 Hz` -> `32 kHz` stereo BigVGAN audio.
