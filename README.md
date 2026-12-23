@@ -83,7 +83,7 @@ All models run locally in pure Rust and strictly enforce our **`.safetensors`-on
 
 ## Examples
 
-Browse what RTI can generate 100% locally on your own GPUs:
+Browse what RTI can generate 100% locally on your own GPUs *(all examples below were directed and tested on **Google Antigravity** with **Gemini Neon**)*:
 
 | Example | Modality | Models Used | Links |
 | :--- | :--- | :--- | :--- |
