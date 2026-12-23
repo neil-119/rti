@@ -74,6 +74,21 @@ pub enum Modality {
 // Modality-specific Request & Response Payloads
 // ---------------------------------------------------------------------------
 
+fn default_lora_strength() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoraRequestItem {
+    pub name: String,
+    #[serde(default = "default_lora_strength")]
+    pub strength: f32,
+    #[serde(default)]
+    pub start_step: Option<usize>,
+    #[serde(default)]
+    pub end_step: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GenerationRequest {
     pub prompt: String,
@@ -154,6 +169,21 @@ pub struct GenerationRequest {
     /// Continuous MultiDiffusion: overlap duration in seconds between adjacent windows (snapped to modulo-5 grid; default 2.33s).
     #[serde(default)]
     pub window_overlap_sec: Option<f64>,
+    /// Optional list of up to 3 reference audio paths (`<Audio 1>`, `<Audio 2>`, `<Audio 3>`).
+    #[serde(default)]
+    pub reference_audio_paths: Vec<String>,
+    /// Optional stackable/step-gated `.safetensors` LoRA adapters (filename-only, resolved inside runner models dir).
+    #[serde(default)]
+    pub loras: Vec<LoraRequestItem>,
+    /// Optional explicit video flow-shift override (default 12.0 for Ref2V/Base, 6.0 for FL2VA 768p Turbo).
+    #[serde(default)]
+    pub video_shift: Option<f64>,
+    /// Optional explicit audio flow-shift override (default 3.0).
+    #[serde(default)]
+    pub audio_shift: Option<f64>,
+    /// Optional explicit sampler override (`"auto"`, `"euler"`, or `"res_multistep"`).
+    #[serde(default)]
+    pub sampler: Option<String>,
     /// Optional progress callback (reporting progress %, current step, chunk, and stage)
     #[serde(skip)]
     pub progress_callback: Option<ProgressCallback>,

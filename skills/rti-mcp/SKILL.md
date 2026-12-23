@@ -30,7 +30,24 @@ headless runners (`rti-runner`) for media generation and editing.
    and mix them under the stitched sequence via `rti_stitch_takes`
    (`score_audio_asset_id`, `normalize_audio: true`, `ducking: true`).
 4. **Guide the user to the right video model (`Ref2VA Turbo` vs `pi-H3 1.5`)**:
-   - Need **native `<Audio 1>` voice cloning, lip-sync, or multi-image `<Picture 1..9>` character consistency**? Use **`minimax-h3-ref2va-turbo-4step-int8.safetensors`** (fast 4-step 768p Turbo) or **`minimax-h3-ref2va-turbo-8step-int8.safetensors`** (higher fidelity 8-step v1.1 Turbo) with the strict 6-section Ref2VA prompt format.
+   - Need **native `<Audio 1..3>` voice cloning, lip-sync, or multi-image `<Picture 1..9>` character consistency**? Use **`minimax-h3-ref2va-turbo-4step-int8.safetensors`** (fast 4-step 768p Turbo) or **`minimax-h3-ref2va-turbo-8step-int8.safetensors`** (higher fidelity 8-step v1.1 Turbo) with the strict 6-section Ref2VA prompt format.
+   - **Ref2VA anti-paper-doll & sakuga directing checklist (empirically verified):**
+     - Pass **tight, equal-head-scale bust portrait refs** (match head/eye/shoulder pixel proportion across characters; state equal stature symmetrically e.g. `"two tall fighters of identical height"`). Never use stiff full-body A-pose studio cutouts (which sticker-paste front-facing poses and can leak the plain studio backdrop into a cut). Mark environment plates `partially_preserved` in `retention_analysis:`.
+     - Respect the **`32×32` px DiT patch limit on tiny props** (playing cards, coins, knives inflate in wide shots): show small props **only** in tight close-ups or extreme foreground forced perspective.
+     - Use **tight-cut sakuga grammar** (never hold wide full-body side-profile sprint cycles): boot/puddle slam → tight upper-torso weapon slash → foreground prop slice → aerial twist → equal-eye-level close-up clash across **4–5 timed cuts per 10–15s take** (`[Shot 2] At 00:02.400, the camera cuts to ...`) with `Motion Type + Amplitude + Speed`.
+     - For critical opening framing/action depth, generate a **dynamic angled 16:9 opening keyframe** via `rti_generate_image` / `rti_edit_image` (SenseNova-U1.6) and pass it as `first_frame_path` (`<Picture 1>`, `fully_preserved`) alongside bust refs (`<Picture 2>`, `<Picture 3>`).
+     - **Swappable `.safetensors` LoRAs (`loras` param):** Always inspect `available_loras` via `rti_list_runners` first. Supported adapters:
+       | LoRA File | Best For | Strength | Triggers |
+       | :--- | :--- | :--- | :--- |
+       | `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors` | Ref2VA speed & polish | `0.85` (action)–`1.0` | *(none)* |
+       | `H3_Combat_V2.safetensors` | Fight velocity & hit reactions | `0.5–0.8` | empty / `prfight2` / `prfight2, prfin1` |
+       | `H3_COMBAT_V3.safetensors` | Latest Combat V3 action booster | `0.5–0.8` | `prfight2` / `prfin1` |
+       | `h3_anime_lora.safetensors` | 2D anime sakuga motion & style | `0.55` (fused with Turbo `0.85` + Combat V2 `0.65`) | *(none — zero trigger)* |
+       If an optimal LoRA is not installed (or the runner returns `LORA_NOT_INSTALLED`), **prompt the user to install it from the RTI Runner UI (LoRAs / Action & Anime Pack)** or confirm retrying without it.
+     - **Proven Anime Fight Preset ("Arm E — Single-Pass Fused Stack"):** For fast, crisp 2D anime combat, fuse all three LoRAs for the full 8-step run (no `start_step`/`end_step`): `turbo_8step_v1.1 @ 0.85` + `H3_Combat_V2 @ 0.65` + `h3_anime_lora @ 0.55`, with `video_shift: 12.0`, `audio_shift: 3.0`, `sampler: "euler"`, `steps: 8`, `duration_sec: 10.13`. Delivered **>2× motion energy** over un-boosted Turbo (`tblend` YAVG `23.89` vs. `11.63`), **17% faster** (`16m52s` vs. `19m43s`), preserved `first_frame_path`, and clean sakuga smears. **Do NOT drop Turbo during steps `0..5` of an 8-step Ref2VA run** — un-stabilized Combat+Anime LoRAs under `shift_v=12.0` caused blinding impact-flash washouts and dropped opening framing.
+     - **Action velocity & beat-time budget:** Keep each strike/dash to **`0.3–0.6s`** (7–14 frames) with stillness → explosive lunge → impact smear → recoil rhythm, and **finish strikes before spoken dialogue begins** (overlapping combat + voice refs causes slow-mo). Use `prfight2` for high-intensity exchanges (`prfight2, prfin1` for finishers).
+     - Use **strictly positive-only phrasing** (never write `"no tail"`, `"no animal ears"`, `"no second table"`, `"no crossfade"`, or `"zero distortion"` — negated words leak directly into pixels).
+     - Prep voice refs as clean, SFX-free **true `32 kHz` stereo WAV** (`<= 15s`; place `-ar 32000` *after* `loudnorm`); pass up to 3 via `reference_audio_paths`, and trim each clip's audio to exact video duration (`atrim=0:${vdurFmt}`) during stitching.
    - Need the **fastest video without voice cloning** (T2VA / I2VA / FL2VA / 16–60s MovieRoll)? Use **`minimax-h3-pi-4step-dwd-int8.safetensors`** (or `2step`) with the strict `integrated_multimodal_description` + alignment header prompt format. Do **not** pass `reference_audio_path` or `reference_image_paths` to `pi-H3`.
 5. **Movie-like editing transitions (no generic fade-to-black)**: Stitch multi-shot
    sequences using crisp theatrical hard cuts (`transition: "cut"` with
@@ -138,6 +155,11 @@ Read state directly via `resources/list` and `resources/read`:
     - `seed`: Optional deterministic seed
     - `reference_image_paths`: `string[]` (up to 9 character/style/scene reference images `<Picture 1>`..`<Picture 9>`; automatically selects Ref2VA)
     - `reference_audio_path`: `string` (optional `<Audio 1>` reference voice/style/soundtrack audio <= 15s, or timbre reference for ACE-Step)
+    - `reference_audio_paths`: `string[]` (optional list of up to 3 reference voice WAVs `<Audio 1>`..`<Audio 3>`, each true `32 kHz` stereo `<= 15s`; requires Ref2VA)
+    - `loras`: `Array<{ name: string, strength?: number, start_step?: number, end_step?: number }>` (optional stackable/step-gated `.safetensors` LoRA adapters resolved in `minimax-h3/loras/`; returns `LORA_NOT_INSTALLED` if missing)
+    - `video_shift`: `number` (optional video flow-shift override `1.0`–`20.0`; default `12.0` for Ref2V/Base, `6.0` for FL2VA 768p Turbo)
+    - `audio_shift`: `number` (optional audio flow-shift override `1.0`–`10.0`; default `3.0`)
+    - `sampler`: `"auto"` | `"euler"` | `"res_multistep"` (optional sampler override; `auto` picks `euler` for Turbo/DWD, `res_multistep` otherwise)
     - `reference_audio_tail_path`: `string` (optional trailing ~0.25s WAV tail from `rti_extract_continuation`)
     - `first_frame_path`: `string` (initial frame image/video path for I2VA / shot continuation)
     - `last_frame_path`: `string` (optional final frame image/video path for FL2VA / pi-H3 DWD conditioning)

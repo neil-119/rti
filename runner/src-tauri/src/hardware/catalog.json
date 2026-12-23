@@ -292,6 +292,55 @@
     ]
   },
   {
+    "id": "minimax-h3-action-anime-loras",
+    "name": "MiniMax-H3 Action & Anime LoRAs (Swappable Pack)",
+    "modality": "Video",
+    "author": "JOKER141",
+    "description": "Lightweight 155 MB BF16 .safetensors LoRAs that stack onto MiniMax-H3 Ref2VA for snappy combat velocity, hit reactions, finishers, and crisp 2D anime sakuga motion. Stored inside minimax-h3/loras/.",
+    "is_preferred": true,
+    "quants": [
+      {
+        "quant_id": "h3_combat_v2_lora",
+        "filename": "loras/H3_Combat_V2.safetensors",
+        "huggingface_repo": "JOKER141/MiniMax-H3-Combat-Base-V2",
+        "huggingface_path": "H3_Combat_V2.safetensors",
+        "download_url": "https://huggingface.co/JOKER141/MiniMax-H3-Combat-Base-V2/resolve/main/H3_Combat_V2.safetensors",
+        "precision": "BF16 Rank-16 Combat Motion & Hit-Reaction LoRA (triggers: prfight2, prfin1)",
+        "size_gb": 0.15,
+        "min_vram_gb": 16.0,
+        "always_compatible": true,
+        "recommended_for": "preferred",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "h3_combat_v3_lora",
+        "filename": "loras/H3_COMBAT_V3.safetensors",
+        "huggingface_repo": "JOKER141/MiniMax-H3-Combat-Base-V2",
+        "huggingface_path": "H3_COMBAT_V3.safetensors",
+        "download_url": "https://huggingface.co/JOKER141/MiniMax-H3-Combat-Base-V2/resolve/main/H3_COMBAT_V3.safetensors",
+        "precision": "BF16 Rank-16 Combat V3 Action Booster LoRA (triggers: prfight2, prfin1)",
+        "size_gb": 0.15,
+        "min_vram_gb": 16.0,
+        "always_compatible": true,
+        "recommended_for": "optional_companion",
+        "storage_check_ids": ["minimax-h3"]
+      },
+      {
+        "quant_id": "h3_anime_lora",
+        "filename": "loras/h3_anime_lora.safetensors",
+        "huggingface_repo": "JOKER141/H3-ANIME-LORA",
+        "huggingface_path": "H3_ANIME动漫LORA.safetensors",
+        "download_url": "https://huggingface.co/JOKER141/H3-ANIME-LORA/resolve/main/H3_ANIME%E5%8A%A8%E6%BC%ABLORA.safetensors",
+        "precision": "BF16 Rank-16 2D Anime Motion & Style LoRA (zero trigger words)",
+        "size_gb": 0.15,
+        "min_vram_gb": 16.0,
+        "always_compatible": true,
+        "recommended_for": "preferred",
+        "storage_check_ids": ["minimax-h3"]
+      }
+    ]
+  },
+  {
     "id": "ace-music-v1-flash",
     "name": "ACE Music V1 Flash",
     "modality": "Audio & Music",

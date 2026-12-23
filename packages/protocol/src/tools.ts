@@ -13,7 +13,9 @@ export const RTI_MCP_INSTRUCTIONS = [
   '',
   'STRICT MINIMAX-H3 PROMPT FORMAT (required for pi-H3 1.5 and LightX2V Ref2VA Turbo):',
   '- T2VA / I2VA / FL2VA (pi-H3 1.5): For I2VA start line 1 with `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.` followed by a blank line, then strictly: `integrated_multimodal_description: [Shot 1] ...` (use `(S1)`/`(S2)` and `<d>[Language] Spoken text.</d>`), `overall_soundscape: ...` (or `N/A` if silent), and `non_diegetic_music: N/A` (generate music separately with ACE Music V1 Flash).',
-  '- Ref2VA (LightX2V Ref2VA Turbo): Must use the exact 6-section format: `subject_definitions:` (binding every <Picture N> and <Audio 1>), `summary:`, `retention_analysis:`, `detailed_description:` (referencing <Picture N>, <Audio 1>, and `<d>[Language] Spoken text.</d>`), `overall_soundscape:`, and `non_diegetic_music: N/A`.',
+  '- Ref2VA (LightX2V Ref2VA Turbo): Must use the exact 6-section format: `subject_definitions:` (binding every <Picture N> and <Audio 1..3>), `summary:`, `retention_analysis:`, `detailed_description:` (referencing <Picture N>, <Audio N>, and `<d>[Language] Spoken text.</d>`), `overall_soundscape:`, and `non_diegetic_music: N/A`.',
+  '- Ref2VA ANTI-PAPER-DOLL & SAKUGA DIRECTING RULES (empirically verified): (1) Use tight, equal-head-scale bust portrait refs (match head/eye/shoulder height across characters and state equal stature symmetrically) — never stiff full-body studio A-poses, which cause front-facing stickers and can leak the studio backdrop into cuts; mark environment plates `partially_preserved`. (2) Respect the 32x32px DiT patch limit on tiny props (cards, coins, knives inflate in wide shots) — show them only in tight close-ups or extreme foreground forced perspective. (3) Avoid wide full-body sprint cycles: use tight-cut sakuga (boot/puddle slam -> upper-torso weapon slash -> foreground prop slice -> aerial twist -> equal-eye-level close-up clash) across 4-5 rapid timed cuts per 10-15s take (`[Shot 2] At 00:02.400, the camera cuts to...`) with Motion Type + Amplitude + Speed. (4) Keep each strike/dash beat to 0.3-0.6s (7-14 frames) followed by recoil/hold, and finish action beats BEFORE spoken dialogue begins (overlapping speech + fast strikes drags H3 into slow-mo). (5) Anchor critical openings with an angled 16:9 SenseNova-U1.6 `first_frame_path` (<Picture 1>, `fully_preserved`) alongside bust refs. (6) Use `video_shift: 12.0` / `audio_shift: 3.0` on Ref2VA (even with Turbo v1.1 768p!) and dial Turbo strength to `0.85` for snappy velocity. (7) Use strictly positive-only phrasing — never negated visual terms like "no tail", "no extra people", "no second table", or "no crossfade". (8) Prep voice refs as clean true 32 kHz stereo WAVs (<= 15s); pass up to 3 via `reference_audio_paths`.',
+  '- SWAPPABLE MINIMAX-H3 LORAS (`loras` param on `rti_generate_take`): Check `available_loras` in `rti_list_runners` first. Supported .safetensors LoRAs: `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors` (speed/fidelity, 0.85-1.0), `H3_Combat_V2.safetensors` / `H3_COMBAT_V3.safetensors` (fight velocity & hit reactions, 0.5-0.8, triggers: empty / `prfight2` / `prfight2, prfin1`), and `h3_anime_lora.safetensors` (2D anime motion & style, zero triggers, 0.55 fused). Proven Anime Fight Preset (Arm E — single-pass fused, >2x motion energy over un-boosted Turbo, 17% faster than 2-stage): pass `turbo_8step_v1.1 @ 0.85` + `H3_Combat_V2 @ 0.65` + `h3_anime_lora @ 0.55` across all 8 steps (no `start_step`/`end_step`) with `video_shift: 12.0`, `audio_shift: 3.0`, `sampler: "euler"`, `steps: 8`, `duration_sec: 10.13`. Do NOT drop Turbo during steps 0..5 of an 8-step Ref2VA run (causes impact-flash washouts and loses opening framing). Reserve `start_step`/`end_step` 2-stage schedules for 20-step Base runs. If a desired LoRA is missing or the runner returns `LORA_NOT_INSTALLED`, prompt the user to install it from the RTI Runner UI (LoRAs / Action & Anime Pack) or confirm retrying without it.',
   '- Align durations to the 17k+5 frame grid at 24 fps (~5.17s, 10.13s, 15.08s) and resolutions to multiples of 32 (e.g. 960x544, 1280x704, 1344x768).',
   '- Strictly .safetensors-only; never specify .ckpt/.pt/.bin/.pth/.pickle.'
 ].join('\n');
@@ -84,7 +86,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         prompt: {
           type: 'string',
           description:
-            'Strict MiniMax-H3 structured prompt. For pi-H3 1.5 (FL2VA/I2VA): optional alignment line (`For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.`) + `integrated_multimodal_description: [Shot 1] ...` + `overall_soundscape: ...` + `non_diegetic_music: N/A`. For LightX2V Ref2VA Turbo: 6 sections (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music: N/A`). Put spoken lines inside `<d>[Language] ...</d>` with `(S1)`/`(S2)`.'
+            'Strict MiniMax-H3 structured prompt. For pi-H3 1.5 (FL2VA/I2VA): optional alignment line (`For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.`) + `integrated_multimodal_description: [Shot 1] ...` + `overall_soundscape: ...` + `non_diegetic_music: N/A`. For LightX2V Ref2VA Turbo: 6 sections (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music: N/A`), using equal-head-scale bust refs, explicit stature parity, `partially_preserved` environments, tight-cut sakuga (no wide full-body sprint cycles, tiny props only in close-up/foreground perspective), 4-5 timed cuts (`[Shot 2] At 00:02.400, the camera cuts to...`), optional angled `first_frame_path` opening keyframe, and strictly positive-only phrasing. Put spoken lines inside `<d>[Language] ...</d>` with `(S1)`/`(S2)`.'
         },
         action: { type: 'string', description: 'Generation action (default: "Generate")' },
         runner_id: { type: 'string', description: 'Optional specific runner ID' },
@@ -117,6 +119,40 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: 'string',
           description:
             'Optional <Audio 1> voice-cloning/lip-sync WAV (<= 15s). Requires Ref2VA (`minimax-h3-ref2va-turbo-4step-int8.safetensors` or `8step`, auto-selected if model_id omitted); unsupported on pi-H3 DWD.'
+        },
+        reference_audio_paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional list of up to 3 reference voice WAVs (<Audio 1>, <Audio 2>, <Audio 3>, each true 32 kHz stereo <= 15s). Requires Ref2VA.'
+        },
+        loras: {
+          type: 'array',
+          description:
+            'Optional stackable/step-gated .safetensors LoRA adapters (filename-only, resolved in minimax-h3/loras/). Supported: `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors`, `H3_Combat_V2.safetensors` (triggers: `prfight2`, `prfin1`), `H3_COMBAT_V3.safetensors`, `h3_anime_lora.safetensors` (zero trigger). If missing, runner returns `LORA_NOT_INSTALLED`.',
+          items: {
+            type: 'object',
+            required: ['name'],
+            properties: {
+              name: { type: 'string', description: 'Filename-only .safetensors LoRA name (no path separators).' },
+              strength: { type: 'number', description: 'Adapter strength (-2.0 to 2.0, default 1.0).' },
+              start_step: { type: 'integer', description: 'Optional inclusive start denoising step for 2-stage schedules.' },
+              end_step: { type: 'integer', description: 'Optional exclusive end denoising step for 2-stage schedules.' }
+            }
+          }
+        },
+        video_shift: {
+          type: 'number',
+          description: 'Optional video flow-shift override (1.0-20.0; default 12.0 for Ref2V/Base, 6.0 for FL2VA 768p Turbo).'
+        },
+        audio_shift: {
+          type: 'number',
+          description: 'Optional audio flow-shift override (1.0-10.0; default 3.0).'
+        },
+        sampler: {
+          type: 'string',
+          enum: ['auto', 'euler', 'res_multistep'],
+          description: 'Optional sampler override (`auto` picks `euler` when Turbo/DWD active, `res_multistep` otherwise).'
         },
         reference_audio_tail_path: {
           type: 'string',

@@ -144,6 +144,29 @@ pub async fn bootstrap_session(
         }
     }
 
+    let collect_loras_for_manifest = |m: &model_store::ModelManifest| -> Vec<String> {
+        let mut loras = Vec::new();
+        if m.model_id == "minimax-h3" {
+            for f in &m.safetensor_files {
+                let rel = f
+                    .strip_prefix(&m.directory)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or("")
+                    .replace('\\', "/");
+                let fname = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let lower = fname.to_ascii_lowercase();
+                if rel.starts_with("loras/") || lower.contains("lora") || lower.contains("turbo") || lower.contains("combat") {
+                    if !fname.is_empty() && !loras.iter().any(|x: &String| x == fname) {
+                        loras.push(fname.to_string());
+                    }
+                }
+            }
+            loras.sort();
+        }
+        loras
+    };
+
     let runner_id = match resolved_runner_id {
         Some(id) => id,
         None => {
@@ -153,11 +176,13 @@ pub async fn bootstrap_session(
                 .iter()
                 .map(|m| {
                     let quants: Vec<String> = m.available_quants.iter().map(|q| q.quant_id.clone()).collect();
+                    let available_loras = collect_loras_for_manifest(m);
                     serde_json::json!({
                         "model_id": m.model_id,
                         "state": "installed",
                         "compatibility_state": "compatible",
                         "quants": quants,
+                        "available_loras": available_loras,
                     })
                 })
                 .collect();
@@ -191,11 +216,13 @@ pub async fn bootstrap_session(
             .iter()
             .map(|m| {
                 let quants: Vec<String> = m.available_quants.iter().map(|q| q.quant_id.clone()).collect();
+                let available_loras = collect_loras_for_manifest(m);
                 serde_json::json!({
                     "model_id": m.model_id,
                     "state": "installed",
                     "compatibility_state": "compatible",
                     "quants": quants,
+                    "available_loras": available_loras,
                 })
             })
             .collect();

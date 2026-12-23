@@ -66,7 +66,9 @@ export function resolveDefaultModelId(
       return 'seedvr2-3b-int8-convrot.safetensors';
     default: {
       const hasRefAudio =
-        typeof args?.reference_audio_path === 'string' && args.reference_audio_path.trim().length > 0;
+        (typeof args?.reference_audio_path === 'string' && args.reference_audio_path.trim().length > 0) ||
+        (Array.isArray(args?.reference_audio_paths) &&
+          args.reference_audio_paths.some((v) => typeof v === 'string' && v.trim().length > 0));
       const hasRefImages =
         Array.isArray(args?.reference_image_paths) &&
         args.reference_image_paths.some((v) => typeof v === 'string' && v.trim().length > 0);
@@ -122,6 +124,33 @@ export async function executeCoreMcpTool(
 
       validateSafetensorsModelId(modelId);
       validateSafetensorsPolicy({ ...args, model_id: modelId });
+
+      if (Array.isArray(args.loras)) {
+        for (const entry of args.loras) {
+          if (!entry || typeof entry !== 'object') {
+            throw new Error('Each entry in loras must be an object with a .safetensors name');
+          }
+          const lora = entry as Record<string, unknown>;
+          const loraName = typeof lora.name === 'string' ? lora.name.trim() : '';
+          if (!loraName || loraName.includes('/') || loraName.includes('\\') || loraName.includes('..')) {
+            throw new Error(`Invalid LoRA name '${loraName}': filename-only .safetensors names are required`);
+          }
+          validateSafetensorsModelId(loraName);
+          if (lora.strength !== undefined) {
+            const st = Number(lora.strength);
+            if (!Number.isFinite(st) || st < -2.0 || st > 2.0) {
+              throw new Error(`Invalid strength for LoRA '${loraName}': must be between -2.0 and 2.0`);
+            }
+          }
+          if (lora.start_step !== undefined && lora.end_step !== undefined) {
+            const s = Number(lora.start_step);
+            const e = Number(lora.end_step);
+            if (!Number.isInteger(s) || !Number.isInteger(e) || s < 0 || e <= s) {
+              throw new Error(`Invalid step range for LoRA '${loraName}': end_step must be > start_step >= 0`);
+            }
+          }
+        }
+      }
 
       let sourceAssetId = typeof args.source_asset_id === 'string' ? args.source_asset_id.trim() : '';
       if (!sourceAssetId && typeof args.source_take_id === 'string' && args.source_take_id.trim()) {

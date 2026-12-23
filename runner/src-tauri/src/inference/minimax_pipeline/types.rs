@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use candle_core::{DType, Device, Result as CandleResult, Tensor};
 use super::media::extract_frame_rgb;
-use crate::inference::minimax_dit::MiniMaxKeyframeCond;
+use crate::inference::minimax_dit::{LoraSpec, MiniMaxKeyframeCond};
 use crate::inference::minimax_vae::MiniMaxH3VideoVAE;
 use crate::inference::safetensors_loader::SafeTensorsFile;
 use crate::inference::ProgressUpdate;
@@ -19,6 +19,15 @@ pub(crate) const MAX_REF_IMAGES: usize = 9;
 pub(crate) const MAX_REF_AUDIOS: usize = 3;
 /// Maximum reference audio duration in seconds supported by MiniMax H3 (`<= 15.0s`).
 pub(crate) const MAX_REF_AUDIO_SECS: f64 = 15.0;
+
+/// Explicit sampling method override for MiniMax H3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MiniMaxSampler {
+    #[default]
+    Auto,
+    Euler,
+    ResMultistep,
+}
 
 /// Unified configuration options for MiniMax H3 generation.
 #[derive(Clone, Default)]
@@ -37,14 +46,17 @@ pub struct MiniMaxChainedOptions<'a> {
     /// When present, overlays the base FL2VA DiT, samples with the `pi-Flow` Euler ODE schedule (`steps = 2` or `4`),
     /// and decodes pixels directly from the final step via `SolH3DWDHead` (skipping the 36-layer Video VAE).
     pub dwd_adapter_path: Option<&'a Path>,
-    /// Optional path to a LightX2V MiniMax-H3 Turbo LoRA adapter (e.g.
-    /// `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors` or
-    /// `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors`).
-    /// When present (without `dwd_adapter_path`), merges the LoRA onto the Ref2VA/FL2VA DiT,
-    /// samples with `lightx2v_turbo_sigmas` + `euler_flow_step` (CFG = 1.0), and decodes through
-    /// the full 36-layer Video VAE + 32 kHz BigVGAN Audio VAE (preserving `<Audio 1>` voice cloning
-    /// and multi-image `<Picture>` reference consistency).
+    /// Optional single path to a LightX2V MiniMax-H3 Turbo LoRA adapter (legacy convenience field).
+    /// Superseded when `loras` is provided and non-empty.
     pub lora_adapter_path: Option<&'a Path>,
+    /// Optional list of one or more stackable / step-gated `.safetensors` LoRA adapters.
+    pub loras: Option<&'a [LoraSpec]>,
+    /// Optional explicit video-stream flow shift override (defaults to `12.0` for Ref2V / Base, `6.0` for FL2VA 768p Turbo).
+    pub video_shift: Option<f64>,
+    /// Optional explicit audio-stream flow shift override (defaults to `3.0`).
+    pub audio_shift: Option<f64>,
+    /// Optional explicit sampler override (`Auto` uses `Euler` for Turbo/DWD, `ResMultistep` for pure Base/Combat).
+    pub sampler: Option<MiniMaxSampler>,
     pub seed: Option<u64>,
     pub continuation: bool,
     pub enable_scene_cuts: bool,
@@ -592,15 +604,18 @@ pub fn piflow_sigmas(
 }
 
 /// Returns `(shift_video, shift_audio)` recommended by LightX2V `Minimax-H3-Turbo`:
-/// - `768p` checkpoints (`v1.0`/`v1.1` 768p): `(6.0, 3.0)`
-/// - `544p` checkpoints (`v0.1` / non-768p): `(12.0, 3.0)`
+/// - Ref2V Turbo checkpoints (`ref2v`): `(12.0, 3.0)` per `ModelTC/Minimax-H3-Turbo` Ref2V release
+/// - FL2VA 768p Turbo checkpoints: `(6.0, 3.0)`
+/// - Other / 544p checkpoints: `(12.0, 3.0)`
 pub fn lightx2v_turbo_shifts(adapter_path: Option<&Path>) -> (f64, f64) {
-    let is_768p = adapter_path
+    let fname = adapter_path
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
-        .map(|s| s.to_ascii_lowercase().contains("768p"))
-        .unwrap_or(false);
-    if is_768p {
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if fname.contains("ref2v") {
+        (12.0, 3.0)
+    } else if fname.contains("768p") {
         (6.0, 3.0)
     } else {
         (12.0, 3.0)
@@ -891,10 +906,14 @@ mod tests {
     fn test_lightx2v_turbo_shifts_and_sigmas() {
         assert_eq!(
             lightx2v_turbo_shifts(Some(Path::new("minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"))),
-            (6.0, 3.0)
+            (12.0, 3.0)
         );
         assert_eq!(
             lightx2v_turbo_shifts(Some(Path::new("minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors"))),
+            (12.0, 3.0)
+        );
+        assert_eq!(
+            lightx2v_turbo_shifts(Some(Path::new("minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors"))),
             (6.0, 3.0)
         );
         assert_eq!(

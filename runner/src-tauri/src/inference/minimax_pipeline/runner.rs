@@ -6,7 +6,7 @@ use candle_core::{DType, Device, Result as CandleResult, Tensor};
 use sha2::{Digest, Sha256};
 
 use crate::inference::minimax_audio_vae::{BigVGANAudioDecoder, BigVGANAudioEncoder};
-use crate::inference::minimax_dit::{detect_hardware_opt_profile, time_shift_sigma, MiniMaxDiT, MiniMaxKeyframeCond, MiniMaxPackedConditioning, MiniMaxRefCond};
+use crate::inference::minimax_dit::{detect_hardware_opt_profile, time_shift_sigma, LoraSpec, MiniMaxDiT, MiniMaxKeyframeCond, MiniMaxPackedConditioning, MiniMaxRefCond};
 use crate::inference::minimax_dwd::MiniMaxH3DWD;
 use crate::inference::minimax_qwen::encode_minimax_qwen3vl_with_refs_progress;
 use crate::inference::minimax_vae::MiniMaxH3VideoVAE;
@@ -15,9 +15,18 @@ use crate::inference::ProgressUpdate;
 use super::media::{decode_audio_32k_stereo, encode_mp4_from_rgb_and_audio, extract_frame_rgb, probe_media_dimensions};
 use super::types::*;
 
+#[derive(Clone, PartialEq, Eq)]
+struct LoraCacheKey {
+    path: PathBuf,
+    strength_bits: u64,
+    start_step: Option<usize>,
+    end_step: Option<usize>,
+}
+
 struct CachedDiT {
     dit_path: PathBuf,
-    adapter_path: Option<PathBuf>,
+    overlay_path: Option<PathBuf>,
+    loras_key: Vec<LoraCacheKey>,
     dtype: DType,
     cuda_device_id: usize,
     device: Device,
@@ -330,20 +339,53 @@ pub fn generate_minimax_h3_video_with_options(
 
     let dwd_adapter_path = opts.dwd_adapter_path;
     let lora_adapter_path = opts.lora_adapter_path;
-    if dwd_adapter_path.is_some() && lora_adapter_path.is_some() {
+    let effective_loras: Vec<LoraSpec> = if let Some(list) = opts.loras.filter(|s| !s.is_empty()) {
+        list.to_vec()
+    } else if let Some(ap) = lora_adapter_path {
+        vec![LoraSpec::full(ap.to_path_buf(), 1.0)]
+    } else {
+        Vec::new()
+    };
+    if dwd_adapter_path.is_some() && !effective_loras.is_empty() {
         return Err(candle_core::Error::Msg(
-            "Cannot specify both dwd_adapter_path (pi-H3 DWD) and lora_adapter_path (LightX2V Turbo) simultaneously.".into(),
+            "Cannot specify both dwd_adapter_path (pi-H3 DWD) and LoRA adapters simultaneously.".into(),
         ));
     }
     let use_dwd = dwd_adapter_path.is_some();
-    let use_lora_turbo = lora_adapter_path.is_some();
-    let active_adapter_path = dwd_adapter_path.or(lora_adapter_path);
+    let has_turbo_lora = effective_loras.iter().any(|l| {
+        let name = l.path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+        name.contains("turbo")
+    });
+    let use_lora_turbo = has_turbo_lora;
+    let primary_turbo_path = effective_loras
+        .iter()
+        .find(|l| {
+            l.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase().contains("turbo"))
+                .unwrap_or(false)
+        })
+        .map(|l| l.path.as_path());
+    let active_adapter_path = dwd_adapter_path.or(primary_turbo_path);
+    let active_sampler = match opts.sampler.unwrap_or(MiniMaxSampler::Auto) {
+        MiniMaxSampler::Auto => {
+            if use_dwd || use_lora_turbo {
+                MiniMaxSampler::Euler
+            } else {
+                MiniMaxSampler::ResMultistep
+            }
+        }
+        explicit => explicit,
+    };
 
-    let (shift_v, shift_a) = if use_lora_turbo {
-        lightx2v_turbo_shifts(lora_adapter_path)
+    let (default_shift_v, default_shift_a) = if use_lora_turbo {
+        lightx2v_turbo_shifts(primary_turbo_path)
     } else {
         (12.0f64, 3.0f64)
     };
+    let shift_v = opts.video_shift.unwrap_or(default_shift_v).clamp(1.0, 20.0);
+    let shift_a = opts.audio_shift.unwrap_or(default_shift_a).clamp(1.0, 10.0);
     let sigmas_v = match custom_sigmas {
         Some(ref s) if s.len() >= 2 => s.clone(),
         _ if use_dwd => {
@@ -471,7 +513,7 @@ pub fn generate_minimax_h3_video_with_options(
             "pi-H3 DWD adapter targets the MiniMax-H3 FL2VA/T2VA base checkpoint and does not support Ref2VA reference images or reference audio. Use minimax-h3-ref2va-int8.safetensors for Ref2VA.".into(),
         ));
     }
-    let lora_adapter_lower = lora_adapter_path
+    let lora_adapter_lower = primary_turbo_path
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .map(|s| s.to_ascii_lowercase())
@@ -862,18 +904,28 @@ pub fn generate_minimax_h3_video_with_options(
     });
 
     let (video_latents_cpu, audio_latents_cpu, dwd_features_cpu) = {
-        let adapter_key = active_adapter_path.map(|p| p.to_path_buf());
+        let overlay_key = dwd_adapter_path.map(|p| p.to_path_buf());
+        let loras_key: Vec<LoraCacheKey> = effective_loras
+            .iter()
+            .map(|l| LoraCacheKey {
+                path: l.path.clone(),
+                strength_bits: l.strength.to_bits(),
+                start_step: l.start_step,
+                end_step: l.end_step,
+            })
+            .collect();
         let cached_hit = if let Ok(mut guard) = resident_cache().lock() {
             let matches = guard.dit.as_ref().map(|c| {
                 c.dit_path == dit_path
-                    && c.adapter_path == adapter_key
+                    && c.overlay_path == overlay_key
+                    && c.loras_key == loras_key
                     && c.dtype == dtype
                     && c.cuda_device_id == cuda_device_id
             }).unwrap_or(false);
             if matches {
                 guard.dit.take()
             } else {
-                // Evict mismatched DiT before loading a different checkpoint/adapter
+                // Evict mismatched DiT before loading a different checkpoint/adapter/LoRA stack
                 guard.dit = None;
                 None
             }
@@ -892,7 +944,13 @@ pub fn generate_minimax_h3_video_with_options(
             }
             _ => {
                 let d = Device::new_cuda(cuda_device_id)?;
-                let m = MiniMaxDiT::load_with_adapter(&dit_path, active_adapter_path, &d, dtype)?;
+                let m = MiniMaxDiT::load_with_adapters(
+                    &dit_path,
+                    dwd_adapter_path,
+                    &effective_loras,
+                    &d,
+                    dtype,
+                )?;
                 (d, m)
             }
         };
@@ -1011,7 +1069,7 @@ pub fn generate_minimax_h3_video_with_options(
                 let block_cb_opt = on_progress.map(|_| &block_cb as &dyn Fn(usize, usize));
 
                 if use_dwd {
-                    let step_out = dit.forward_step_packed_dwd_with_audio_sigma_progress(
+                    let step_out = dit.forward_step_packed_dwd_with_audio_sigma_step_progress(
                         &v_in,
                         &a_in,
                         sigma_v,
@@ -1019,6 +1077,7 @@ pub fn generate_minimax_h3_video_with_options(
                         refined_text,
                         &packed_cond,
                         is_last_step,
+                        step_idx,
                         &dev2,
                         block_cb_opt,
                     )?;
@@ -1039,7 +1098,7 @@ pub fn generate_minimax_h3_video_with_options(
                         ));
                     }
                 } else {
-                    let step_out = dit.forward_step_packed_dwd_with_audio_sigma_progress(
+                    let step_out = dit.forward_step_packed_dwd_with_audio_sigma_step_progress(
                         &v_in,
                         &a_in,
                         sigma_v,
@@ -1047,6 +1106,7 @@ pub fn generate_minimax_h3_video_with_options(
                         refined_text,
                         &packed_cond,
                         false,
+                        step_idx,
                         &dev2,
                         block_cb_opt,
                     )?;
@@ -1058,8 +1118,7 @@ pub fn generate_minimax_h3_video_with_options(
                     let v_pred_f32 = v_pred.to_dtype(DType::F32)?;
                     let a_pred_f32 = a_pred.to_dtype(DType::F32)?;
 
-                    if use_lora_turbo {
-                        // LightX2V MiniMax-H3 Turbo uses Euler flow-matching ODE (CFG = 1.0)
+                    if matches!(active_sampler, MiniMaxSampler::Euler) {
                         video_x = euler_flow_step(&video_x, &v_pred_f32, sigma_v, sigma_v_next)?;
                         audio_x = euler_flow_step(&audio_x, &a_pred_f32, sigma_a, sigma_a_next)?;
                     } else {
@@ -1245,7 +1304,7 @@ pub fn generate_minimax_h3_video_with_options(
                     };
                     let block_cb_opt = on_progress.map(|_| &block_cb as &dyn Fn(usize, usize));
 
-                    let step_out = dit.forward_step_packed_dwd_with_audio_sigma_progress(
+                    let step_out = dit.forward_step_packed_dwd_with_audio_sigma_step_progress(
                         &v_win_in,
                         &a_win_in,
                         sigma_v,
@@ -1253,6 +1312,7 @@ pub fn generate_minimax_h3_video_with_options(
                         refined_text,
                         &win_cond,
                         is_last_step && use_dwd,
+                        step_idx,
                         &dev2,
                         block_cb_opt,
                     )?;
@@ -1365,7 +1425,7 @@ pub fn generate_minimax_h3_video_with_options(
                             .to_dtype(dtype)?;
                         captured_dwd = Some((hid_cpu, t_emb));
                     }
-                } else if use_lora_turbo {
+                } else if matches!(active_sampler, MiniMaxSampler::Euler) {
                     video_x = euler_flow_step(&video_x, &v_pred_global, sigma_v, sigma_v_next)?;
                     audio_x = euler_flow_step(&audio_x, &a_pred_global, sigma_a, sigma_a_next)?;
                 } else {
@@ -1411,7 +1471,8 @@ pub fn generate_minimax_h3_video_with_options(
             if let Ok(mut guard) = resident_cache().lock() {
                 guard.dit = Some(CachedDiT {
                     dit_path: dit_path.clone(),
-                    adapter_path: adapter_key,
+                    overlay_path: overlay_key,
+                    loras_key,
                     dtype,
                     cuda_device_id,
                     device: dev2,

@@ -452,6 +452,8 @@ impl MiniMaxH3Pipeline {
             .reference_audio
             .as_deref()
             .and_then(|s| crate::inference::resolve_authorized_media_path(s, output_dir).ok());
+        let resolved_ref_audios =
+            crate::inference::resolve_authorized_media_list(&req.reference_audio_paths, output_dir);
         let resolved_ref_audio_tail = req
             .reference_audio_tail
             .as_deref()
@@ -559,6 +561,90 @@ impl MiniMaxH3Pipeline {
             None
         };
 
+        let known_lora_download_hint = |fname: &str| -> &'static str {
+            let lower = fname.to_ascii_lowercase();
+            if lower.contains("combat_v3") || lower.contains("combat-v3") {
+                "https://huggingface.co/JOKER141/MiniMax-H3-Combat-Base-V2 (H3_COMBAT_V3.safetensors)"
+            } else if lower.contains("combat_v2") || lower.contains("combat-v2") || lower.contains("combat") {
+                "https://huggingface.co/JOKER141/MiniMax-H3-Combat-Base-V2 (H3_Combat_V2.safetensors)"
+            } else if lower.contains("anime") {
+                "https://huggingface.co/JOKER141/H3-ANIME-LORA (H3_ANIME动漫LORA.safetensors -> save as h3_anime_lora.safetensors)"
+            } else if lower.contains("ref2v_turbo") || lower.contains("turbo") {
+                "https://huggingface.co/lightx2v/Minimax-h3-Turbo"
+            } else {
+                "the RTI Runner UI (LoRAs / Action & Anime Pack)"
+            }
+        };
+
+        let mut resolved_loras: Vec<crate::inference::minimax_dit::LoraSpec> = Vec::new();
+        if !req.loras.is_empty() {
+            for item in &req.loras {
+                let raw_name = item.name.trim();
+                if raw_name.is_empty()
+                    || raw_name.contains('/')
+                    || raw_name.contains('\\')
+                    || raw_name.contains("..")
+                {
+                    return Err(InferenceError::Config(format!(
+                        "Invalid LoRA filename '{}': filename-only .safetensors names are required (no path separators).",
+                        raw_name
+                    )));
+                }
+                crate::model_store::ModelStore::validate_safetensors_extension(std::path::Path::new(raw_name))?;
+                let loras_dir = m_dir.join("loras");
+                let mut candidates = vec![loras_dir.join(raw_name), m_dir.join(raw_name)];
+                let lower = raw_name.to_ascii_lowercase();
+                if lower == "h3_anime_lora.safetensors" {
+                    candidates.push(loras_dir.join("H3_ANIME动漫LORA.safetensors"));
+                    candidates.push(m_dir.join("H3_ANIME动漫LORA.safetensors"));
+                } else if raw_name == "H3_ANIME动漫LORA.safetensors" {
+                    candidates.push(loras_dir.join("h3_anime_lora.safetensors"));
+                    candidates.push(m_dir.join("h3_anime_lora.safetensors"));
+                }
+                let found = candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+                    InferenceError::Config(format!(
+                        "LORA_NOT_INSTALLED: Requested LoRA '{}' is not installed on this runner (expected in {:?}). Prompt the user to install '{}' from the RTI Runner UI (LoRAs / Action & Anime Pack) or download it from {}, or retry without this LoRA.",
+                        raw_name,
+                        loras_dir,
+                        raw_name,
+                        known_lora_download_hint(raw_name)
+                    ))
+                })?;
+                crate::model_store::ModelStore::validate_safetensors_extension(&found)?;
+                let strength = (item.strength as f64).clamp(-2.0, 2.0);
+                if let (Some(s), Some(e)) = (item.start_step, item.end_step) {
+                    if e <= s {
+                        return Err(InferenceError::Config(format!(
+                            "Invalid step range for LoRA '{}': end_step ({}) must be > start_step ({}).",
+                            raw_name, e, s
+                        )));
+                    }
+                }
+                resolved_loras.push(crate::inference::minimax_dit::LoraSpec {
+                    path: found,
+                    strength,
+                    start_step: item.start_step,
+                    end_step: item.end_step,
+                });
+            }
+        } else if let Some(ref lp) = lora_adapter_path {
+            resolved_loras.push(crate::inference::minimax_dit::LoraSpec::full(lp.clone(), 1.0));
+        }
+
+        let explicit_sampler = match req.sampler.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("euler") => Some(crate::inference::minimax_pipeline::MiniMaxSampler::Euler),
+            Some("res_multistep") | Some("resmultistep") => {
+                Some(crate::inference::minimax_pipeline::MiniMaxSampler::ResMultistep)
+            }
+            Some("auto") | None | Some("") => Some(crate::inference::minimax_pipeline::MiniMaxSampler::Auto),
+            Some(other) => {
+                return Err(InferenceError::Config(format!(
+                    "Unsupported sampler '{}'. Expected 'auto', 'euler', or 'res_multistep'.",
+                    other
+                )));
+            }
+        };
+
         let engine_steps = if use_pi_4step_dwd {
             req.steps.unwrap_or(4).clamp(1, 4)
         } else if use_pi_dwd {
@@ -601,13 +687,25 @@ impl MiniMaxH3Pipeline {
                 custom_sigmas: None,
                 on_progress: cb_ref,
                 reference_audio_path: resolved_ref_audio.as_deref(),
-                reference_audio_paths: None,
+                reference_audio_paths: if resolved_ref_audios.is_empty() {
+                    None
+                } else {
+                    Some(&resolved_ref_audios)
+                },
                 reference_audio_tail_path: resolved_ref_audio_tail.as_deref(),
                 reference_image_paths: Some(&resolved_ref_images),
                 first_frame_path: resolved_first_frame.as_deref(),
                 last_frame_path: resolved_last_frame.as_deref(),
                 dwd_adapter_path: dwd_adapter_path.as_deref(),
                 lora_adapter_path: lora_adapter_path.as_deref(),
+                loras: if resolved_loras.is_empty() {
+                    None
+                } else {
+                    Some(&resolved_loras)
+                },
+                video_shift: req.video_shift,
+                audio_shift: req.audio_shift,
+                sampler: explicit_sampler,
                 seed: req.seed,
                 continuation: req.continuation,
                 enable_scene_cuts: req.enable_scene_cuts.unwrap_or(false),

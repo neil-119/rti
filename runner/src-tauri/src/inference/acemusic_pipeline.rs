@@ -339,6 +339,7 @@ mod tests {
             window_prompts: vec![],
             window_overlap_sec: None,
             progress_callback: None,
+            ..Default::default()
         });
         assert!(matches!(pipe.execute(&wrong), Err(InferenceError::InputMismatch { .. })));
     }

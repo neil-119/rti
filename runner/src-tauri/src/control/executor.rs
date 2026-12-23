@@ -329,6 +329,28 @@ async fn execute_generation_job(
         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
     let window_overlap_sec = job.payload.get("window_overlap_sec").and_then(|v| v.as_f64());
+    let mut reference_audio_paths: Vec<String> = Vec::new();
+    if let Some(arr) = job.payload.get("reference_audio_paths").and_then(|v| v.as_array()) {
+        for item in arr.iter().take(3) {
+            if let Some(s) = item.as_str() {
+                if let Some(resolved) = resolve_enclave_asset(plane, &enclave_dir, s).await {
+                    reference_audio_paths.push(resolved);
+                }
+            }
+        }
+    }
+    let loras: Vec<crate::inference::LoraRequestItem> = job
+        .payload
+        .get("loras")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let video_shift = job.payload.get("video_shift").and_then(|v| v.as_f64());
+    let audio_shift = job.payload.get("audio_shift").and_then(|v| v.as_f64());
+    let sampler = job
+        .payload
+        .get("sampler")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
 
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<crate::inference::ProgressUpdate>(64);
     let last_reported_pct = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
@@ -384,6 +406,11 @@ async fn execute_generation_job(
         hierakv_shallow_blocks,
         window_prompts,
         window_overlap_sec,
+        reference_audio_paths,
+        loras,
+        video_shift,
+        audio_shift,
+        sampler,
         progress_callback: Some(progress_callback),
     };
 

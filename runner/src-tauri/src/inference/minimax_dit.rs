@@ -3,7 +3,7 @@
 //!
 //! Licensed under the Apache License, Version 2.0.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use candle_core::{DType, Device, Result as CandleResult, Tensor};
@@ -525,44 +525,92 @@ fn silu(x: &Tensor) -> CandleResult<Tensor> {
     Ok(out)
 }
 
-/// Resolves a LoRA layer prefix in an adapter SafeTensors archive, checking both the bare
-/// `blocks.{i}...` layout (Lakonik `pi-H3`) and the ComfyUI `diffusion_model.blocks.{i}...`
-/// layout (LightX2V `MiniMax-H3 Turbo`).
-pub(crate) fn resolve_lora_prefix(asf: &SafeTensorsFile, layer_prefix: &str) -> Option<String> {
-    let bare_a = format!("{}.lora_A.weight", layer_prefix);
-    let bare_b = format!("{}.lora_B.weight", layer_prefix);
-    if asf.contains(&bare_a) && asf.contains(&bare_b) {
-        return Some(layer_prefix.to_string());
+/// Specification for a single `.safetensors` LoRA adapter with optional step-range gating.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoraSpec {
+    pub path: PathBuf,
+    pub strength: f64,
+    pub start_step: Option<usize>,
+    pub end_step: Option<usize>,
+}
+
+impl LoraSpec {
+    pub fn full(path: PathBuf, strength: f64) -> Self {
+        Self {
+            path,
+            strength,
+            start_step: None,
+            end_step: None,
+        }
     }
+
+    pub fn is_step_gated(&self) -> bool {
+        self.start_step.is_some() || self.end_step.is_some()
+    }
+}
+
+/// Resolved `(lora_A/down key, lora_B/up key, optional alpha key)` inside a SafeTensors archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoraKeys {
+    pub a_key: String,
+    pub b_key: String,
+    pub alpha_key: Option<String>,
+}
+
+/// Resolves a LoRA layer's tensor keys in an adapter SafeTensors archive, supporting:
+/// - bare `blocks.{i}...` and ComfyUI `diffusion_model.blocks.{i}...` prefixes
+/// - `lora_A.weight`/`lora_B.weight` AND `lora_down.weight`/`lora_up.weight` layouts
+pub(crate) fn resolve_lora_keys(asf: &SafeTensorsFile, layer_prefix: &str) -> Option<LoraKeys> {
     let dm_prefix = format!("diffusion_model.{}", layer_prefix);
-    let dm_a = format!("{}.lora_A.weight", dm_prefix);
-    let dm_b = format!("{}.lora_B.weight", dm_prefix);
-    if asf.contains(&dm_a) && asf.contains(&dm_b) {
-        return Some(dm_prefix);
+    let prefixes = [layer_prefix, dm_prefix.as_str()];
+    let suffixes = [
+        ("lora_A.weight", "lora_B.weight"),
+        ("lora_down.weight", "lora_up.weight"),
+    ];
+    for p in prefixes {
+        for (sa, sb) in suffixes {
+            let a_key = format!("{}.{}", p, sa);
+            let b_key = format!("{}.{}", p, sb);
+            if asf.contains(&a_key) && asf.contains(&b_key) {
+                let alpha_cand = format!("{}.alpha", p);
+                let alpha_key = if asf.contains(&alpha_cand) {
+                    Some(alpha_cand)
+                } else {
+                    None
+                };
+                return Some(LoraKeys {
+                    a_key,
+                    b_key,
+                    alpha_key,
+                });
+            }
+        }
     }
     None
 }
 
-/// Computes `base_w + (alpha / rank) * (B @ A)` in FP32 and casts back to `dtype`.
-/// Used for dense (non-ConvRot) linear weights such as `token_refiner.blocks.{0,1}.*`.
-pub(crate) fn merge_dense_lora(
-    base_w: Tensor,
-    asf: &SafeTensorsFile,
-    lora_prefix: &str,
-    device: &Device,
-    dtype: DType,
-) -> CandleResult<Tensor> {
-    let a_key = format!("{}.lora_A.weight", lora_prefix);
-    let b_key = format!("{}.lora_B.weight", lora_prefix);
-    let alpha_key = format!("{}.alpha", lora_prefix);
+/// Resolves a LoRA layer prefix in an adapter SafeTensors archive, checking both the bare
+/// `blocks.{i}...` layout (Lakonik `pi-H3`) and the ComfyUI `diffusion_model.blocks.{i}...`
+/// layout (LightX2V `MiniMax-H3 Turbo`, `H3_Combat_V2`, `H3-ANIME-LORA`).
+#[allow(dead_code)]
+pub(crate) fn resolve_lora_prefix(asf: &SafeTensorsFile, layer_prefix: &str) -> Option<String> {
+    resolve_lora_keys(asf, layer_prefix).map(|k| {
+        k.a_key
+            .strip_suffix(".lora_A.weight")
+            .or_else(|| k.a_key.strip_suffix(".lora_down.weight"))
+            .unwrap_or(&k.a_key)
+            .to_string()
+    })
+}
 
-    let a_f32 = asf.load_tensor(&a_key, device, DType::F32)?;
-    let rank = a_f32.dim(0)?;
-    if rank == 0 {
-        return Err(candle_core::Error::Msg(format!("LoRA '{}' has rank 0", lora_prefix)));
-    }
-    let lora_scale = if asf.contains(&alpha_key) {
-        let alpha_t = asf.load_tensor(&alpha_key, &Device::Cpu, DType::F32)?;
+fn compute_lora_effective_scale(
+    asf: &SafeTensorsFile,
+    keys: &LoraKeys,
+    rank: usize,
+    strength: f64,
+) -> CandleResult<f64> {
+    let base_scale = if let Some(ref alpha_key) = keys.alpha_key {
+        let alpha_t = asf.load_tensor(alpha_key, &Device::Cpu, DType::F32)?;
         let alpha_val = alpha_t
             .flatten_all()?
             .to_vec1::<f32>()?
@@ -571,15 +619,57 @@ pub(crate) fn merge_dense_lora(
             .unwrap_or(rank as f32) as f64;
         alpha_val / (rank as f64)
     } else {
+        // ComfyUI `LoRAAdapter.calculate_weight`: absent `.alpha` defaults to scale = 1.0
         1.0
     };
-    let b_f32 = asf.load_tensor(&b_key, device, DType::F32)?;
-    let mut delta = b_f32.matmul(&a_f32)?;
-    if (lora_scale - 1.0).abs() >= 1e-7 {
-        delta = (delta * lora_scale)?;
+    Ok(base_scale * strength)
+}
+
+/// Computes `base_w + (strength * alpha / rank) * (B @ A)` in FP32 and casts back to `dtype`.
+/// Used for dense (non-ConvRot) linear weights such as `token_refiner.blocks.{0,1}.*`.
+#[allow(dead_code)]
+pub(crate) fn merge_dense_lora(
+    base_w: Tensor,
+    asf: &SafeTensorsFile,
+    lora_prefix: &str,
+    device: &Device,
+    dtype: DType,
+) -> CandleResult<Tensor> {
+    let keys = resolve_lora_keys(asf, lora_prefix).ok_or_else(|| {
+        candle_core::Error::Msg(format!("LoRA keys not found for '{}'", lora_prefix))
+    })?;
+    merge_dense_loras(base_w, &[(asf, &keys, 1.0)], device, dtype)
+}
+
+/// Merges one or more LoRAs onto a dense weight matrix in FP32 and casts back to `dtype`.
+pub(crate) fn merge_dense_loras(
+    base_w: Tensor,
+    adapters: &[(&SafeTensorsFile, &LoraKeys, f64)],
+    device: &Device,
+    dtype: DType,
+) -> CandleResult<Tensor> {
+    if adapters.is_empty() {
+        return Ok(base_w);
     }
-    let merged = (base_w.to_dtype(DType::F32)? + delta)?;
-    merged.to_dtype(dtype)
+    let mut acc = base_w.to_dtype(DType::F32)?;
+    for &(asf, keys, strength) in adapters {
+        if strength.abs() < 1e-8 {
+            continue;
+        }
+        let a_f32 = asf.load_tensor(&keys.a_key, device, DType::F32)?;
+        let rank = a_f32.dim(0)?;
+        if rank == 0 {
+            return Err(candle_core::Error::Msg(format!("LoRA '{}' has rank 0", keys.a_key)));
+        }
+        let lora_scale = compute_lora_effective_scale(asf, keys, rank, strength)?;
+        let b_f32 = asf.load_tensor(&keys.b_key, device, DType::F32)?;
+        let mut delta = b_f32.matmul(&a_f32)?;
+        if (lora_scale - 1.0).abs() >= 1e-7 {
+            delta = (delta * lora_scale)?;
+        }
+        acc = (acc + delta)?;
+    }
+    acc.to_dtype(dtype)
 }
 
 /// TokenRefiner block weights
@@ -684,17 +774,57 @@ pub fn detect_hardware_opt_profile(device: &Device) -> HardwareOptProfile {
     )
 }
 
-/// Low-rank LoRA branch attached to an INT8 ConvRot linear layer.
-/// `a_rot_t` (`[in, rank]`) is pre-rotated once at load time by the orthogonal Hadamard matrix `H_256`
-/// so that evaluating on the rotated activation `x_rot = x @ H_256` computes
-/// `(x @ H_256) @ (A @ H_256)^T @ B^T = x @ A^T @ B^T` with zero extra runtime rotations.
+/// Low-rank LoRA branch attached to an `Int8Linear` layer.
+/// Supports both pre-rotated INT8 ConvRot basis (`a_t` rotated by `H_256`) and unrotated fused BF16
+/// basis, as well as optional inclusive/exclusive denoising step gating (`[start_step, end_step)`).
 pub struct LoraBranch {
     pub a_rot_t: Tensor,
     pub b_t: Tensor,
     pub scale: f64,
+    pub start_step: Option<usize>,
+    pub end_step: Option<usize>,
 }
 
 impl LoraBranch {
+    pub fn is_active(&self, step_idx: usize) -> bool {
+        self.start_step.map_or(true, |s| step_idx >= s)
+            && self.end_step.map_or(true, |e| step_idx < e)
+    }
+
+    pub(crate) fn load_with_options(
+        sf: &SafeTensorsFile,
+        keys: &LoraKeys,
+        strength: f64,
+        start_step: Option<usize>,
+        end_step: Option<usize>,
+        rotate_with_h256: Option<&Tensor>,
+        device: &Device,
+        dtype: DType,
+    ) -> CandleResult<Self> {
+        let a_f32 = sf.load_tensor(&keys.a_key, device, DType::F32)?;
+        let rank = a_f32.dim(0)?;
+        if rank == 0 {
+            return Err(candle_core::Error::Msg(format!("LoRA '{}' has rank 0", keys.a_key)));
+        }
+        let scale = compute_lora_effective_scale(sf, keys, rank, strength)?;
+        let a_basis = if let Some(h_256_f32) = rotate_with_h256 {
+            rotate_activation(&a_f32, h_256_f32, 256)?
+        } else {
+            a_f32
+        };
+        let a_rot_t = a_basis.to_dtype(dtype)?.t()?.contiguous()?;
+        let b_t = sf.load_tensor(&keys.b_key, device, dtype)?.t()?.contiguous()?;
+
+        Ok(Self {
+            a_rot_t,
+            b_t,
+            scale,
+            start_step,
+            end_step,
+        })
+    }
+
+    #[allow(dead_code)]
     pub fn load_convrot(
         sf: &SafeTensorsFile,
         prefix: &str,
@@ -702,36 +832,14 @@ impl LoraBranch {
         device: &Device,
         dtype: DType,
     ) -> CandleResult<Self> {
-        let a_key = format!("{}.lora_A.weight", prefix);
-        let b_key = format!("{}.lora_B.weight", prefix);
-        let alpha_key = format!("{}.alpha", prefix);
-
-        let a_f32 = sf.load_tensor(&a_key, device, DType::F32)?;
-        let rank = a_f32.dim(0)?;
-        if rank == 0 {
-            return Err(candle_core::Error::Msg(format!("LoRA '{}' has rank 0", prefix)));
-        }
-        let scale = if sf.contains(&alpha_key) {
-            let alpha_t = sf.load_tensor(&alpha_key, &Device::Cpu, DType::F32)?;
-            let alpha_val = alpha_t.flatten_all()?.to_vec1::<f32>()?
-                .first()
-                .copied()
-                .unwrap_or(rank as f32) as f64;
-            alpha_val / (rank as f64)
-        } else {
-            // ComfyUI `LoRAAdapter.calculate_weight`: absent `.alpha` defaults to scale = 1.0
-            1.0
-        };
-
-        let a_rot_f32 = rotate_activation(&a_f32, h_256_f32, 256)?;
-        let a_rot_t = a_rot_f32.to_dtype(dtype)?.t()?.contiguous()?;
-        let b_t = sf.load_tensor(&b_key, device, dtype)?.t()?.contiguous()?;
-
-        Ok(Self { a_rot_t, b_t, scale })
+        let keys = resolve_lora_keys(sf, prefix).ok_or_else(|| {
+            candle_core::Error::Msg(format!("LoRA keys not found for '{}'", prefix))
+        })?;
+        Self::load_with_options(sf, &keys, 1.0, None, None, Some(h_256_f32), device, dtype)
     }
 
-    pub fn forward(&self, x_rot: &Tensor) -> CandleResult<Tensor> {
-        let dtype = x_rot.dtype();
+    pub fn forward(&self, x_in: &Tensor) -> CandleResult<Tensor> {
+        let dtype = x_in.dtype();
         let a_t = if self.a_rot_t.dtype() == dtype {
             self.a_rot_t.clone()
         } else {
@@ -742,7 +850,7 @@ impl LoraBranch {
         } else {
             self.b_t.to_dtype(dtype)?
         };
-        let delta = x_rot.matmul(&a_t)?.matmul(&b_t)?;
+        let delta = x_in.matmul(&a_t)?.matmul(&b_t)?;
         if (self.scale - 1.0).abs() < 1e-7 {
             Ok(delta)
         } else {
@@ -756,13 +864,14 @@ impl LoraBranch {
 /// LoRA-folded, pre-transposed BF16 matrix (`w_fused_t: [in, out]`) on >=64 GB unified-memory systems
 /// (such as the 128 GB NVIDIA GB10 on DGX Spark) to eliminate Hadamard rotations, FP32 scale casts,
 /// and runtime LoRA GEMMs on every single denoising step.
+/// Step-gated LoRAs (`start_step`/`end_step`) remain in `loras` and activate dynamically per step.
 pub struct Int8Linear {
     pub w_u8: Option<Tensor>,
     pub w_signed_bf16: Option<Tensor>,
-    /// Pre-unrotated, scale-baked, LoRA-folded, pre-transposed contiguous `[in, out]` weight.
+    /// Pre-unrotated, scale-baked, static-LoRA-folded, pre-transposed contiguous `[in, out]` weight.
     pub w_fused_t: Option<Tensor>,
     pub scale_row: Tensor,
-    pub lora: Option<LoraBranch>,
+    pub loras: Vec<LoraBranch>,
 }
 
 impl Int8Linear {
@@ -770,15 +879,16 @@ impl Int8Linear {
         self.w_fused_t.is_some()
     }
 
+    #[allow(dead_code)]
     fn load(sf: &SafeTensorsFile, w_key: &str, s_key: &str, device: &Device) -> CandleResult<Self> {
-        Self::load_with_lora(sf, w_key, s_key, None, device)
+        Self::load_with_loras(sf, w_key, s_key, Vec::new(), device)
     }
 
-    fn load_with_lora(
+    fn load_with_loras(
         sf: &SafeTensorsFile,
         w_key: &str,
         s_key: &str,
-        lora: Option<LoraBranch>,
+        loras: Vec<LoraBranch>,
         device: &Device,
     ) -> CandleResult<Self> {
         let w_u8 = sf.load_raw_u8(w_key, device)?;
@@ -789,21 +899,20 @@ impl Int8Linear {
             w_signed_bf16: None,
             w_fused_t: None,
             scale_row,
-            lora,
+            loras,
         })
     }
 
-    /// Algebraically fuses `((W_int8 * scale) @ H_256) + lora_scale * (B @ A)` in FP32 once at load time
-    /// and stores the result pre-transposed & contiguous as `[in, out]` in `dtype` (e.g. BF16).
-    /// Because `H_256` is orthogonal and symmetric (`H_256 = H_256^T`, `H_256^2 = I`):
-    ///   `((x @ H_256) @ (W_int8 * scale)^T) + ((x @ H_256) @ (A @ H_256)^T @ B^T)`
-    /// `= x @ ((W_int8 * scale) @ H_256 + lora_scale * (B @ A))^T`.
+    /// Algebraically fuses `((W_int8 * scale) @ H_256) + sum(strength_k * (alpha_k/rank_k) * (B_k @ A_k))`
+    /// in FP32 once at load time and stores the result pre-transposed & contiguous as `[in, out]` in `dtype`.
+    /// Any step-gated `runtime_loras` are kept unrotated in `self.loras` and added dynamically on active steps.
     #[allow(clippy::too_many_arguments)]
-    fn load_fused_unrotated(
+    fn load_fused_unrotated_multi(
         sf: &SafeTensorsFile,
         w_key: &str,
         s_key: &str,
-        lora_src: Option<(&SafeTensorsFile, &str)>,
+        static_loras: &[(&SafeTensorsFile, &LoraKeys, f64)],
+        runtime_loras: Vec<LoraBranch>,
         h_256_f32: &Tensor,
         device: &Device,
         dtype: DType,
@@ -824,28 +933,17 @@ impl Int8Linear {
         let mut w_unrot = rotate_activation(&w_scaled, h_256_f32, 256)?;
         drop(w_scaled);
 
-        if let Some((asf, prefix)) = lora_src {
-            let a_key = format!("{}.lora_A.weight", prefix);
-            let b_key = format!("{}.lora_B.weight", prefix);
-            let alpha_key = format!("{}.alpha", prefix);
-            let a_f32 = asf.load_tensor(&a_key, device, DType::F32)?;
+        for &(asf, keys, strength) in static_loras {
+            if strength.abs() < 1e-8 {
+                continue;
+            }
+            let a_f32 = asf.load_tensor(&keys.a_key, device, DType::F32)?;
             let rank = a_f32.dim(0)?;
             if rank == 0 {
-                return Err(candle_core::Error::Msg(format!("LoRA '{}' has rank 0", prefix)));
+                return Err(candle_core::Error::Msg(format!("LoRA '{}' has rank 0", keys.a_key)));
             }
-            let lora_scale = if asf.contains(&alpha_key) {
-                let alpha_t = asf.load_tensor(&alpha_key, &Device::Cpu, DType::F32)?;
-                let alpha_val = alpha_t
-                    .flatten_all()?
-                    .to_vec1::<f32>()?
-                    .first()
-                    .copied()
-                    .unwrap_or(rank as f32) as f64;
-                alpha_val / (rank as f64)
-            } else {
-                1.0
-            };
-            let b_f32 = asf.load_tensor(&b_key, device, DType::F32)?;
+            let lora_scale = compute_lora_effective_scale(asf, keys, rank, strength)?;
+            let b_f32 = asf.load_tensor(&keys.b_key, device, DType::F32)?;
             let mut delta = b_f32.matmul(&a_f32)?;
             drop(b_f32);
             drop(a_f32);
@@ -863,47 +961,53 @@ impl Int8Linear {
             w_signed_bf16: None,
             w_fused_t: Some(w_fused_t),
             scale_row,
-            lora: None,
+            loras: runtime_loras,
         })
     }
 
-    /// Computes `x @ W_eff^T` for 2D `x: [N, in]`.
-    /// When `w_fused_t` is present, executes a single contiguous Tensor Core GEMM with zero casts/rotations.
+    /// Computes `x @ W_eff^T` for 2D `x: [N, in]`, applying any runtime LoRA branches active at `step_idx`.
+    #[allow(dead_code)]
     pub fn forward(&self, x: &Tensor) -> CandleResult<Tensor> {
+        self.forward_at_step(x, 0)
+    }
+
+    pub fn forward_at_step(&self, x: &Tensor, step_idx: usize) -> CandleResult<Tensor> {
         let dtype = x.dtype();
-        if let Some(ref w_t) = self.w_fused_t {
-            return if w_t.dtype() == dtype {
-                x.matmul(w_t)
+        let mut base_out = if let Some(ref w_t) = self.w_fused_t {
+            if w_t.dtype() == dtype {
+                x.matmul(w_t)?
             } else {
                 let w_cast = w_t.to_dtype(dtype)?;
-                x.matmul(&w_cast)
-            };
-        }
-        let out = if let Some(ref w_signed) = self.w_signed_bf16 {
-            if w_signed.dtype() == dtype {
-                x.matmul(&w_signed.t()?)?
-            } else {
-                let w_cast = w_signed.to_dtype(dtype)?;
-                x.matmul(&w_cast.t()?)?
+                x.matmul(&w_cast)?
             }
-        } else if let Some(ref w_u8) = self.w_u8 {
-            let w = w_u8.to_dtype(dtype)?;
-            let is_neg = w_u8.ge(128u8)?;
-            let w_signed = is_neg.where_cond(&w.affine(1.0, -256.0)?, &w)?;
-            drop(w);
-            let res = x.matmul(&w_signed.t()?)?;
-            drop(w_signed);
-            res
         } else {
-            return Err(candle_core::Error::Msg("Int8Linear missing weights".into()));
+            let out = if let Some(ref w_signed) = self.w_signed_bf16 {
+                if w_signed.dtype() == dtype {
+                    x.matmul(&w_signed.t()?)?
+                } else {
+                    let w_cast = w_signed.to_dtype(dtype)?;
+                    x.matmul(&w_cast.t()?)?
+                }
+            } else if let Some(ref w_u8) = self.w_u8 {
+                let w = w_u8.to_dtype(dtype)?;
+                let is_neg = w_u8.ge(128u8)?;
+                let w_signed = is_neg.where_cond(&w.affine(1.0, -256.0)?, &w)?;
+                drop(w);
+                let res = x.matmul(&w_signed.t()?)?;
+                drop(w_signed);
+                res
+            } else {
+                return Err(candle_core::Error::Msg("Int8Linear missing weights".into()));
+            };
+            out.to_dtype(DType::F32)?.broadcast_mul(&self.scale_row)?.to_dtype(dtype)?
         };
-        let base_out = out.to_dtype(DType::F32)?.broadcast_mul(&self.scale_row)?.to_dtype(dtype)?;
-        if let Some(ref lora) = self.lora {
-            let delta = lora.forward(x)?;
-            base_out + delta
-        } else {
-            Ok(base_out)
+        for branch in &self.loras {
+            if branch.is_active(step_idx) {
+                let delta = branch.forward(x)?;
+                base_out = (base_out + delta)?;
+            }
         }
+        Ok(base_out)
     }
 }
 
@@ -969,32 +1073,60 @@ impl MiniMaxDiT {
         Self::load_with_adapter(path, None, device, dtype)
     }
 
-    /// Loads base MiniMax DiT weights with an optional Lakonik `pi-H3` INT8 ConvRot + LoRA adapter overlay
-    /// (e.g. `pi_h3_2step_dwd_adapter_int8_convrot.safetensors`).
+    /// Loads base MiniMax DiT weights with an optional single adapter overlay (DWD or LoRA).
     pub fn load_with_adapter(
         path: &Path,
         adapter_path: Option<&Path>,
         device: &Device,
         dtype: DType,
     ) -> CandleResult<Self> {
+        match adapter_path {
+            Some(ap) => {
+                let spec = [LoraSpec::full(ap.to_path_buf(), 1.0)];
+                Self::load_with_adapters(path, Some(ap), &spec, device, dtype)
+            }
+            None => Self::load_with_adapters(path, None, &[], device, dtype),
+        }
+    }
+
+    /// Loads base MiniMax DiT weights with an optional full-replacement overlay (e.g. Lakonik `pi-H3`
+    /// DWD adapter) and zero or more stackable/step-gated `.safetensors` LoRAs.
+    pub fn load_with_adapters(
+        path: &Path,
+        overlay_path: Option<&Path>,
+        loras: &[LoraSpec],
+        device: &Device,
+        dtype: DType,
+    ) -> CandleResult<Self> {
         let t0 = Instant::now();
-        if let Some(ap) = adapter_path {
+        println!(
+            "[RTI Pure Rust DiT] Loading MiniMax DiT base {:?} (overlay={:?}, loras={}) onto {:?}...",
+            path,
+            overlay_path.and_then(|p| p.file_name()),
+            loras.len(),
+            device
+        );
+        for (idx, l) in loras.iter().enumerate() {
             println!(
-                "[RTI Pure Rust DiT] Loading MiniMax DiT base {:?} + adapter {:?} onto {:?}...",
-                path, ap, device
-            );
-        } else {
-            println!(
-                "[RTI Pure Rust DiT] Loading MiniMax DiT SafeTensors weights from {:?} onto {:?}...",
-                path, device
+                "  [LoRA #{}] {:?} strength={:.2} steps=[{:?}..{:?})",
+                idx + 1,
+                l.path.file_name().unwrap_or_default(),
+                l.strength,
+                l.start_step,
+                l.end_step
             );
         }
 
         let sf = SafeTensorsFile::open(path)?;
-        let adapter_sf = match adapter_path {
+        let adapter_sf = match overlay_path {
             Some(ap) => Some(SafeTensorsFile::open(ap)?),
             None => None,
         };
+        let mut opened_loras: Vec<(SafeTensorsFile, &LoraSpec)> = Vec::with_capacity(loras.len());
+        for spec in loras {
+            // Avoid opening the exact same overlay archive twice if it is only used for full replacements
+            opened_loras.push((SafeTensorsFile::open(&spec.path)?, spec));
+        }
         let load_overlay = |name: &str, dt: DType| -> CandleResult<Tensor> {
             if let Some(ref asf) = adapter_sf {
                 if asf.contains(name) {
@@ -1033,14 +1165,23 @@ impl MiniMaxDiT {
         for b in 0..2 {
             let p = format!("token_refiner.blocks.{}.", b);
             let mut maybe_merge_tr = |sub: &str, w: Tensor| -> CandleResult<Tensor> {
-                if let Some(ref asf) = adapter_sf {
-                    let layer_prefix = format!("{}{}", p, sub);
-                    if let Some(lora_prefix) = resolve_lora_prefix(asf, &layer_prefix) {
-                        lora_layers_loaded += 1;
-                        return merge_dense_lora(w, asf, &lora_prefix, device, dtype);
+                let layer_prefix = format!("{}{}", p, sub);
+                let mut active: Vec<(&SafeTensorsFile, LoraKeys, f64)> = Vec::new();
+                for (lsf, spec) in &opened_loras {
+                    // For token refiner (runs once before sampling), include full-run and step-0-active LoRAs.
+                    if spec.start_step.map_or(true, |s| s == 0) {
+                        if let Some(keys) = resolve_lora_keys(lsf, &layer_prefix) {
+                            lora_layers_loaded += 1;
+                            active.push((lsf, keys, spec.strength));
+                        }
                     }
                 }
-                Ok(w)
+                if active.is_empty() {
+                    return Ok(w);
+                }
+                let refs: Vec<(&SafeTensorsFile, &LoraKeys, f64)> =
+                    active.iter().map(|(sf_ref, k, st)| (*sf_ref, k, *st)).collect();
+                merge_dense_loras(w, &refs, device, dtype)
             };
             let qkv_raw = load_overlay(&format!("{}attn.qkv_proj.weight", p), dtype)?;
             let out_raw = load_overlay(&format!("{}attn.out_proj.weight", p), dtype)?;
@@ -1081,37 +1222,61 @@ impl MiniMaxDiT {
                 let layer_prefix = format!("{}{}", p, name);
                 let w_key = format!("{}.weight", layer_prefix);
                 let s_key = format!("{}.weight_scale", layer_prefix);
-                if let Some(ref asf) = adapter_sf {
+                let (base_sf, is_replaced) = if let Some(ref asf) = adapter_sf {
                     if asf.contains(&w_key) && asf.contains(&s_key) {
                         full_replaced_layers += 1;
-                        return if opt_profile.fuse_bf16_unrotated_weights {
-                            Int8Linear::load_fused_unrotated(asf, &w_key, &s_key, None, &h_256_f32, device, dtype)
-                        } else {
-                            Int8Linear::load(asf, &w_key, &s_key, device)
-                        };
+                        (asf, true)
+                    } else {
+                        (&sf, false)
                     }
-                    if let Some(lora_prefix) = resolve_lora_prefix(asf, &layer_prefix) {
-                        lora_layers_loaded += 1;
-                        return if opt_profile.fuse_bf16_unrotated_weights {
-                            Int8Linear::load_fused_unrotated(
-                                &sf,
-                                &w_key,
-                                &s_key,
-                                Some((asf, &lora_prefix)),
-                                &h_256_f32,
-                                device,
-                                dtype,
-                            )
-                        } else {
-                            let lora = LoraBranch::load_convrot(asf, &lora_prefix, &h_256_f32, device, dtype)?;
-                            Int8Linear::load_with_lora(&sf, &w_key, &s_key, Some(lora), device)
-                        };
+                } else {
+                    (&sf, false)
+                };
+
+                let mut static_loras: Vec<(&SafeTensorsFile, LoraKeys, f64)> = Vec::new();
+                let mut runtime_loras: Vec<LoraBranch> = Vec::new();
+                if !is_replaced {
+                    for (lsf, spec) in &opened_loras {
+                        if let Some(keys) = resolve_lora_keys(lsf, &layer_prefix) {
+                            lora_layers_loaded += 1;
+                            if opt_profile.fuse_bf16_unrotated_weights && !spec.is_step_gated() {
+                                static_loras.push((lsf, keys, spec.strength));
+                            } else {
+                                let rot = if opt_profile.fuse_bf16_unrotated_weights {
+                                    None
+                                } else {
+                                    Some(&h_256_f32)
+                                };
+                                runtime_loras.push(LoraBranch::load_with_options(
+                                    lsf,
+                                    &keys,
+                                    spec.strength,
+                                    spec.start_step,
+                                    spec.end_step,
+                                    rot,
+                                    device,
+                                    dtype,
+                                )?);
+                            }
+                        }
                     }
                 }
+
                 if opt_profile.fuse_bf16_unrotated_weights {
-                    Int8Linear::load_fused_unrotated(&sf, &w_key, &s_key, None, &h_256_f32, device, dtype)
+                    let static_refs: Vec<(&SafeTensorsFile, &LoraKeys, f64)> =
+                        static_loras.iter().map(|(s, k, st)| (*s, k, *st)).collect();
+                    Int8Linear::load_fused_unrotated_multi(
+                        base_sf,
+                        &w_key,
+                        &s_key,
+                        &static_refs,
+                        runtime_loras,
+                        &h_256_f32,
+                        device,
+                        dtype,
+                    )
                 } else {
-                    Int8Linear::load(&sf, &w_key, &s_key, device)
+                    Int8Linear::load_with_loras(base_sf, &w_key, &s_key, runtime_loras, device)
                 }
             };
 
@@ -1298,6 +1463,7 @@ impl MiniMaxDiT {
         dtype: DType,
         capture_dwd: bool,
         hierakv_drop_range: Option<(usize, usize, usize)>,
+        step_idx: usize,
         on_block: Option<&dyn Fn(usize, usize)>,
     ) -> CandleResult<DiTStepOutput> {
         let mut total_seq = h.dim(0)?;
@@ -1357,10 +1523,10 @@ impl MiniMaxDiT {
             let h_mod = Tensor::cat(&h_mod_vec.iter().collect::<Vec<_>>(), 0)?;
 
             let qkv = if block.qkv.is_unrotated_fused() {
-                block.qkv.forward(&h_mod)?
+                block.qkv.forward_at_step(&h_mod, step_idx)?
             } else {
                 let qkv_rot = rotate_activation(&h_mod, &self.h_256, 256)?;
-                block.qkv.forward(&qkv_rot)?
+                block.qkv.forward_at_step(&qkv_rot, step_idx)?
             };
             let q_raw = qkv.narrow(1, 0, heads * head_dim)?;
             let k_raw = qkv.narrow(1, heads * head_dim, heads * head_dim)?;
@@ -1383,10 +1549,10 @@ impl MiniMaxDiT {
             )?;
 
             let attn_proj = if block.out.is_unrotated_fused() {
-                block.out.forward(&attn_flat)?
+                block.out.forward_at_step(&attn_flat, step_idx)?
             } else {
                 let attn_rot = rotate_activation(&attn_flat, &self.h_256, 256)?;
-                block.out.forward(&attn_rot)?
+                block.out.forward_at_step(&attn_rot, step_idx)?
             };
 
             let mut h_attn_vec = Vec::with_capacity(active_mod_segments.len());
@@ -1409,10 +1575,10 @@ impl MiniMaxDiT {
             let h_mlp_mod = Tensor::cat(&h_mlp_vec.iter().collect::<Vec<_>>(), 0)?;
 
             let fc1_out = if block.fc1.is_unrotated_fused() {
-                block.fc1.forward(&h_mlp_mod)?
+                block.fc1.forward_at_step(&h_mlp_mod, step_idx)?
             } else {
                 let fc1_rot = rotate_activation(&h_mlp_mod, &self.h_256, 256)?;
-                block.fc1.forward(&fc1_rot)?
+                block.fc1.forward_at_step(&fc1_rot, step_idx)?
             };
             let inner_dim = fc1_out.dim(1)? / 2;
             let gate = fc1_out.narrow(1, 0, inner_dim)?;
@@ -1420,10 +1586,10 @@ impl MiniMaxDiT {
             let mlp_act = (silu(&gate)? * up)?;
 
             let mlp_out = if block.fc2.is_unrotated_fused() {
-                block.fc2.forward(&mlp_act)?
+                block.fc2.forward_at_step(&mlp_act, step_idx)?
             } else {
                 let fc2_rot = rotate_activation(&mlp_act, &self.h_256, 256)?;
-                block.fc2.forward(&fc2_rot)?
+                block.fc2.forward_at_step(&fc2_rot, step_idx)?
             };
 
             let mut h_final_vec = Vec::with_capacity(active_mod_segments.len());
@@ -1625,6 +1791,7 @@ impl MiniMaxDiT {
             dtype,
             capture_dwd,
             None,
+            0,
             on_block,
         )
     }
@@ -1707,8 +1874,8 @@ impl MiniMaxDiT {
         )
     }
 
-    /// Executes one packed flow-matching forward step with an explicit audio-stream sigma override,
-    /// optional DWD capture, and per-block progress callback.
+    /// Executes one packed flow-matching forward step with explicit audio sigma override,
+    /// step index (for step-gated LoRAs), optional DWD capture, and per-block progress callback.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_step_packed_dwd_with_audio_sigma_progress(
         &self,
@@ -1719,6 +1886,34 @@ impl MiniMaxDiT {
         refined_text: &Tensor,
         cond: &MiniMaxPackedConditioning,
         capture_dwd: bool,
+        device: &Device,
+        on_block: Option<&dyn Fn(usize, usize)>,
+    ) -> CandleResult<DiTStepOutput> {
+        self.forward_step_packed_dwd_with_audio_sigma_step_progress(
+            video_latents,
+            audio_latents,
+            sigma_val,
+            audio_sigma_override,
+            refined_text,
+            cond,
+            capture_dwd,
+            0,
+            device,
+            on_block,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_packed_dwd_with_audio_sigma_step_progress(
+        &self,
+        video_latents: &Tensor,
+        audio_latents: &Tensor,
+        sigma_val: f64,
+        audio_sigma_override: Option<f64>,
+        refined_text: &Tensor,
+        cond: &MiniMaxPackedConditioning,
+        capture_dwd: bool,
+        step_idx: usize,
         device: &Device,
         on_block: Option<&dyn Fn(usize, usize)>,
     ) -> CandleResult<DiTStepOutput> {
@@ -2068,6 +2263,7 @@ impl MiniMaxDiT {
             dtype,
             capture_dwd,
             hierakv_drop_range,
+            step_idx,
             on_block,
         )
     }
@@ -2104,6 +2300,8 @@ mod tests {
             a_rot_t: a_rot.t()?.contiguous()?,
             b_t: lora_b.t()?.contiguous()?,
             scale: 1.0,
+            start_step: None,
+            end_step: None,
         };
         let actual = branch.forward(&x_rot)?;
 
@@ -2131,11 +2329,13 @@ mod tests {
             w_signed_bf16: None,
             w_fused_t: None,
             scale_row,
-            lora: Some(LoraBranch {
+            loras: vec![LoraBranch {
                 a_rot_t,
                 b_t,
                 scale: 1.0,
-            }),
+                start_step: None,
+                end_step: None,
+            }],
         };
 
         let x = Tensor::ones((1, 256), DType::F32, &dev)?;
@@ -2177,11 +2377,13 @@ mod tests {
             w_signed_bf16: None,
             w_fused_t: None,
             scale_row: scale_row.clone(),
-            lora: Some(LoraBranch {
+            loras: vec![LoraBranch {
                 a_rot_t: a_rot.t()?.contiguous()?,
                 b_t: lora_b.t()?.contiguous()?,
                 scale: lora_scale,
-            }),
+                start_step: None,
+                end_step: None,
+            }],
         };
         let x_rot = rotate_activation(&x, &h_256, 256)?;
         let expected = ref_lin.forward(&x_rot)?;
@@ -2198,7 +2400,7 @@ mod tests {
             w_signed_bf16: None,
             w_fused_t: Some(w_fused_t),
             scale_row,
-            lora: None,
+            loras: Vec::new(),
         };
         assert!(fused_lin.is_unrotated_fused());
         let actual = fused_lin.forward(&x)?;
@@ -2362,5 +2564,79 @@ mod tests {
             "expected ~0.333333, got {}",
             fallback_a
         );
+    }
+
+    #[test]
+    fn stacked_and_step_gated_loras_match_exact_math() -> CandleResult<()> {
+        let dev = Device::Cpu;
+        let base_t = Tensor::zeros((2, 3), DType::F32, &dev)?;
+        let a1 = Tensor::ones((2, 1), DType::F32, &dev)?;
+        let b1 = Tensor::ones((1, 3), DType::F32, &dev)?;
+        let a2 = Tensor::from_vec(vec![2.0f32, -1.0], (2, 1), &dev)?;
+        let b2 = Tensor::from_vec(vec![1.0f32, 0.5, -1.0], (1, 3), &dev)?;
+
+        let lin = Int8Linear {
+            w_u8: None,
+            w_signed_bf16: None,
+            w_fused_t: Some(base_t),
+            scale_row: Tensor::ones((1, 3), DType::F32, &dev)?,
+            loras: vec![
+                LoraBranch {
+                    a_rot_t: a1,
+                    b_t: b1,
+                    scale: 0.7,
+                    start_step: Some(0),
+                    end_step: Some(5),
+                },
+                LoraBranch {
+                    a_rot_t: a2,
+                    b_t: b2,
+                    scale: 0.5,
+                    start_step: Some(5),
+                    end_step: Some(8),
+                },
+            ],
+        };
+        let x = Tensor::from_vec(vec![1.0f32, 2.0], (1, 2), &dev)?;
+        // Step 2: only branch 1 active -> (1+2)*0.7 = 2.1 across all 3 outputs
+        let y2 = lin.forward_at_step(&x, 2)?.flatten_all()?.to_vec1::<f32>()?;
+        for v in y2 {
+            assert!((v - 2.1).abs() < 1e-5, "step 2 expected 2.1, got {}", v);
+        }
+        // Step 6: only branch 2 active -> (1*2 + 2*(-1)) = 0.0
+        let y6 = lin.forward_at_step(&x, 6)?.flatten_all()?.to_vec1::<f32>()?;
+        for v in y6 {
+            assert!(v.abs() < 1e-5, "step 6 expected 0.0, got {}", v);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_lora_keys_supports_down_up_and_strength() -> CandleResult<()> {
+        let dev = Device::Cpu;
+        let path = std::env::temp_dir().join(format!("test_downup_lora_{}.safetensors", std::process::id()));
+        let base_w = Tensor::zeros((2, 3), DType::F32, &dev)?;
+        let a_t = Tensor::ones((2, 3), DType::F32, &dev)?;
+        let b_t = Tensor::ones((2, 2), DType::F32, &dev)?;
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert("diffusion_model.blocks.0.mlp.fc1.lora_down.weight".to_string(), a_t);
+        tensors.insert("diffusion_model.blocks.0.mlp.fc1.lora_up.weight".to_string(), b_t);
+        safetensors::tensor::serialize_to_file(
+            tensors.iter().map(|(k, v)| (k.as_str(), v)),
+            None,
+            &path,
+        ).map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+
+        let sf = SafeTensorsFile::open(&path)?;
+        let keys = resolve_lora_keys(&sf, "blocks.0.mlp.fc1").expect("should resolve lora_down/up");
+        assert!(keys.alpha_key.is_none());
+        let merged = merge_dense_loras(base_w, &[(&sf, &keys, -0.5)], &dev, DType::F32)?;
+        let vals = merged.flatten_all()?.to_vec1::<f32>()?;
+        let _ = std::fs::remove_file(&path);
+        // (B @ A) = all 2.0; absent alpha -> 1.0 * (-0.5) = -1.0
+        for v in vals {
+            assert!((v + 1.0).abs() < 1e-5, "expected -1.0, got {}", v);
+        }
+        Ok(())
     }
 }

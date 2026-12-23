@@ -207,3 +207,61 @@ test('readJsonObject enforces maxBytes and rejects non-object JSON', async () =>
     const resOk = await readJsonObject(emptyAllowed, 128, { allowEmpty: true });
     assert.deepEqual(resOk, { ok: true, data: {} });
 });
+test('rti_generate_take validates swappable loras and rejects traversal or legacy formats', async () => {
+    const { executeCoreMcpTool } = await import('./mcp.js');
+    const queued = [];
+    const store = {
+        async listRunners() { return []; },
+        async getRunner() { return null; },
+        async registerRunner(input) {
+            return {
+                id: 'r1',
+                tenant_id: input.tenant_id,
+                name: input.name,
+                status: 'online',
+                capabilities: input.capabilities,
+                inventory: input.inventory,
+                auto_unload_models: false
+            };
+        },
+        async updateRunner() { return null; },
+        async heartbeatRunner() { return null; },
+        async ackRunnerInbox() { return { jobs_acked: 0, messages_acked: 0 }; },
+        async recordRunnerMessage(input) {
+            return { id: 'm-1', client_message_id: input.client_message_id, created: true };
+        },
+        async listRunnerReceipts() { return []; },
+        async createTakeAndJob(take, job) { queued.push({ take, job }); },
+        async getTake() { return null; },
+        async listTakes() { return []; },
+        async cancelJobOrTake() { return false; },
+        async upsertProfile(p) { return p; },
+        async getProfile() { return null; },
+        async listProfiles() { return []; }
+    };
+    const auth = { uid: 'u1', tenantId: 't1', isTestAuth: true };
+    await assert.rejects(() => executeCoreMcpTool(store, auth, 'http://localhost:8081', 'rti_generate_take', {
+        prompt: 'test',
+        loras: [{ name: '../evil.safetensors', strength: 0.5 }]
+    }), /filename-only/i);
+    await assert.rejects(() => executeCoreMcpTool(store, auth, 'http://localhost:8081', 'rti_generate_take', {
+        prompt: 'test',
+        loras: [{ name: 'bad_lora.ckpt', strength: 0.5 }]
+    }), /safetensors/i);
+    await assert.rejects(() => executeCoreMcpTool(store, auth, 'http://localhost:8081', 'rti_generate_take', {
+        prompt: 'test',
+        loras: [{ name: 'H3_Combat_V2.safetensors', strength: 0.7, start_step: 5, end_step: 3 }]
+    }), /step range/i);
+    await executeCoreMcpTool(store, auth, 'http://localhost:8081', 'rti_generate_take', {
+        prompt: 'prfight2 test action beat',
+        reference_audio_paths: ['jinwoo.wav', 'hisoka.wav'],
+        video_shift: 12.0,
+        audio_shift: 3.0,
+        loras: [
+            { name: 'H3_Combat_V2.safetensors', strength: 0.7, start_step: 0, end_step: 5 },
+            { name: 'h3_anime_lora.safetensors', strength: 0.6 }
+        ]
+    });
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].take.model_id, 'minimax-h3-ref2va-turbo-4step-int8.safetensors');
+});

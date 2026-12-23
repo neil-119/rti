@@ -96,8 +96,49 @@ export const SAFETENSORS_MODEL_CATALOG: SafetensorsCatalogModel[] = [
       'native-speech-audio'
     ],
     description:
-      'Higher-fidelity 8-step LightX2V Ref2VA Turbo (v1.1 768p LoRA) for crisp lip-synced <Audio 1> voice cloning and multi-image (<Picture 1..9>) reference consistency.',
-    recommended_defaults: { duration_sec: 5, aspect_ratio: '16:9', steps: 8 }
+      'Higher-fidelity 8-step LightX2V Ref2VA Turbo (v1.1 768p LoRA, video_shift=12.0 / audio_shift=3.0) for crisp lip-synced <Audio 1..3> voice cloning, multi-image (<Picture 1..9>) consistency, and stackable Combat/Anime LoRAs.',
+    recommended_defaults: { duration_sec: 10, aspect_ratio: '16:9', steps: 8, video_shift: 12.0, audio_shift: 3.0 }
+  },
+  {
+    model_id: 'minimax-h3-lora-combat-v2.safetensors',
+    id: 'minimax-h3-lora-combat-v2.safetensors',
+    family: 'JOKER141 MiniMax-H3 Combat Base V2 LoRA (Action & Hit Reactions)',
+    modality: 'video+audio',
+    weights_format: 'safetensors',
+    quantization: 'BF16 Rank-16 MiniMax-H3 LoRA (155 MB, saved in minimax-h3/loras/)',
+    recommended: true,
+    files: ['loras/H3_Combat_V2.safetensors'],
+    capabilities: ['lora-adapter', 'combat-motion', 'hit-reactions', 'stunt-finishers'],
+    description:
+      'Swappable combat velocity & hit-reaction LoRA for MiniMax-H3 Ref2VA (strength 0.5-0.8). Triggers: empty for natural motion, `prfight2` for intense fights, `prfight2, prfin1` for heavy finishers. Pair with 0.3-0.6s action beats and finish strikes before spoken dialogue.',
+    recommended_defaults: { name: 'H3_Combat_V2.safetensors', strength: 0.65 }
+  },
+  {
+    model_id: 'minimax-h3-lora-combat-v3.safetensors',
+    id: 'minimax-h3-lora-combat-v3.safetensors',
+    family: 'JOKER141 MiniMax-H3 Combat V3 LoRA (Latest Combat Booster)',
+    modality: 'video+audio',
+    weights_format: 'safetensors',
+    quantization: 'BF16 Rank-16 MiniMax-H3 LoRA (155 MB, saved in minimax-h3/loras/)',
+    files: ['loras/H3_COMBAT_V3.safetensors'],
+    capabilities: ['lora-adapter', 'combat-motion', 'hit-reactions', 'stunt-finishers'],
+    description:
+      'Updated Combat V3 action booster LoRA from JOKER141/MiniMax-H3-Combat-Base-V2 (strength 0.5-0.8; triggers: `prfight2`, `prfin1`).',
+    recommended_defaults: { name: 'H3_COMBAT_V3.safetensors', strength: 0.65 }
+  },
+  {
+    model_id: 'minimax-h3-lora-anime.safetensors',
+    id: 'minimax-h3-lora-anime.safetensors',
+    family: 'JOKER141 H3-ANIME-LORA (2D Anime Motion & Style)',
+    modality: 'video+audio',
+    weights_format: 'safetensors',
+    quantization: 'BF16 Rank-16 MiniMax-H3 LoRA (155 MB, saved in minimax-h3/loras/)',
+    recommended: true,
+    files: ['loras/h3_anime_lora.safetensors'],
+    capabilities: ['lora-adapter', 'anime-style', '2d-sakuga-motion'],
+    description:
+      'Zero-trigger 2D anime motion & rendering LoRA (JOKER141/H3-ANIME-LORA). Eliminates stiff CG looks in fast anime fights while preserving reference character art. Recommended strength: 0.6-0.7 on Pass 1 (high-noise motion), 0.3 on Pass 2 (low-noise polish).',
+    recommended_defaults: { name: 'h3_anime_lora.safetensors', strength: 0.6 }
   },
   {
     model_id: 'minimax-h3-pi-2step-dwd-int8.safetensors',
