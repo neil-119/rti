@@ -34,9 +34,9 @@ headless runners (`rti-runner`) for media generation and editing.
    - **Ref2VA anti-paper-doll & sakuga directing checklist (empirically verified):**
      - Pass **tight, equal-head-scale bust portrait refs** (match head/eye/shoulder pixel proportion across characters; state equal stature symmetrically e.g. `"two tall fighters of identical height"`). Never use stiff full-body A-pose studio cutouts (which sticker-paste front-facing poses and can leak the plain studio backdrop into a cut). Mark environment plates `partially_preserved` in `retention_analysis:`.
      - Respect the **`32×32` px DiT patch limit on tiny props** (playing cards, coins, knives inflate into poster-sized objects in wide/medium shots even at `1280×704` / `1344×768` or with "foreground forced perspective"): describe flying small projectiles as **razor-thin glowing energy streaks / darts**, and show actual cards/props **only** in extreme close-ups of a character's fingers.
-     - Use **tight-cut sakuga grammar** (never hold wide full-body side-profile sprint cycles): boot/puddle slam → tight upper-torso weapon slash → energy-dart deflection → cause-and-effect close-up grip/pull → equal-eye-level close-up clash.
-     - **Character-design lock (skip SenseNova `first_frame_path` on close-ups & dialogue):** SenseNova-U1.6 is a separate image model whose face/line-weight drifts per seed; pinning it as `first_frame_path` overrides the canonical bust ref on `[Shot 1]` and causes visible character-design jumps when MiniMax-H3 cuts to `[Shot 2]` or another clip. Omit `first_frame_path` on character close-ups/dialogue and render pure Ref2VA directly from canonical bust refs (`fully_preserved`) + environment (`partially_preserved`). Reserve `first_frame_path` for `rti_extract_continuation` frames from MiniMax-H3 itself or rare wide blocking shots (generated at `1280×704`/`1344×768`, `fast_lora: "none"`, `cfg_scale: 4.0`, strictly visually QA'd).
-     - **Generate transitory bridge clips instead of manual wipes/fades:** Never use manual FFmpeg wipes or `fadeblack` dips to mask missing story beats, and never cut to a character in an unexplained physical state (e.g., rising from a crouch without first showing them leap/land, or jumping from an explosion to a calm room without showing dust settle). Generate dedicated transitory beats/bridge clips so every physical state has its visible cause on screen and every seam is a crisp theatrical hard cut (`transition: "cut"`).
+     - Use **tight-cut sakuga grammar & cause-and-effect staging** (never hold wide full-body side-profile sprint cycles or empty air-slashes): boot/puddle slam → tight upper-torso weapon slash → energy-dart deflection → cause-and-effect close-up grip/yank (show attacker flicking wrist/fist snapping back cut straight to target's collar/limb jerking, never wide detached tethers) → equal-eye-level close-up clash. Never show a summoned character standing idle in `[Shot 1]` before the summon command; reveal them erupting on `[Shot 2]` *after* the spoken command.
+     - **Character-design lock (skip SenseNova `first_frame_path` on close-ups, dialogue & character shots):** SenseNova-U1.6 is a separate image model whose face/markings/line-weight drift per seed; pinning it as `first_frame_path` overrides the canonical bust ref on `[Shot 1]` and causes visible character-design jumps when MiniMax-H3 cuts to `[Shot 2]` or another clip. Omit `first_frame_path` on character close-ups/dialogue and render pure Ref2VA directly from canonical bust refs (`fully_preserved`) + environment (`partially_preserved`). Reserve `first_frame_path` for `rti_extract_continuation` frames from MiniMax-H3 itself or rare wide blocking shots (**never** reuse 8-step `CFG=1.0` or lower-res draft keyframes in 20-step HD runs; always use `1280×704`/`1344×768`, `fast_lora: "none"`, `cfg_scale: 4.0`, strictly visually QA'd for clean hands/faces and 1:1 facial-marking/wardrobe match).
+     - **Generate transitory bridge clips instead of manual wipes/fades:** Never use manual FFmpeg wipes (`smoothleft`, `wipeleft`) or `fadeblack` dips to mask missing story beats, and never cut to a character in an unexplained physical state (e.g., rising from a crouch/rubble without first showing them dodge/fall/land, or jumping from an explosion to a calm close-up without showing dust settle). Audit every `Clip N end → Clip N+1 start` seam and generate dedicated transitory beats or `5.17s` pure-action (`reference_audio_paths: None`) bridge clips so every physical state has its visible cause on screen and every seam is a crisp theatrical hard cut (`transition: "cut"`).
      - **Swappable `.safetensors` LoRAs (`loras` param):** Always inspect `available_loras` via `rti_list_runners` first. Supported adapters:
        | LoRA File | Best For | Strength | Triggers |
        | :--- | :--- | :--- | :--- |
@@ -50,13 +50,15 @@ headless runners (`rti-runner`) for media generation and editing.
        - **Full-Quality Base 20-Step (`1280×704`, best biomechanics & voice timbre):** **`h3_anime_lora.safetensors @ 0.60` ONLY** (zero trigger word, NO Turbo, NO Combat LoRA needed), `steps: 20`, `sampler: "res_multistep"`, `video_shift: 12.0`, `audio_shift: 3.0`.
      - **Action velocity & beat-time budget:** Keep each strike/dash to **`0.3–0.6s`** (7–14 frames) with stillness → explosive lunge → impact smear → recoil rhythm, and **finish strikes before spoken dialogue begins** (overlapping combat + voice refs freezes bodies for lip-sync).
      - Use **strictly positive-only phrasing** (never write `"no tail"`, `"no animal ears"`, `"no second table"`, `"no crossfade"`, or `"zero distortion"` — negated words leak directly into pixels).
-     - **Single-speaker `<Audio 1>` isolation & register matching:** Render each speaker's dialogue in separate shots with the active speaker alone as `<Audio 1>` (`reference_audio_paths: [speaker_wav]`, true `32 kHz` stereo `<= 15s`; `-ar 32000` *after* `loudnorm`) and match scripted vocal energy to the ref's register (hushed ref → whispered lines, never shouting). Render pure-action sakuga beats with zero reference audio. Trim each clip's audio to exact video duration (`atrim=0:${vdurFmt}`) during stitching.
+     - **Single-speaker `<Audio 1>` isolation, register matching, single-pass stitch & QA gate:** Render each speaker's dialogue in separate shots with the active speaker alone as `<Audio 1>` (`reference_audio_paths: [speaker_wav]`, true `32 kHz` stereo `<= 15s`; `-ar 32000` *after* `loudnorm`) and match scripted vocal energy to the ref's register (hushed ref → whispered lines, never shouting). Render pure-action & transitory bridge shots with zero reference audio (`reference_audio_paths: None`). Stitch in a single-pass FFmpeg `filter_complex` trimming each clip's audio to exact probed video duration (`atrim=0:${vdurFmt}`; avoid intermediate `.mkv` concat files that add padding drift), and visually/aurally QA every shot's contact strip, audio track, and cross-shot character consistency grid before delivery.
    - Need the **fastest video without voice cloning** (T2VA / I2VA / FL2VA / 16–60s MovieRoll)? Use **`minimax-h3-pi-4step-dwd-int8.safetensors`** (or `2step`) with the strict `integrated_multimodal_description` + alignment header prompt format. Do **not** pass `reference_audio_path` or `reference_image_paths` to `pi-H3`.
-5. **Movie-like editing transitions (no generic fade-to-black)**: Stitch multi-shot
+5. **Story-driven hard cuts & transitory bridge clips (no manual wipe/fade masks)**: Stitch multi-shot
    sequences using crisp theatrical hard cuts (`transition: "cut"` with
    `dedup_first_frame: true` on chained I2VA takes and `trim_start`/`trim_end`
-   to strip any black leader/tail frames), avoiding generic `fadeblack` dips and
-   dark-shot `dissolve` cross-fades that create muddy dips to black.
+   to strip any black leader/tail frames). Generate transitory bridge clips for
+   missing physical state changes rather than masking abrupt cuts with
+   `smoothleft`/`wipeleft`/`fadeblack`; reserve `dissolve` strictly for
+   intentional time-passage montages on non-dark shots.
 
 ---
 
@@ -250,7 +252,7 @@ Read state directly via `resources/list` and `resources/read`:
     - `take_ids`: `string[]` — Ordered array of take IDs or asset filenames
     - `clips`: Array of `{ take_id?: string, asset_id?: string, trim_start?: number, trim_end?: number, transition?: "cut" | "dissolve" | "wipeleft" | "wiperight" | "smoothleft" | "smoothright" | "slideleft" | "slideright" | "circleopen" | "circleclose" | "fadeblack", transition_duration_sec?: number, dedup_first_frame?: boolean, mute_audio?: boolean }` (pass `mute_audio: true` on vacuum space, title card, or silent visual clips so H3 ambient rumble never competes with or ducks the ACE-Step 1.5 soundtrack)
     - `label`: Master take title (default `"Stitched Master Cut"`)
-    - `transition`: Default per-cut transition (default `"cut"`; prefer `"cut"` + `dedup_first_frame: true` or motivated `"dissolve"`/`"smoothleft"` over generic `"fadeblack"`)
+    - `transition`: Default per-cut transition (default `"cut"`; always prefer `"cut"` + `dedup_first_frame: true` paired with generated transitory bridge clips over manual wipes/`fadeblack`; reserve `"dissolve"` strictly for non-dark time-passage montages)
     - `crossfade_duration_sec`: `number` (overlap duration for non-cut transitions)
     - `normalize_audio`: `boolean` (per-clip EBU R128 `loudnorm` so diegetic dialogue/SFX levels match cleanly across shots)
     - `audio_micro_fade_sec`: `number` (de-click micro-fade at hard-cut seams, default `0.035`)
@@ -291,13 +293,13 @@ Read state directly via `resources/list` and `resources/read`:
    `timesignature`, and `lyrics: "[Instrumental]"` (or lyrics for vocal songs).
 5. **Monitor**: Poll `rti_get_job_status` with the returned `job_id` or
    `take_id` until `status` is `completed` (or `failed`/`cancelled`).
-6. **Stitch with Movie-Like Transitions & Score Mix**: Call `rti_stitch_takes`
-   with `clips` using seamless hard cuts (`transition: "cut"`,
-   `dedup_first_frame: true` on chained I2VA takes) and motivated cinema
-   transitions (`dissolve`, `smoothleft`, `wipeleft`, etc. — avoid generic
-   `fadeblack` dips), plus `score_audio_asset_id` (the ACE-Step 1.5 WAV),
-   `normalize_audio: true`, `ducking: true`, and optional `score_mute_ranges`
-   for dramatic silence drops.
+6. **Stitch with Crisp Hard Cuts & Score Mix**: Audit every clip seam for
+   physical continuity (inserting transitory bridge clips where needed), then
+   call `rti_stitch_takes` with `clips` using seamless theatrical hard cuts
+   (`transition: "cut"`, `dedup_first_frame: true` on chained I2VA takes; avoid
+   masking missing beats with `smoothleft`/`wipeleft`/`fadeblack`), plus
+   `score_audio_asset_id` (the ACE Music / ACE-Step WAV), `normalize_audio: true`,
+   `ducking: true`, and optional `score_mute_ranges` for dramatic silence drops.
 7. **Always Present via UI Widget in Chat**: For **every** completed take from
    `rti_generate_take` or `rti_stitch_takes`, **always** call
    `rti_render_widget` (`widget: "take-player"`, `take_id`) and display the
