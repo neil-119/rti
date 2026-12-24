@@ -1145,9 +1145,72 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\
     out
 }
 
+fn normalize_hex_bg_color(raw: Option<&str>) -> String {
+    let trimmed = raw.unwrap_or("#08080D").trim();
+    let hex = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or("");
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("0x{}", hex.to_ascii_uppercase())
+    } else {
+        "0x08080D".to_string()
+    }
+}
+
+fn build_title_card_ass(title: &str, body: &str, width: usize, height: usize) -> String {
+    let title_fs = ((height as f64) * 0.056).round().clamp(24.0, 128.0) as usize;
+    let body_fs = ((height as f64) * 0.032).round().clamp(16.0, 72.0) as usize;
+    let title_y = (height as f64 * 0.42).round() as usize;
+    let body_y = (height as f64 * 0.54).round() as usize;
+    let cx = width / 2;
+    let mut out = format!(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: {width}\nPlayResY: {height}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n\
+[V4+ Styles]\n\
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+Style: CardTitle,Arial,{title_fs},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,1.4,0,1,0,0,5,60,60,0,1\n\
+Style: CardBody,Arial,{body_fs},&H00D4D4DC,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0.4,0,1,0,0,5,90,90,0,1\n\n\
+[Events]\n\
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    );
+    if !title.trim().is_empty() {
+        out.push_str(&format!(
+            "Dialogue: 0,0:00:00.00,0:10:00.00,CardTitle,Title,0,0,0,,{{\\pos({cx},{title_y})}}{}\n",
+            escape_ass_text(title.trim())
+        ));
+    }
+    if !body.trim().is_empty() {
+        out.push_str(&format!(
+            "Dialogue: 0,0:00:00.00,0:10:00.00,CardBody,Body,0,0,0,,{{\\pos({cx},{body_y})}}{}\n",
+            escape_ass_text(body.trim())
+        ));
+    }
+    out
+}
+
+enum StitchEntry {
+    Media {
+        path: PathBuf,
+        trim_start: Option<f64>,
+        trim_end: Option<f64>,
+        dedup: bool,
+        mute: bool,
+        fade_in: Option<f64>,
+        fade_out: Option<f64>,
+    },
+    TitleCard {
+        duration_sec: f64,
+        title: String,
+        body: String,
+        bg_color: String,
+    },
+}
+
 /// Runner-side FFmpeg stitching (`job_type: "stitch_takes"`) supporting Cloud MCP users
-/// with zero media bytes traversing the MCP server. Supports hard cuts, per-clip trims/mutes,
-/// EBU R128 loudnorm, micro-fades, sidechain-ducked OST, and burned-in ASS subtitles.
+/// with zero media bytes traversing the MCP server. Supports hard cuts, silent title/disclaimer
+/// cards, per-clip trims/mutes/fades, EBU R128 loudnorm, sidechain-ducked OST with trim/offset,
+/// strict CFR 24fps H.264 High L4.1, and burned-in ASS subtitles.
 async fn execute_stitch_takes_job(
     plane: &dyn ControlPlane,
     job: &crate::model::Job,
@@ -1166,8 +1229,26 @@ async fn execute_stitch_takes_job(
         .cloned()
         .unwrap_or_default();
 
-    let mut resolved_clips: Vec<(PathBuf, Option<f64>, Option<f64>, bool, bool)> = Vec::new();
+    let mut resolved_entries: Vec<StitchEntry> = Vec::new();
     for clip in &raw_clips {
+        let entry_type = clip.get("type").and_then(|v| v.as_str()).unwrap_or("clip");
+        if entry_type == "title_card" {
+            let duration_sec = clip
+                .get("duration_sec")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(2.5)
+                .clamp(0.5, 30.0);
+            let title = clip.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let body = clip.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let bg_color = normalize_hex_bg_color(clip.get("bg_color").and_then(|v| v.as_str()));
+            resolved_entries.push(StitchEntry::TitleCard {
+                duration_sec,
+                title,
+                body,
+                bg_color,
+            });
+            continue;
+        }
         let asset = clip
             .get("asset_id")
             .or_else(|| clip.get("take_id"))
@@ -1180,12 +1261,28 @@ async fn execute_stitch_takes_job(
                 let trim_end = clip.get("trim_end").and_then(|v| v.as_f64());
                 let dedup = clip.get("dedup_first_frame").and_then(|v| v.as_bool()).unwrap_or(false);
                 let mute = clip.get("mute_audio").and_then(|v| v.as_bool()).unwrap_or(false);
-                resolved_clips.push((path, trim_start, trim_end, dedup, mute));
+                let fade_in = clip
+                    .get("fade_in_sec")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v.clamp(0.0, 5.0));
+                let fade_out = clip
+                    .get("fade_out_sec")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v.clamp(0.0, 5.0));
+                resolved_entries.push(StitchEntry::Media {
+                    path,
+                    trim_start,
+                    trim_end,
+                    dedup,
+                    mute,
+                    fade_in,
+                    fade_out,
+                });
             }
         }
     }
 
-    if resolved_clips.is_empty() {
+    if resolved_entries.is_empty() {
         let _ = post_metadata(
             plane,
             RunnerMessageRequest {
@@ -1230,6 +1327,18 @@ async fn execute_stitch_takes_job(
         .and_then(|v| v.as_f64())
         .unwrap_or(-12.0)
         .clamp(-48.0, 12.0);
+    let score_start_sec = job
+        .payload
+        .get("score_start_sec")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+    let score_trim_start_sec = job
+        .payload
+        .get("score_trim_start_sec")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
     let ducking = job.payload.get("ducking").and_then(|v| v.as_bool()).unwrap_or(true);
     let subtitles: Vec<serde_json::Value> = job
         .payload
@@ -1250,54 +1359,106 @@ async fn execute_stitch_takes_job(
 
     let stitch_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
         let ffmpeg_bin = crate::inference::ffmpeg::resolve_ffmpeg_bin();
-        let (target_w, target_h) =
-            crate::inference::minimax_pipeline::probe_media_dimensions(&resolved_clips[0].0)
-                .unwrap_or((1280, 704));
+        let (target_w, target_h) = resolved_entries
+            .iter()
+            .find_map(|e| match e {
+                StitchEntry::Media { path, .. } => {
+                    crate::inference::minimax_pipeline::probe_media_dimensions(path)
+                }
+                StitchEntry::TitleCard { .. } => None,
+            })
+            .unwrap_or((1280, 704));
 
         let mut args: Vec<String> = vec!["-y".into(), "-v".into(), "error".into()];
         let mut fc: Vec<String> = Vec::new();
         let mut concat_in = String::new();
         let mut total_dur = 0.0_f64;
+        let mut temp_files: Vec<PathBuf> = Vec::new();
+        let mut next_input_idx = 0usize;
 
-        for (i, (path, trim_start, trim_end, dedup, mute)) in resolved_clips.iter().enumerate() {
-            args.push("-i".into());
-            args.push(path.to_string_lossy().to_string());
-            let probed = crate::inference::probe_media_duration_secs(path).unwrap_or(5.0);
-            let start = (trim_start.unwrap_or(0.0) + if *dedup { 1.0 / 24.0 } else { 0.0 }).max(0.0);
-            let end = trim_end.filter(|e| *e > start).unwrap_or(probed).min(probed);
-            let dur = (end - start).max(0.25);
-            total_dur += dur;
+        for (i, entry) in resolved_entries.iter().enumerate() {
+            match entry {
+                StitchEntry::TitleCard {
+                    duration_sec,
+                    title,
+                    body,
+                    bg_color,
+                } => {
+                    let dur = *duration_sec;
+                    total_dur += dur;
+                    let fade_d = 0.35_f64.min((dur * 0.25).max(0.05));
+                    let fade_out_st = (dur - fade_d).max(0.0);
+                    let card_ass_path =
+                        enclave_clone.join(format!(".card_{}.ass", uuid::Uuid::new_v4().simple()));
+                    let card_ass = build_title_card_ass(title, body, target_w, target_h);
+                    std::fs::write(&card_ass_path, card_ass)
+                        .map_err(|e| format!("Failed writing title_card ASS file: {e}"))?;
+                    let esc = escape_ffmpeg_filter_path(&card_ass_path);
+                    temp_files.push(card_ass_path);
+                    fc.push(format!(
+                        "color=c={bg_color}:s={target_w}x{target_h}:r=24:d={dur:.4},ass='{esc}',fade=t=in:st=0:d={fade_d:.3},fade=t=out:st={fade_out_st:.3}:d={fade_d:.3},format=yuv420p[v{i}]"
+                    ));
+                    fc.push(format!(
+                        "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{dur:.4},asetpts=PTS-STARTPTS[a{i}]"
+                    ));
+                }
+                StitchEntry::Media {
+                    path,
+                    trim_start,
+                    trim_end,
+                    dedup,
+                    mute,
+                    fade_in,
+                    fade_out,
+                } => {
+                    let input_idx = next_input_idx;
+                    next_input_idx += 1;
+                    args.push("-i".into());
+                    args.push(path.to_string_lossy().to_string());
+                    let probed = crate::inference::probe_media_duration_secs(path).unwrap_or(5.0);
+                    let start = (trim_start.unwrap_or(0.0) + if *dedup { 1.0 / 24.0 } else { 0.0 }).max(0.0);
+                    let end = trim_end.filter(|e| *e > start).unwrap_or(probed).min(probed);
+                    let dur = (end - start).max(0.25);
+                    total_dur += dur;
 
-            fc.push(format!(
-                "[{i}:v]trim=start={start:.4}:end={end:.4},setpts=PTS-STARTPTS,fps=24,scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]"
-            ));
-            if *mute {
-                fc.push(format!(
-                    "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{dur:.4},asetpts=PTS-STARTPTS[a{i}]"
-                ));
-            } else {
-                let ln = if normalize_audio {
-                    format!(",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo,atrim=0:{dur:.4},asetpts=PTS-STARTPTS")
-                } else {
-                    String::new()
-                };
-                let mf = if micro_fade > 0.0 && dur > micro_fade * 3.0 {
-                    format!(
-                        ",afade=t=in:st=0:d={micro_fade:.3},afade=t=out:st={:.3}:d={micro_fade:.3}",
-                        (dur - micro_fade).max(0.0)
-                    )
-                } else {
-                    String::new()
-                };
-                fc.push(format!(
-                    "[{i}:a]atrim=start={start:.4}:end={end:.4},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo{ln}{mf}[a{i}]"
-                ));
+                    fc.push(format!(
+                        "[{input_idx}:v]trim=start={start:.4}:end={end:.4},setpts=PTS-STARTPTS,fps=24,scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]"
+                    ));
+                    if *mute {
+                        fc.push(format!(
+                            "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{dur:.4},asetpts=PTS-STARTPTS[a{i}]"
+                        ));
+                    } else {
+                        let ln = if normalize_audio {
+                            format!(",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo,atrim=0:{dur:.4},asetpts=PTS-STARTPTS")
+                        } else {
+                            String::new()
+                        };
+                        let fi = fade_in.unwrap_or(micro_fade).min((dur * 0.45).max(0.0));
+                        let fo = fade_out.unwrap_or(micro_fade).min((dur * 0.45).max(0.0));
+                        let mut mf = String::new();
+                        if fi > 0.0 {
+                            mf.push_str(&format!(",afade=t=in:st=0:d={fi:.3}"));
+                        }
+                        if fo > 0.0 {
+                            mf.push_str(&format!(
+                                ",afade=t=out:st={:.3}:d={fo:.3}",
+                                (dur - fo).max(0.0)
+                            ));
+                        }
+                        fc.push(format!(
+                            "[{input_idx}:a]atrim=start={start:.4}:end={end:.4},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo{ln}{mf}[a{i}]"
+                        ));
+                    }
+                }
             }
             concat_in.push_str(&format!("[v{i}][a{i}]"));
         }
 
         let score_idx = if let Some(ref sp) = score_path {
-            let idx = resolved_clips.len();
+            let idx = next_input_idx;
+            next_input_idx += 1;
+            let _ = next_input_idx;
             args.push("-i".into());
             args.push(sp.to_string_lossy().to_string());
             Some(idx)
@@ -1307,25 +1468,32 @@ async fn execute_stitch_takes_job(
 
         fc.push(format!(
             "{concat_in}concat=n={}:v=1:a=1[vcat][acat]",
-            resolved_clips.len()
+            resolved_entries.len()
         ));
 
-        let temp_ass = if !subtitles.is_empty() {
+        if !subtitles.is_empty() {
             let ass_path = enclave_clone.join(format!(".sub_{}.ass", uuid::Uuid::new_v4().simple()));
             let ass_content = build_ass_subtitles(&subtitles, target_w, target_h, subtitle_font_size);
             std::fs::write(&ass_path, ass_content).map_err(|e| format!("Failed writing ASS file: {e}"))?;
             let esc = escape_ffmpeg_filter_path(&ass_path);
+            temp_files.push(ass_path);
             fc.push(format!("[vcat]ass='{esc}',format=yuv420p[vout]"));
-            Some(ass_path)
         } else {
             fc.push("[vcat]format=yuv420p[vout]".into());
-            None
-        };
+        }
 
         let final_a = if let Some(si) = score_idx {
-            let fade_st = (total_dur - 2.0).max(0.0);
+            let score_len = (total_dur - score_start_sec).max(0.5);
+            let fade_st = (score_len - 2.0).max(0.0);
+            let trim_end = score_trim_start_sec + score_len;
+            let delay_clause = if score_start_sec > 0.0 {
+                let ms = (score_start_sec * 1000.0).round() as u64;
+                format!(",adelay={ms}|{ms}")
+            } else {
+                String::new()
+            };
             fc.push(format!(
-                "[{si}:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=0:{total_dur:.3},asetpts=PTS-STARTPTS,volume={score_volume_db:.1}dB,afade=t=in:st=0:d=0.6,afade=t=out:st={fade_st:.3}:d=2.0[bgm]"
+                "[{si}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=start={score_trim_start_sec:.3}:end={trim_end:.3},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.6,afade=t=out:st={fade_st:.3}:d=2.0{delay_clause},apad,atrim=0:{total_dur:.3},asetpts=PTS-STARTPTS,volume={score_volume_db:.1}dB[bgm]"
             ));
             if ducking {
                 fc.push("[acat]asplit=2[voice][sc]".into());
@@ -1346,12 +1514,20 @@ async fn execute_stitch_takes_job(
             "[vout]".into(),
             "-map".into(),
             final_a.into(),
+            "-fps_mode".into(),
+            "cfr".into(),
+            "-r".into(),
+            "24".into(),
             "-c:v".into(),
             "libx264".into(),
             "-preset".into(),
             "fast".into(),
             "-crf".into(),
             "17".into(),
+            "-profile:v".into(),
+            "high".into(),
+            "-level:v".into(),
+            "4.1".into(),
             "-pix_fmt".into(),
             "yuv420p".into(),
             "-c:a".into(),
@@ -1369,8 +1545,8 @@ async fn execute_stitch_takes_job(
             .args(&args)
             .output()
             .map_err(|e| format!("Failed launching ffmpeg ({ffmpeg_bin}): {e}"))?;
-        if let Some(ass) = temp_ass {
-            let _ = std::fs::remove_file(ass);
+        for tf in temp_files {
+            let _ = std::fs::remove_file(tf);
         }
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1440,6 +1616,21 @@ async fn execute_inspect_take_job(
         .to_string();
     let grid_cols = job.payload.get("grid_cols").and_then(|v| v.as_u64()).unwrap_or(4).clamp(2, 8) as usize;
     let grid_rows = job.payload.get("grid_rows").and_then(|v| v.as_u64()).unwrap_or(3).clamp(2, 6) as usize;
+    let start_sec = job
+        .payload
+        .get("start_sec")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let end_sec = job
+        .payload
+        .get("end_sec")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let burn_timestamps = job
+        .payload
+        .get("burn_timestamps")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let extract_audio = job.payload.get("extract_audio").and_then(|v| v.as_bool()).unwrap_or(true);
     let compute_motion = job.payload.get("compute_motion").and_then(|v| v.as_bool()).unwrap_or(true);
 
@@ -1477,21 +1668,36 @@ async fn execute_inspect_take_job(
         let strip_name = format!("inspect_strip_{token}.png");
         let strip_path = enclave_clone.join(&strip_name);
         let total_frames = (grid_cols * grid_rows) as f64;
-        let fps = (total_frames / dur).max(0.1);
+        let win_start = start_sec.unwrap_or(0.0).min((dur - 0.1).max(0.0));
+        let win_end = end_sec.map(|e| e.min(dur)).filter(|e| *e > win_start).unwrap_or(dur);
+        let win_dur = (win_end - win_start).max(0.2);
+        let fps = (total_frames / win_dur).max(0.1);
+        let ts_filter = if burn_timestamps {
+            ",drawtext=text='%{pts\\:flt}':x=4:y=4:fontsize=16:fontcolor=yellow:box=1:boxcolor=black@0.7"
+        } else {
+            ""
+        };
+        let mut strip_args: Vec<String> = vec!["-y".into(), "-v".into(), "error".into()];
+        if start_sec.is_some() {
+            strip_args.push("-ss".into());
+            strip_args.push(format!("{win_start:.3}"));
+        }
+        strip_args.push("-i".into());
+        strip_args.push(media_path.to_string_lossy().to_string());
+        if end_sec.is_some() && win_end < dur {
+            strip_args.push("-t".into());
+            strip_args.push(format!("{win_dur:.3}"));
+        }
+        strip_args.extend([
+            "-vf".into(),
+            format!("fps={fps:.5},scale=320:176:force_original_aspect_ratio=decrease,pad=320:176:(ow-iw)/2:(oh-ih)/2{ts_filter},tile={grid_cols}x{grid_rows}:padding=4:color=black"),
+            "-frames:v".into(),
+            "1".into(),
+            strip_path.to_string_lossy().to_string(),
+        ]);
 
         let strip_out = std::process::Command::new(&ffmpeg_bin)
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                &media_path.to_string_lossy(),
-                "-vf",
-                &format!("fps={fps:.5},scale=320:176:force_original_aspect_ratio=decrease,pad=320:176:(ow-iw)/2:(oh-ih)/2,tile={grid_cols}x{grid_rows}:padding=4:color=black"),
-                "-frames:v",
-                "1",
-                &strip_path.to_string_lossy(),
-            ])
+            .args(&strip_args)
             .output()
             .map_err(|e| format!("Failed launching ffmpeg for contact sheet: {e}"))?;
         if !strip_out.status.success() {

@@ -413,17 +413,42 @@ test('capability-aware routing, HD width/height, WebRTC upload plan, and runner-
 
   // 5) Cloud Worker rti_stitch_takes & rti_inspect_take enqueue runner-side FFmpeg jobs
   const stitchOut = (await executeCoreMcpTool(store, auth, 'https://rti.ai', 'rti_stitch_takes', {
-    take_ids: ['shot_01.mp4', 'shot_02.mp4'],
+    clips: [
+      { asset_id: 'shot_01.mp4', fade_out_sec: 0.3 },
+      { type: 'title_card', duration_sec: 2.5, title: 'FAN-MADE AI CONTENT DISCLAIMER', body: 'Parody\nNot endorsed', bg_color: '#08080D' },
+      { asset_id: 'shot_02.mp4', trim_start: 0.042, fade_in_sec: 0.2 }
+    ],
+    score_audio_asset_id: 'ost.wav',
+    score_start_sec: 9.083,
+    score_trim_start_sec: 2.5,
     subtitles: [{ start_sec: 1.0, end_sec: 3.5, text: 'Arise.', speaker: 'Jinwoo', style: 'emphasis' }]
   })) as Record<string, unknown>;
   assert.equal(stitchOut.mode, 'runner_job');
-  assert.equal((stitchOut.job as Record<string, unknown>).job_type, 'stitch_takes');
+  const stitchJob = stitchOut.job as Record<string, unknown>;
+  assert.equal(stitchJob.job_type, 'stitch_takes');
+  const stitchPayload = stitchJob.payload as Record<string, unknown>;
+  const stitchClips = stitchPayload.clips as Array<Record<string, unknown>>;
+  assert.equal(stitchClips.length, 3);
+  assert.equal(stitchClips[1].type, 'title_card');
+  assert.equal(stitchClips[1].duration_sec, 2.5);
+  assert.equal(stitchClips[0].fade_out_sec, 0.3);
+  assert.equal(stitchClips[2].fade_in_sec, 0.2);
+  assert.equal(stitchPayload.score_start_sec, 9.083);
+  assert.equal(stitchPayload.score_trim_start_sec, 2.5);
 
   const inspectOut = (await executeCoreMcpTool(store, auth, 'https://rti.ai', 'rti_inspect_take', {
     asset_id: 'shot_01.mp4',
     grid_cols: 4,
-    grid_rows: 3
+    grid_rows: 3,
+    start_sec: 3.4,
+    end_sec: 4.85,
+    burn_timestamps: true
   })) as Record<string, unknown>;
   assert.equal(inspectOut.mode, 'runner_job');
-  assert.equal((inspectOut.job as Record<string, unknown>).job_type, 'inspect_take');
+  const inspectJob = inspectOut.job as Record<string, unknown>;
+  assert.equal(inspectJob.job_type, 'inspect_take');
+  const inspectPayload = inspectJob.payload as Record<string, unknown>;
+  assert.equal(inspectPayload.start_sec, 3.4);
+  assert.equal(inspectPayload.end_sec, 4.85);
+  assert.equal(inspectPayload.burn_timestamps, true);
 });

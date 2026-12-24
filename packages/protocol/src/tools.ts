@@ -445,14 +445,34 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           items: {
             type: 'object',
             properties: {
+              type: {
+                type: 'string',
+                enum: ['clip', 'title_card'],
+                description: 'Entry kind (default "clip"; use "title_card" for silent dark disclaimer/title bumpers)'
+              },
               take_id: { type: 'string' },
               asset_id: { type: 'string' },
               trim_start: { type: 'number' },
               trim_end: { type: 'number' },
+              fade_in_sec: {
+                type: 'number',
+                description: 'Optional per-clip audio fade-in duration override (e.g. 0.20s after loud explosion)'
+              },
+              fade_out_sec: {
+                type: 'number',
+                description: 'Optional per-clip audio fade-out duration override (e.g. 0.30s on intro or 0.25s on explosion)'
+              },
               transition: { type: 'string', enum: [...VALID_CLIP_TRANSITIONS] },
               transition_duration_sec: { type: 'number' },
               dedup_first_frame: { type: 'boolean' },
-              mute_audio: { type: 'boolean' }
+              mute_audio: { type: 'boolean' },
+              duration_sec: {
+                type: 'number',
+                description: 'Duration in seconds when type="title_card" (e.g. 2.5)'
+              },
+              title: { type: 'string', description: 'Heading text when type="title_card"' },
+              body: { type: 'string', description: 'Body text lines (newline-separated) when type="title_card"' },
+              bg_color: { type: 'string', description: 'Hex background color when type="title_card" (default "#08080D")' }
             }
           }
         },
@@ -462,6 +482,14 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         normalize_audio: { type: 'boolean' },
         audio_micro_fade_sec: { type: 'number' },
         score_audio_asset_id: { type: 'string' },
+        score_start_sec: {
+          type: 'number',
+          description: 'Optional timeline offset in seconds when the score begins (e.g. 9.083 after intro + disclaimer bumper)'
+        },
+        score_trim_start_sec: {
+          type: 'number',
+          description: 'Optional source audio start offset in seconds inside the score track (e.g. 2.5 to skip score lead-in)'
+        },
         score_volume_db: { type: 'number' },
         ducking: { type: 'boolean' },
         score_mute_ranges: {
@@ -597,6 +625,18 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         asset_id: { type: 'string', description: 'Direct asset filename (alternative to take_id)' },
         grid_cols: { type: 'integer', minimum: 2, maximum: 8, description: 'Contact sheet columns (default 4)' },
         grid_rows: { type: 'integer', minimum: 2, maximum: 6, description: 'Contact sheet rows (default 3)' },
+        start_sec: {
+          type: 'number',
+          description: 'Optional window start time in seconds for dense frame-by-frame inspection (e.g. 3.4 to audit an impact glitch)'
+        },
+        end_sec: {
+          type: 'number',
+          description: 'Optional window end time in seconds for dense frame-by-frame inspection'
+        },
+        burn_timestamps: {
+          type: 'boolean',
+          description: 'Burn exact PTS timestamps onto each contact-sheet frame for surgical trim/splice auditing (default false)'
+        },
         extract_audio: { type: 'boolean', description: 'Extract MP3 audio preview for vocal/SFX audit (default true)' },
         compute_motion: { type: 'boolean', description: 'Compute tblend frame-difference YAVG motion score (default true)' },
         runner_id: { type: 'string', description: 'Optional runner ID when dispatching runner-side QA inspection' }

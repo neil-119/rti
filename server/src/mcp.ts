@@ -687,6 +687,19 @@ async function handleStitchTakes(ctx: McpExecutionContext, args: Record<string, 
 
   if (clipsInput.length > 0) {
     for (const c of clipsInput) {
+      if (c.type === 'title_card') {
+        const title = typeof c.title === 'string' ? c.title : '';
+        stitchClips.push({
+          type: 'title_card',
+          durationSec: typeof c.duration_sec === 'number' ? c.duration_sec : 2.5,
+          title,
+          body: typeof c.body === 'string' ? c.body : '',
+          bgColor: typeof c.bg_color === 'string' ? c.bg_color : '#08080D',
+          muteAudio: true
+        });
+        resolvedLabels.push(title.trim() || 'Title Card');
+        continue;
+      }
       const item = String(c.take_id || c.asset_id || '');
       const { take, assetName } = assertTakeVisibleOrDirectAsset(ctx.db, item, ctx.tenantId);
       const resolved = resolveAssetPath(assetName);
@@ -698,6 +711,8 @@ async function handleStitchTakes(ctx: McpExecutionContext, args: Record<string, 
         file: resolved,
         trimStartSec: typeof c.trim_start === 'number' ? c.trim_start : undefined,
         trimEndSec: typeof c.trim_end === 'number' ? c.trim_end : undefined,
+        fadeInSec: typeof c.fade_in_sec === 'number' ? c.fade_in_sec : undefined,
+        fadeOutSec: typeof c.fade_out_sec === 'number' ? c.fade_out_sec : undefined,
         transition: clipTransition,
         transitionDurationSec:
           typeof c.transition_duration_sec === 'number'
@@ -793,6 +808,15 @@ async function handleStitchTakes(ctx: McpExecutionContext, args: Record<string, 
       ? Math.round(args.subtitle_font_size)
       : undefined;
 
+  const scoreStartSec =
+    typeof args.score_start_sec === 'number' && Number.isFinite(args.score_start_sec)
+      ? Math.max(0, args.score_start_sec)
+      : undefined;
+  const scoreTrimStartSec =
+    typeof args.score_trim_start_sec === 'number' && Number.isFinite(args.score_trim_start_sec)
+      ? Math.max(0, args.score_trim_start_sec)
+      : undefined;
+
   const { assetId, outputPath } = await stitchVideoFiles({
     clips: stitchClips,
     transition,
@@ -800,6 +824,8 @@ async function handleStitchTakes(ctx: McpExecutionContext, args: Record<string, 
     normalizeAudio,
     audioMicroFadeSec,
     scoreAudioFile,
+    scoreStartSec,
+    scoreTrimStartSec,
     scoreVolumeDb,
     ducking,
     scoreMuteRanges,
@@ -1040,6 +1066,9 @@ async function handleInspectTake(ctx: McpExecutionContext, args: Record<string, 
   const result = await inspectMediaFile(resolved, {
     gridCols: typeof args.grid_cols === 'number' ? args.grid_cols : undefined,
     gridRows: typeof args.grid_rows === 'number' ? args.grid_rows : undefined,
+    startSec: typeof args.start_sec === 'number' ? args.start_sec : undefined,
+    endSec: typeof args.end_sec === 'number' ? args.end_sec : undefined,
+    burnTimestamps: args.burn_timestamps === true,
     extractAudio: args.extract_audio !== false,
     computeMotion: args.compute_motion !== false
   });

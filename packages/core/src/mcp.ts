@@ -288,6 +288,13 @@ export async function executeCoreMcpTool(
         asset_id: sourceAssetId,
         grid_cols: typeof args.grid_cols === 'number' ? Math.max(2, Math.min(8, Math.round(args.grid_cols))) : 4,
         grid_rows: typeof args.grid_rows === 'number' ? Math.max(2, Math.min(6, Math.round(args.grid_rows))) : 3,
+        ...(typeof args.start_sec === 'number' && Number.isFinite(args.start_sec)
+          ? { start_sec: Math.max(0, args.start_sec) }
+          : {}),
+        ...(typeof args.end_sec === 'number' && Number.isFinite(args.end_sec)
+          ? { end_sec: Math.max(0, args.end_sec) }
+          : {}),
+        burn_timestamps: args.burn_timestamps === true,
         extract_audio: args.extract_audio !== false,
         compute_motion: args.compute_motion !== false
       };
@@ -342,13 +349,17 @@ export async function executeCoreMcpTool(
       const resolvedClips: Array<Record<string, unknown>> = [];
       if (rawClips.length > 0) {
         for (const c of rawClips) {
+          if (c.type === 'title_card') {
+            resolvedClips.push({ ...c, type: 'title_card' });
+            continue;
+          }
           let assetId = typeof c.asset_id === 'string' && c.asset_id.trim() ? c.asset_id.trim() : '';
           const refTake = typeof c.take_id === 'string' && c.take_id.trim() ? c.take_id.trim() : '';
           if (!assetId && refTake) {
             const src = await store.getTake(refTake, auth.tenantId);
             assetId = src?.image ? String(src.image) : refTake;
           }
-          if (!assetId) throw new Error('Each clip must specify take_id or asset_id');
+          if (!assetId) throw new Error('Each clip must specify take_id or asset_id (or type="title_card")');
           resolvedClips.push({ ...c, asset_id: assetId });
         }
       } else {
