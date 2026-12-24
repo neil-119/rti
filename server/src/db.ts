@@ -1,3 +1,4 @@
+import { isJobCompatibleWithRunner } from '@rti/core';
 import {
   ALLOWED_TAKE_STATUSES,
   TakeStatus,
@@ -1051,8 +1052,13 @@ export class RtiDatabase {
       )
       .all(runnerId, runner.tenant_id) as Record<string, unknown>[];
 
+    const allJobs = jobRows.map((r) => this.mapJobRow(r));
+    const compatibleJobs = allJobs.filter(
+      (job) => job.runner_id === runnerId || isJobCompatibleWithRunner(runner, job)
+    );
+
     return {
-      jobs: jobRows.map((r) => this.mapJobRow(r)),
+      jobs: compatibleJobs,
       messages: msgRows.map((m) => ({
         id: String(m.id),
         tenant_id: String(m.tenant_id),

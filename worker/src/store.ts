@@ -1,3 +1,4 @@
+import { isJobCompatibleWithRunner } from '@rti/core';
 import type {
   JobRecord,
   OAuthClientRecord,
@@ -363,8 +364,14 @@ export class D1RtiStore implements RtiStore {
       .bind(tenantId, runnerId)
       .all<Record<string, unknown>>();
 
+    const runner = await this.getRunner(runnerId, tenantId);
+    const allJobs = (jobRes.results || []).map((r) => this.mapJob(r));
+    const compatibleJobs = runner
+      ? allJobs.filter((job) => job.runner_id === runnerId || isJobCompatibleWithRunner(runner, job))
+      : allJobs;
+
     return {
-      jobs: (jobRes.results || []).map((r) => this.mapJob(r)),
+      jobs: compatibleJobs,
       messages: (msgRes.results || []).map((m) => ({
         id: String(m.id),
         tenant_id: String(m.tenant_id),

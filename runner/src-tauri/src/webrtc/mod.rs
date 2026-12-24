@@ -1,8 +1,10 @@
 //! WebRTC signaling and peer data-channel media transport.
 
+pub mod client;
 pub mod datachannel;
 pub mod signaling;
 
+pub use client::{upload_file_via_webrtc, WebRtcUploadReceipt};
 pub use datachannel::{
     get_cache_dir, ActiveUpload, DataChannelHandler, HandlerResponse, ProtocolMessage,
     ReceiverSession, TransferError, TransferMetadata, TransferState, WebRtcTransport,

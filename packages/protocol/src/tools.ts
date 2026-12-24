@@ -16,6 +16,8 @@ export const RTI_MCP_INSTRUCTIONS = [
   '- Ref2VA (LightX2V Ref2VA Turbo): Must use the exact 6-section format: `subject_definitions:` (binding every <Picture N> and <Audio 1..3>), `summary:`, `retention_analysis:`, `detailed_description:` (referencing <Picture N>, <Audio N>, and `<d>[Language] Spoken text.</d>`), `overall_soundscape:`, and `non_diegetic_music: N/A`.',
   '- Ref2VA ANTI-PAPER-DOLL, CHARACTER-LOCK & DIRECTING RULES (empirically verified): (1) Use tight, equal-head-scale bust portrait refs (`fully_preserved`) + environment plate (`partially_preserved`) and state equal stature symmetrically — never stiff full-body studio A-poses. (2) Pure-Ref2VA character-design lock: NEVER pass a SenseNova-U1.6 `first_frame_path` on character close-ups, dialogue, or character shots — SenseNova is a separate image model whose face/markings/line-weight drift per seed and override canonical bust refs on [Shot 1], causing design jumps on cuts. Render close-ups/dialogue pure Ref2VA without `first_frame_path`; reserve `first_frame_path` for MiniMax-H3 `rti_extract_continuation` frames or rare wide blocking shots (NEVER reuse 8-step CFG=1.0/low-res draft keyframes in 20-step HD runs; use native `1280x704`, `fast_lora: "none"`, `cfg_scale: 4.0`, strictly visually QAed for clean hands/faces and 1:1 facial markings; never place a summoned character in Frame 0 before their summon command). (3) Transitory bridge clips over manual transitions: Audit every Clip N->N+1 seam and NEVER use manual FFmpeg wipes (`smoothleft`/`wipeleft`) or `fadeblack` to mask missing beats, and never cut to an unexplained physical state (e.g. rising from a crouch/rubble without showing the dodge/fall/landing, or jumping from an explosion to a calm room without a 5.17s dust-settling bridge clip) — generate explicit transitory bridge beats (with zero reference audio) so every seam is a crisp theatrical hard cut. (4) Tight-cut sakuga & cause-and-effect staging: end sprints on clean momentum (no empty air-slashes), stage tethers/ropes via tight cause-and-effect (wrist flick/fist yank -> target collar jerk) instead of wide detached ribbons, and respect the 32x32px DiT patch limit (even at 1280x704, describe flying cards/coins/needles as razor-thin glowing energy streaks/darts; show real cards only in extreme close-ups of fingers). (5) Keep each strike/dash beat to 0.3-0.6s followed by recoil/hold, and finish action beats BEFORE spoken dialogue begins. (6) Single-speaker <Audio 1> isolation & QA gate: render each speaker in separate shots as <Audio 1> alone (`reference_audio_paths: [speaker_wav]`, true 32 kHz stereo <= 15s) and match scripted energy to the ref acoustic register (breathy ref -> whispered lines); render pure-action/bridge shots with zero reference audio; stitch single-pass with exact `atrim=0:${vdurFmt}` (no intermediate MKV concat); visually/aurally QA every shot strip, audio track, and cross-shot character grid before delivery. (7) Use strictly positive-only phrasing — never negated visual terms.',
   '- SWAPPABLE MINIMAX-H3 LORAS (`loras` param on `rti_generate_take`): Check `available_loras` in `rti_list_runners` first. Supported .safetensors LoRAs: `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors` (0.85-1.0), `H3_Combat_V2.safetensors` / `H3_COMBAT_V3.safetensors` (0.5-0.8, triggers: empty / `prfight2` / `prfight2, prfin1`), and `h3_anime_lora.safetensors` (zero trigger, 2D anime sakuga motion/style). Two proven presets: (A) Fast 8-step (`euler`, `shift_v: 12.0`, `shift_a: 3.0`): single-pass fused `turbo_8step_v1.1 @ 0.85` + `H3_Combat_V2 @ 0.65` + `h3_anime_lora @ 0.55` (do NOT drop Turbo on steps 0..5 of an 8-step run); (B) Full-quality Base 20-step (`res_multistep`, `shift_v: 12.0`, `shift_a: 3.0`, 1280x704): `h3_anime_lora @ 0.60` ONLY (NO Turbo, NO Combat LoRA required). If missing or `LORA_NOT_INSTALLED`, prompt the user to install from RTI Runner UI (Action & Anime Pack).',
+  '- WEBRTC P2P ASSET STAGING (ZERO MEDIA BYTES THROUGH MCP SERVER): Never send reference images or voice WAVs through the MCP server. Call `rti_prepare_webrtc_upload` to get the target runner WebRTC signaling descriptor, then transfer files peer-to-peer over the established WebRTC DataChannel (via `rti-runner upload --file <path> --asset-id <id> [--runner-id <id> | --all-runners] [--normalize-audio-32k]` or the browser WebRTC uploader widget). Passing `normalize_audio_32k: true` auto-normalizes voice refs to true 32 kHz stereo <= 15s inside the runner enclave.',
+  '- CAPABILITY-AWARE ROUTING, HD RESOLUTION & POST-PRODUCTION QA: Pass explicit 32px-aligned `width` and `height` (e.g. `1280`x`704` or `1344`x`768`) on `rti_generate_take` so HD renders do not fall back to `704x480`. When `runner_id` is omitted, the control plane automatically routes jobs to online runners whose installed `.safetensors` models and `available_loras` match the request. Before final assembly, call `rti_inspect_take` to generate a 12-frame contact sheet, audio preview, exact duration, and `motion_yavg` score. Use `rti_stitch_takes` with `subtitles` cues to burn in styled post-production captions (runs locally on `server/` or as a runner-side FFmpeg job on Cloud MCP).',
   '- Align durations to the 17k+5 frame grid at 24 fps (~5.17s, 10.13s, 15.08s) and resolutions to multiples of 32 (e.g. 960x544, 1280x704, 1344x768).',
   '- Strictly .safetensors-only; never specify .ckpt/.pt/.bin/.pth/.pickle.'
 ].join('\n');
@@ -99,6 +101,20 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: 'string',
           enum: ['16:9', '9:16', '1:1', '2.39:1'],
           description: 'Aspect ratio framing (default: "16:9")'
+        },
+        width: {
+          type: 'integer',
+          minimum: 256,
+          maximum: 2048,
+          description:
+            'Explicit output video width in pixels (multiple of 32, e.g. 960, 1280, or 1344 for HD; overrides aspect_ratio default 704x480).'
+        },
+        height: {
+          type: 'integer',
+          minimum: 256,
+          maximum: 2048,
+          description:
+            'Explicit output video height in pixels (multiple of 32, e.g. 544, 704, or 768 for HD; overrides aspect_ratio default 704x480).'
         },
         camera_movement: {
           type: 'string',
@@ -458,6 +474,32 @@ export const MCP_TOOLS: McpToolDefinition[] = [
             }
           }
         },
+        subtitles: {
+          type: 'array',
+          description:
+            'Optional timed post-production subtitle cues burned into the stitched MP4 via ASS styling (never rely on AI-rendered text for dialogue captions).',
+          items: {
+            type: 'object',
+            required: ['start_sec', 'end_sec', 'text'],
+            properties: {
+              start_sec: { type: 'number', description: 'Cue start timestamp in seconds on the stitched timeline' },
+              end_sec: { type: 'number', description: 'Cue end timestamp in seconds on the stitched timeline' },
+              text: { type: 'string', description: 'Subtitle line text' },
+              speaker: { type: 'string', description: 'Optional speaker name for consistent color-tinted outline styling' },
+              style: { type: 'string', enum: ['default', 'emphasis', 'whisper'] }
+            }
+          }
+        },
+        subtitle_font_size: {
+          type: 'integer',
+          minimum: 16,
+          maximum: 96,
+          description: 'Optional ASS subtitle font size (auto-scaled to output resolution if omitted)'
+        },
+        runner_id: {
+          type: 'string',
+          description: 'Optional target runner ID when dispatching runner-side FFmpeg stitching (e.g. via Cloud MCP)'
+        },
         upscale_4k_16_9: { type: 'boolean' },
         upscale_with_seedvr2: { type: 'boolean' },
         upscale_model_id: { type: 'string' },
@@ -503,6 +545,60 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         title: { type: 'string' },
         transition: { type: 'string', enum: ['cut', 'crossfade'] },
         crossfade_duration_sec: { type: 'number' }
+      }
+    }
+  },
+  {
+    name: 'rti_prepare_webrtc_upload',
+    description:
+      'Negotiate a zero-server-bandwidth WebRTC P2P DataChannel asset upload to one or more online GPU runners. Returns signaling metadata and exact DataChannel handshake parameters — NEVER transfers file bytes through the MCP server.',
+    inputSchema: {
+      type: 'object',
+      required: ['asset_id'],
+      properties: {
+        asset_id: {
+          type: 'string',
+          description: 'Target filename inside the runner enclave (filename-only, e.g. "ref_hero.png" or "voice_ref.wav")'
+        },
+        runner_id: {
+          type: 'string',
+          description: 'Optional specific online runner ID (defaults to all online runners if omitted and all_runners is true, or the first online runner)'
+        },
+        runner_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of runner IDs to stage the same reference asset across multiple GPUs via P2P WebRTC'
+        },
+        all_runners: {
+          type: 'boolean',
+          description: 'When true, include all online runners in the returned P2P WebRTC staging plan'
+        },
+        content_type: {
+          type: 'string',
+          description: 'Optional MIME type hint (e.g. "image/png", "audio/wav")'
+        },
+        normalize_audio_32k: {
+          type: 'boolean',
+          description:
+            'When true for audio uploads, instruct the runner to automatically normalize the uploaded clip to a clean 32 kHz stereo <= 15s PCM WAV inside its enclave right after SHA-256 verification.'
+        }
+      }
+    }
+  },
+  {
+    name: 'rti_inspect_take',
+    description:
+      'Run closed-loop visual and audio QA on a completed take/asset: extracts a contact-sheet PNG grid (default 4x3 = 12 frames), an MP3 audio preview, exact ffprobe duration/dimensions, and optional tblend frame-difference motion score (motion_yavg). Runs locally on self-hosted server or as a runner-side job on Cloud MCP.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        take_id: { type: 'string', description: 'Completed take ID to inspect' },
+        asset_id: { type: 'string', description: 'Direct asset filename (alternative to take_id)' },
+        grid_cols: { type: 'integer', minimum: 2, maximum: 8, description: 'Contact sheet columns (default 4)' },
+        grid_rows: { type: 'integer', minimum: 2, maximum: 6, description: 'Contact sheet rows (default 3)' },
+        extract_audio: { type: 'boolean', description: 'Extract MP3 audio preview for vocal/SFX audit (default true)' },
+        compute_motion: { type: 'boolean', description: 'Compute tblend frame-difference YAVG motion score (default true)' },
+        runner_id: { type: 'string', description: 'Optional runner ID when dispatching runner-side QA inspection' }
       }
     }
   },

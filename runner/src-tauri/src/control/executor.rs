@@ -19,6 +19,8 @@ pub async fn process_job(
             execute_generation_job(plane, job).await
         }
         "render_episode" => execute_render_episode_job(plane, job).await,
+        "stitch_takes" => execute_stitch_takes_job(plane, job).await,
+        "inspect_take" => execute_inspect_take_job(plane, job).await,
         _ => Ok(()),
     }
 }
@@ -1065,6 +1067,551 @@ async fn execute_render_episode_job(
                 }),
             };
             let _ = post_metadata(plane, msg).await;
+        }
+    }
+    Ok(())
+}
+
+fn format_ass_timestamp(sec: f64) -> String {
+    let clamped = if sec.is_finite() && sec > 0.0 { sec } else { 0.0 };
+    let total_cs = (clamped * 100.0).round() as u64;
+    let cs = total_cs % 100;
+    let total_s = total_cs / 100;
+    let s = total_s % 60;
+    let total_m = total_s / 60;
+    let m = total_m % 60;
+    let h = total_m / 60;
+    format!("{h}:{m:02}:{s:02}.{cs:02}")
+}
+
+fn escape_ass_text(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('{', "\\{")
+        .replace('}', "\\}")
+        .replace("\r\n", "\\N")
+        .replace('\n', "\\N")
+}
+
+fn escape_ffmpeg_filter_path(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    s.replace(':', "\\:").replace('\'', "\\'")
+}
+
+fn build_ass_subtitles(
+    cues: &[serde_json::Value],
+    width: usize,
+    height: usize,
+    font_size_opt: Option<usize>,
+) -> String {
+    let base_fs = font_size_opt
+        .unwrap_or_else(|| ((height as f64) * 0.054).round().clamp(24.0, 56.0) as usize);
+    let emp_fs = ((base_fs as f64) * 1.15).round() as usize;
+    let mut out = format!(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: {width}\nPlayResY: {height}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n\
+[V4+ Styles]\n\
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+Style: Default,Arial,{base_fs},&H00FFFFFF,&H000000FF,&H00201010,&H80000000,-1,0,0,0,100,100,0,0,1,3.0,1.5,2,60,60,34,1\n\
+Style: Emphasis,Arial,{emp_fs},&H00FFE6FF,&H000000FF,&H00581038,&H90000000,-1,0,0,0,100,100,1.2,0,1,3.5,2.0,2,60,60,34,1\n\
+Style: Whisper,Arial,{base_fs},&H00FFF0FA,&H000000FF,&H00380838,&H80000000,0,-1,0,0,100,100,0,0,1,2.5,1.5,2,60,60,34,1\n\n\
+[Events]\n\
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    );
+    for cue in cues {
+        let start = cue.get("start_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let end = cue.get("end_sec").and_then(|v| v.as_f64()).unwrap_or(start + 2.0);
+        let text = cue.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if text.is_empty() || end <= start {
+            continue;
+        }
+        let speaker = cue
+            .get("speaker")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Speaker")
+            .replace(',', " ");
+        let style = match cue.get("style").and_then(|v| v.as_str()).unwrap_or("default") {
+            "emphasis" => "Emphasis",
+            "whisper" => "Whisper",
+            _ => "Default",
+        };
+        out.push_str(&format!(
+            "Dialogue: 0,{},{},{},{},0,0,0,,{}\n",
+            format_ass_timestamp(start),
+            format_ass_timestamp(end),
+            style,
+            speaker,
+            escape_ass_text(text)
+        ));
+    }
+    out
+}
+
+/// Runner-side FFmpeg stitching (`job_type: "stitch_takes"`) supporting Cloud MCP users
+/// with zero media bytes traversing the MCP server. Supports hard cuts, per-clip trims/mutes,
+/// EBU R128 loudnorm, micro-fades, sidechain-ducked OST, and burned-in ASS subtitles.
+async fn execute_stitch_takes_job(
+    plane: &dyn ControlPlane,
+    job: &crate::model::Job,
+) -> Result<(), ControlError> {
+    let take_id = job
+        .payload
+        .get("take_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let enclave_root = crate::enclave::get_enclave_dir().map_err(|_| ControlError::Persistence)?;
+    let raw_clips = job
+        .payload
+        .get("clips")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut resolved_clips: Vec<(PathBuf, Option<f64>, Option<f64>, bool, bool)> = Vec::new();
+    for clip in &raw_clips {
+        let asset = clip
+            .get("asset_id")
+            .or_else(|| clip.get("take_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let cleaned = asset.trim().strip_prefix("/assets/").unwrap_or(asset.trim());
+        if let Ok(path) = crate::enclave::resolve_safe_path(&enclave_root, cleaned) {
+            if path.is_file() {
+                let trim_start = clip.get("trim_start").and_then(|v| v.as_f64());
+                let trim_end = clip.get("trim_end").and_then(|v| v.as_f64());
+                let dedup = clip.get("dedup_first_frame").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mute = clip.get("mute_audio").and_then(|v| v.as_bool()).unwrap_or(false);
+                resolved_clips.push((path, trim_start, trim_end, dedup, mute));
+            }
+        }
+    }
+
+    if resolved_clips.is_empty() {
+        let _ = post_metadata(
+            plane,
+            RunnerMessageRequest {
+                client_message_id: format!("fail-stitch-{}", job.id),
+                kind: "job_failed".to_string(),
+                payload: serde_json::json!({
+                    "job_id": job.id,
+                    "take_id": take_id,
+                    "status": "failed",
+                    "error": "No valid clip files found in runner enclave for stitch_takes",
+                }),
+            },
+        )
+        .await;
+        return Ok(());
+    }
+
+    let score_path: Option<PathBuf> = job
+        .payload
+        .get("score_audio_asset_id")
+        .and_then(|v| v.as_str())
+        .and_then(|raw| {
+            let cleaned = raw.trim().strip_prefix("/assets/").unwrap_or(raw.trim());
+            crate::enclave::resolve_safe_path(&enclave_root, cleaned)
+                .ok()
+                .filter(|p| p.is_file())
+        });
+    let normalize_audio = job
+        .payload
+        .get("normalize_audio")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let micro_fade = job
+        .payload
+        .get("audio_micro_fade_sec")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.035)
+        .clamp(0.0, 0.15);
+    let score_volume_db = job
+        .payload
+        .get("score_volume_db")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(-12.0)
+        .clamp(-48.0, 12.0);
+    let ducking = job.payload.get("ducking").and_then(|v| v.as_bool()).unwrap_or(true);
+    let subtitles: Vec<serde_json::Value> = job
+        .payload
+        .get("subtitles")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let subtitle_font_size = job
+        .payload
+        .get("subtitle_font_size")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+
+    let output_filename = format!("stitched_{}.mp4", uuid::Uuid::new_v4().simple());
+    let output_path = enclave_root.join(&output_filename);
+    let enclave_clone = enclave_root.clone();
+    let output_clone = output_path.clone();
+
+    let stitch_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let ffmpeg_bin = crate::inference::ffmpeg::resolve_ffmpeg_bin();
+        let (target_w, target_h) =
+            crate::inference::minimax_pipeline::probe_media_dimensions(&resolved_clips[0].0)
+                .unwrap_or((1280, 704));
+
+        let mut args: Vec<String> = vec!["-y".into(), "-v".into(), "error".into()];
+        let mut fc: Vec<String> = Vec::new();
+        let mut concat_in = String::new();
+        let mut total_dur = 0.0_f64;
+
+        for (i, (path, trim_start, trim_end, dedup, mute)) in resolved_clips.iter().enumerate() {
+            args.push("-i".into());
+            args.push(path.to_string_lossy().to_string());
+            let probed = crate::inference::probe_media_duration_secs(path).unwrap_or(5.0);
+            let start = (trim_start.unwrap_or(0.0) + if *dedup { 1.0 / 24.0 } else { 0.0 }).max(0.0);
+            let end = trim_end.filter(|e| *e > start).unwrap_or(probed).min(probed);
+            let dur = (end - start).max(0.25);
+            total_dur += dur;
+
+            fc.push(format!(
+                "[{i}:v]trim=start={start:.4}:end={end:.4},setpts=PTS-STARTPTS,fps=24,scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{i}]"
+            ));
+            if *mute {
+                fc.push(format!(
+                    "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{dur:.4},asetpts=PTS-STARTPTS[a{i}]"
+                ));
+            } else {
+                let ln = if normalize_audio {
+                    format!(",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo,atrim=0:{dur:.4},asetpts=PTS-STARTPTS")
+                } else {
+                    String::new()
+                };
+                let mf = if micro_fade > 0.0 && dur > micro_fade * 3.0 {
+                    format!(
+                        ",afade=t=in:st=0:d={micro_fade:.3},afade=t=out:st={:.3}:d={micro_fade:.3}",
+                        (dur - micro_fade).max(0.0)
+                    )
+                } else {
+                    String::new()
+                };
+                fc.push(format!(
+                    "[{i}:a]atrim=start={start:.4}:end={end:.4},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo{ln}{mf}[a{i}]"
+                ));
+            }
+            concat_in.push_str(&format!("[v{i}][a{i}]"));
+        }
+
+        let score_idx = if let Some(ref sp) = score_path {
+            let idx = resolved_clips.len();
+            args.push("-i".into());
+            args.push(sp.to_string_lossy().to_string());
+            Some(idx)
+        } else {
+            None
+        };
+
+        fc.push(format!(
+            "{concat_in}concat=n={}:v=1:a=1[vcat][acat]",
+            resolved_clips.len()
+        ));
+
+        let temp_ass = if !subtitles.is_empty() {
+            let ass_path = enclave_clone.join(format!(".sub_{}.ass", uuid::Uuid::new_v4().simple()));
+            let ass_content = build_ass_subtitles(&subtitles, target_w, target_h, subtitle_font_size);
+            std::fs::write(&ass_path, ass_content).map_err(|e| format!("Failed writing ASS file: {e}"))?;
+            let esc = escape_ffmpeg_filter_path(&ass_path);
+            fc.push(format!("[vcat]ass='{esc}',format=yuv420p[vout]"));
+            Some(ass_path)
+        } else {
+            fc.push("[vcat]format=yuv420p[vout]".into());
+            None
+        };
+
+        let final_a = if let Some(si) = score_idx {
+            let fade_st = (total_dur - 2.0).max(0.0);
+            fc.push(format!(
+                "[{si}:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=0:{total_dur:.3},asetpts=PTS-STARTPTS,volume={score_volume_db:.1}dB,afade=t=in:st=0:d=0.6,afade=t=out:st={fade_st:.3}:d=2.0[bgm]"
+            ));
+            if ducking {
+                fc.push("[acat]asplit=2[voice][sc]".into());
+                fc.push("[bgm][sc]sidechaincompress=threshold=0.03:ratio=4:attack=25:release=350:makeup=1[bgm_duck]".into());
+                fc.push("[voice][bgm_duck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]".into());
+            } else {
+                fc.push("[acat][bgm]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]".into());
+            }
+            "[aout]"
+        } else {
+            "[acat]"
+        };
+
+        args.extend([
+            "-filter_complex".into(),
+            fc.join(";"),
+            "-map".into(),
+            "[vout]".into(),
+            "-map".into(),
+            final_a.into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "fast".into(),
+            "-crf".into(),
+            "17".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            output_clone.to_string_lossy().to_string(),
+        ]);
+
+        let out = std::process::Command::new(&ffmpeg_bin)
+            .args(&args)
+            .output()
+            .map_err(|e| format!("Failed launching ffmpeg ({ffmpeg_bin}): {e}"))?;
+        if let Some(ass) = temp_ass {
+            let _ = std::fs::remove_file(ass);
+        }
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("ffmpeg stitch_takes failed: {}", stderr.trim()));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| ControlError::Persistence)?;
+
+    match stitch_res {
+        Ok(()) => {
+            let _ = post_metadata(
+                plane,
+                RunnerMessageRequest {
+                    client_message_id: format!("done-stitch-{}", job.id),
+                    kind: "job_complete".to_string(),
+                    payload: serde_json::json!({
+                        "job_id": job.id,
+                        "take_id": take_id,
+                        "asset_id": output_filename,
+                        "status": "completed",
+                    }),
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            let _ = post_metadata(
+                plane,
+                RunnerMessageRequest {
+                    client_message_id: format!("fail-stitch-{}", job.id),
+                    kind: "job_failed".to_string(),
+                    payload: serde_json::json!({
+                        "job_id": job.id,
+                        "take_id": take_id,
+                        "status": "failed",
+                        "error": err,
+                    }),
+                },
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
+/// Runner-side closed-loop QA inspection (`job_type: "inspect_take"`): generates a contact sheet PNG,
+/// optional MP3 audio preview, exact ffprobe metrics, and tblend frame-difference motion YAVG inside
+/// the runner enclave (zero media bytes traverse the MCP server).
+async fn execute_inspect_take_job(
+    plane: &dyn ControlPlane,
+    job: &crate::model::Job,
+) -> Result<(), ControlError> {
+    let take_id = job
+        .payload
+        .get("take_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let asset_id = job
+        .payload
+        .get("asset_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let grid_cols = job.payload.get("grid_cols").and_then(|v| v.as_u64()).unwrap_or(4).clamp(2, 8) as usize;
+    let grid_rows = job.payload.get("grid_rows").and_then(|v| v.as_u64()).unwrap_or(3).clamp(2, 6) as usize;
+    let extract_audio = job.payload.get("extract_audio").and_then(|v| v.as_bool()).unwrap_or(true);
+    let compute_motion = job.payload.get("compute_motion").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    let enclave_root = crate::enclave::get_enclave_dir().map_err(|_| ControlError::Persistence)?;
+    let cleaned = asset_id.strip_prefix("/assets/").unwrap_or(&asset_id);
+    let media_path = match crate::enclave::resolve_safe_path(&enclave_root, cleaned) {
+        Ok(p) if p.is_file() => p,
+        _ => {
+            let _ = post_metadata(
+                plane,
+                RunnerMessageRequest {
+                    client_message_id: format!("fail-inspect-{}", job.id),
+                    kind: "job_failed".to_string(),
+                    payload: serde_json::json!({
+                        "job_id": job.id,
+                        "take_id": take_id,
+                        "status": "failed",
+                        "error": format!("Asset '{asset_id}' not found in runner enclave"),
+                    }),
+                },
+            )
+            .await;
+            return Ok(());
+        }
+    };
+
+    let enclave_clone = enclave_root.clone();
+    let inspect_res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let ffmpeg_bin = crate::inference::ffmpeg::resolve_ffmpeg_bin();
+        let dur = crate::inference::probe_media_duration_secs(&media_path).unwrap_or(5.0).max(0.25);
+        let (width, height) =
+            crate::inference::minimax_pipeline::probe_media_dimensions(&media_path).unwrap_or((0, 0));
+        let size_bytes = std::fs::metadata(&media_path).map(|m| m.len()).unwrap_or(0);
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let strip_name = format!("inspect_strip_{token}.png");
+        let strip_path = enclave_clone.join(&strip_name);
+        let total_frames = (grid_cols * grid_rows) as f64;
+        let fps = (total_frames / dur).max(0.1);
+
+        let strip_out = std::process::Command::new(&ffmpeg_bin)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                &media_path.to_string_lossy(),
+                "-vf",
+                &format!("fps={fps:.5},scale=320:176:force_original_aspect_ratio=decrease,pad=320:176:(ow-iw)/2:(oh-ih)/2,tile={grid_cols}x{grid_rows}:padding=4:color=black"),
+                "-frames:v",
+                "1",
+                &strip_path.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("Failed launching ffmpeg for contact sheet: {e}"))?;
+        if !strip_out.status.success() {
+            return Err(format!(
+                "Contact sheet extraction failed: {}",
+                String::from_utf8_lossy(&strip_out.stderr).trim()
+            ));
+        }
+
+        let audio_preview_name = if extract_audio {
+            let mp3_name = format!("inspect_audio_{token}.mp3");
+            let mp3_path = enclave_clone.join(&mp3_name);
+            let ok = std::process::Command::new(&ffmpeg_bin)
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    &media_path.to_string_lossy(),
+                    "-vn",
+                    "-c:a",
+                    "libmp3lame",
+                    "-q:a",
+                    "3",
+                    &mp3_path.to_string_lossy(),
+                ])
+                .status()
+                .map(|s| s.success() && mp3_path.is_file())
+                .unwrap_or(false);
+            if ok { Some(mp3_name) } else { None }
+        } else {
+            None
+        };
+
+        let motion_yavg = if compute_motion {
+            let out = std::process::Command::new(&ffmpeg_bin)
+                .args([
+                    "-i",
+                    &media_path.to_string_lossy(),
+                    "-vf",
+                    "tblend=all_mode=difference,signalstats,metadata=print:key=lavfi.signalstats.YAVG",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .output()
+                .ok();
+            out.and_then(|o| {
+                let text = String::from_utf8_lossy(&o.stderr);
+                let mut sum = 0.0_f64;
+                let mut count = 0_usize;
+                for line in text.lines() {
+                    if let Some(pos) = line.find("YAVG=") {
+                        let rest = &line[pos + 5..];
+                        let num_str = rest.split_whitespace().next().unwrap_or("");
+                        if let Ok(v) = num_str.parse::<f64>() {
+                            if v.is_finite() {
+                                sum += v;
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+                if count > 0 { Some(((sum / count as f64) * 100.0).round() / 100.0) } else { None }
+            })
+        } else {
+            None
+        };
+
+        Ok(serde_json::json!({
+            "contact_sheet_asset_id": strip_name,
+            "audio_preview_asset_id": audio_preview_name,
+            "duration_sec": (dur * 1000.0).round() / 1000.0,
+            "width": width,
+            "height": height,
+            "size_bytes": size_bytes,
+            "motion_yavg": motion_yavg,
+        }))
+    })
+    .await
+    .map_err(|_| ControlError::Persistence)?;
+
+    match inspect_res {
+        Ok(report) => {
+            let strip_id = report
+                .get("contact_sheet_asset_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let _ = post_metadata(
+                plane,
+                RunnerMessageRequest {
+                    client_message_id: format!("done-inspect-{}", job.id),
+                    kind: "job_complete".to_string(),
+                    payload: serde_json::json!({
+                        "job_id": job.id,
+                        "take_id": take_id,
+                        "asset_id": strip_id,
+                        "status": "completed",
+                        "inspection": report,
+                    }),
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            let _ = post_metadata(
+                plane,
+                RunnerMessageRequest {
+                    client_message_id: format!("fail-inspect-{}", job.id),
+                    kind: "job_failed".to_string(),
+                    payload: serde_json::json!({
+                        "job_id": job.id,
+                        "take_id": take_id,
+                        "status": "failed",
+                        "error": err,
+                    }),
+                },
+            )
+            .await;
         }
     }
     Ok(())

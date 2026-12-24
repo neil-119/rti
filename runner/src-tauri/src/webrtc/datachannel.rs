@@ -241,6 +241,7 @@ pub struct ActiveUpload {
     pub target_path: PathBuf,
     pub file: File,
     pub last_activity: std::time::Instant,
+    pub normalize_audio_32k: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -431,6 +432,11 @@ impl DataChannelHandler {
                 let temp_name = format!(".{}.{}.part", id, upload_token);
                 let temp_path = target_path.with_file_name(&temp_name);
 
+                let normalize_audio_32k = json
+                    .get("normalize_audio_32k")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
                 match std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -447,10 +453,14 @@ impl DataChannelHandler {
                             target_path,
                             file: f,
                             last_activity: std::time::Instant::now(),
+                            normalize_audio_32k,
                         });
-                        HandlerResponse::Text(
-                            serde_json::json!({ "action": "upload_ready", "id": id }).to_string(),
-                        )
+                        let ready_msg = if normalize_audio_32k {
+                            serde_json::json!({ "action": "upload_ready", "id": id, "normalize_audio_32k": true })
+                        } else {
+                            serde_json::json!({ "action": "upload_ready", "id": id })
+                        };
+                        HandlerResponse::Text(ready_msg.to_string())
                     }
                     Err(e) => HandlerResponse::Text(
                         serde_json::json!({ "action": "error", "message": format!("File create error: {}", e) }).to_string(),
@@ -507,15 +517,28 @@ impl DataChannelHandler {
                         serde_json::json!({ "action": "error", "message": format!("Rename error: {}", e) }).to_string(),
                     )
                 } else {
+                    let mut normalized_id: Option<String> = None;
+                    let mut normalize_error: Option<String> = None;
+                    if upload.normalize_audio_32k {
+                        match normalize_audio_to_32k_wav(&self.assets_dir, &upload.target_path, id) {
+                            Ok(norm_name) => normalized_id = Some(norm_name),
+                            Err(err) => normalize_error = Some(err),
+                        }
+                    }
                     let meta = self.get_single_asset_meta(&upload.target_path, id);
-                    HandlerResponse::Text(
-                        serde_json::json!({
-                            "action": "asset_uploaded",
-                            "asset": meta,
-                            "success": true,
-                            "sha256": computed_sha256
-                        }).to_string(),
-                    )
+                    let mut resp = serde_json::json!({
+                        "action": "asset_uploaded",
+                        "asset": meta,
+                        "success": true,
+                        "sha256": computed_sha256
+                    });
+                    if let Some(ref norm) = normalized_id {
+                        resp["normalized_id"] = serde_json::Value::String(norm.clone());
+                    }
+                    if let Some(ref err) = normalize_error {
+                        resp["normalize_warning"] = serde_json::Value::String(err.clone());
+                    }
+                    HandlerResponse::Text(resp.to_string())
                 }
             }
             "upload_cancel" => {
@@ -637,6 +660,58 @@ impl DataChannelHandler {
             path: Some(path.to_string_lossy().to_string()),
         })
     }
+}
+
+/// Normalizes an uploaded audio reference inside the runner enclave to a clean
+/// true 32 kHz stereo <= 15.0s PCM WAV (`<stem>_32k.wav`) for MiniMax-H3 Ref2VA voice cloning.
+fn normalize_audio_to_32k_wav(
+    assets_dir: &Path,
+    source_path: &Path,
+    asset_id: &str,
+) -> Result<String, String> {
+    let stem = Path::new(asset_id)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("voice_ref");
+    let norm_name = if stem.ends_with("_32k") {
+        format!("{stem}.wav")
+    } else {
+        format!("{stem}_32k.wav")
+    };
+    let dest_path = crate::enclave::resolve_safe_path(assets_dir, &norm_name)
+        .map_err(|e| format!("Invalid normalized audio path: {e}"))?;
+    let temp_dest = dest_path.with_file_name(format!(".{}.{}.wav", norm_name, uuid::Uuid::new_v4().simple()));
+    let ffmpeg_bin = crate::inference::ffmpeg::resolve_ffmpeg_bin();
+    let status = std::process::Command::new(&ffmpeg_bin)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            &source_path.to_string_lossy(),
+            "-vn",
+            "-t",
+            "15.0",
+            "-af",
+            "loudnorm=I=-16:TP=-1.5:LRA=11",
+            "-ar",
+            "32000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            &temp_dest.to_string_lossy(),
+        ])
+        .status()
+        .map_err(|e| format!("Failed to launch ffmpeg ({ffmpeg_bin}): {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&temp_dest);
+        return Err(format!("ffmpeg 32kHz normalization exited with status {status}"));
+    }
+    std::fs::rename(&temp_dest, &dest_path)
+        .map_err(|e| format!("Failed finalizing normalized WAV: {e}"))?;
+    Ok(norm_name)
 }
 
 impl Drop for DataChannelHandler {

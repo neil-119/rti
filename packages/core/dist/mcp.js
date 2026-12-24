@@ -1,4 +1,5 @@
 import { MCP_PROTOCOL_VERSION, MCP_TOOLS, mcpToolError, RTI_MCP_INSTRUCTIONS, SAFETENSORS_MODEL_CATALOG, validateSafetensorsModelId, validateSafetensorsPolicy, validateToolArgs } from '@rti/protocol';
+import { buildWebRtcUploadPlan, selectRunnerForJob } from './routing.js';
 export const CORE_MCP_TOOL_NAMES = new Set([
     'rti_list_runners',
     'rti_get_model_catalog',
@@ -7,6 +8,9 @@ export const CORE_MCP_TOOL_NAMES = new Set([
     'rti_edit_image',
     'rti_generate_music',
     'rti_upscale_take',
+    'rti_prepare_webrtc_upload',
+    'rti_inspect_take',
+    'rti_stitch_takes',
     'rti_get_job_status',
     'rti_list_takes',
     'rti_get_asset',
@@ -20,7 +24,9 @@ export const JOB_QUEUE_TOOLS = new Set([
     'rti_generate_image',
     'rti_edit_image',
     'rti_generate_music',
-    'rti_upscale_take'
+    'rti_upscale_take',
+    'rti_inspect_take',
+    'rti_stitch_takes'
 ]);
 export const CORE_MCP_TOOLS = MCP_TOOLS.filter((t) => CORE_MCP_TOOL_NAMES.has(t.name));
 const TOOL_SCHEMA_MAP = new Map(MCP_TOOLS.map((t) => [t.name, t]));
@@ -140,6 +146,32 @@ export async function executeCoreMcpTool(store, auth, baseUrl, name, args) {
                 label,
                 ...(sourceAssetId ? { source_asset_id: sourceAssetId } : {})
             };
+            if (name === 'rti_generate_take') {
+                if (typeof args.width === 'number' && Number.isFinite(args.width)) {
+                    const snappedW = Math.min(2048, Math.max(256, Math.round(args.width / 32) * 32));
+                    payload.width = snappedW;
+                }
+                if (typeof args.height === 'number' && Number.isFinite(args.height)) {
+                    const snappedH = Math.min(2048, Math.max(256, Math.round(args.height / 32) * 32));
+                    payload.height = snappedH;
+                }
+            }
+            const requestedLoras = Array.isArray(args.loras)
+                ? args.loras
+                    .filter((l) => l && typeof l.name === 'string')
+                    .map((l) => ({ name: String(l.name) }))
+                : undefined;
+            const explicitRunnerId = typeof args.runner_id === 'string' && args.runner_id.trim() ? args.runner_id.trim() : null;
+            const runners = await store.listRunners(auth.tenantId);
+            const routing = selectRunnerForJob(runners, {
+                modelId,
+                loras: requestedLoras,
+                jobType: name === 'rti_generate_image' || name === 'rti_edit_image' ? 'image_generate' : 'generate_take',
+                explicitRunnerId
+            });
+            if (routing.missingLoras && routing.missingLoras.length > 0) {
+                throw new Error(routing.reason || `LORA_NOT_INSTALLED: ${routing.missingLoras.join(', ')}`);
+            }
             const take = {
                 id: takeId,
                 tenant_id: auth.tenantId,
@@ -153,14 +185,14 @@ export async function executeCoreMcpTool(store, auth, baseUrl, name, args) {
                 image: null,
                 error_message: null,
                 elapsed_seconds: null,
-                metadata: { tool: name },
+                metadata: { tool: name, routed_runner_id: routing.runnerId },
                 created_at: now,
                 updated_at: now
             };
             const job = {
                 id: jobId,
                 tenant_id: auth.tenantId,
-                runner_id: typeof args.runner_id === 'string' && args.runner_id.trim() ? args.runner_id.trim() : null,
+                runner_id: routing.runnerId,
                 take_id: takeId,
                 job_type: name === 'rti_generate_image' || name === 'rti_edit_image' ? 'image_generate' : 'generate_take',
                 status: 'queued',
@@ -171,6 +203,160 @@ export async function executeCoreMcpTool(store, auth, baseUrl, name, args) {
             };
             await store.createTakeAndJob(take, job);
             return { take, job, status_url: `${baseUrl}/takes/${takeId}` };
+        }
+        case 'rti_prepare_webrtc_upload': {
+            const runners = await store.listRunners(auth.tenantId);
+            return buildWebRtcUploadPlan(runners, baseUrl, args);
+        }
+        case 'rti_inspect_take': {
+            const now = nowSec();
+            const takeId = globalThis.crypto.randomUUID();
+            const jobId = globalThis.crypto.randomUUID();
+            let sourceAssetId = typeof args.asset_id === 'string' && args.asset_id.trim() ? args.asset_id.trim() : '';
+            const sourceTakeId = typeof args.take_id === 'string' && args.take_id.trim() ? args.take_id.trim() : '';
+            if (!sourceAssetId && sourceTakeId) {
+                const src = await store.getTake(sourceTakeId, auth.tenantId);
+                if (!src || !src.image) {
+                    throw new Error(`Source take '${sourceTakeId}' not found or has no completed asset`);
+                }
+                sourceAssetId = String(src.image);
+            }
+            if (!sourceAssetId) {
+                throw new Error('Either take_id or asset_id is required for rti_inspect_take');
+            }
+            const runners = await store.listRunners(auth.tenantId);
+            const explicitRunnerId = typeof args.runner_id === 'string' && args.runner_id.trim() ? args.runner_id.trim() : null;
+            const routing = selectRunnerForJob(runners, { jobType: 'inspect_take', explicitRunnerId });
+            const payload = {
+                take_id: takeId,
+                source_take_id: sourceTakeId || null,
+                asset_id: sourceAssetId,
+                grid_cols: typeof args.grid_cols === 'number' ? Math.max(2, Math.min(8, Math.round(args.grid_cols))) : 4,
+                grid_rows: typeof args.grid_rows === 'number' ? Math.max(2, Math.min(6, Math.round(args.grid_rows))) : 3,
+                extract_audio: args.extract_audio !== false,
+                compute_motion: args.compute_motion !== false
+            };
+            const take = {
+                id: takeId,
+                tenant_id: auth.tenantId,
+                uid: auth.uid,
+                label: `Inspect QA (${sourceAssetId})`,
+                prompt: `QA inspection for ${sourceAssetId}`,
+                model_id: 'ffmpeg-qa.safetensors',
+                status: 'queued',
+                stage: 'Queued for runner QA inspection',
+                progress: 0,
+                image: null,
+                error_message: null,
+                elapsed_seconds: null,
+                metadata: { tool: name, source_asset_id: sourceAssetId, routed_runner_id: routing.runnerId },
+                created_at: now,
+                updated_at: now
+            };
+            const job = {
+                id: jobId,
+                tenant_id: auth.tenantId,
+                runner_id: routing.runnerId,
+                take_id: takeId,
+                job_type: 'inspect_take',
+                status: 'queued',
+                priority: 1,
+                payload,
+                created_at: now,
+                updated_at: now
+            };
+            await store.createTakeAndJob(take, job);
+            return {
+                mode: 'runner_job',
+                take,
+                job,
+                status_url: `${baseUrl}/takes/${takeId}`,
+                note: 'QA artifacts (contact sheet PNG & MP3 audio preview) stay on your GPU runner enclave and stream P2P via WebRTC.'
+            };
+        }
+        case 'rti_stitch_takes': {
+            const now = nowSec();
+            const takeId = globalThis.crypto.randomUUID();
+            const jobId = globalThis.crypto.randomUUID();
+            const rawClips = Array.isArray(args.clips) ? args.clips : [];
+            const rawTakeIds = Array.isArray(args.take_ids) ? args.take_ids.map(String) : [];
+            if (rawClips.length === 0 && rawTakeIds.length === 0) {
+                throw new Error('Either take_ids or clips array must contain at least one take ID or asset.');
+            }
+            const resolvedClips = [];
+            if (rawClips.length > 0) {
+                for (const c of rawClips) {
+                    let assetId = typeof c.asset_id === 'string' && c.asset_id.trim() ? c.asset_id.trim() : '';
+                    const refTake = typeof c.take_id === 'string' && c.take_id.trim() ? c.take_id.trim() : '';
+                    if (!assetId && refTake) {
+                        const src = await store.getTake(refTake, auth.tenantId);
+                        assetId = src?.image ? String(src.image) : refTake;
+                    }
+                    if (!assetId)
+                        throw new Error('Each clip must specify take_id or asset_id');
+                    resolvedClips.push({ ...c, asset_id: assetId });
+                }
+            }
+            else {
+                for (const id of rawTakeIds) {
+                    const src = await store.getTake(id, auth.tenantId);
+                    resolvedClips.push({ asset_id: src?.image ? String(src.image) : id });
+                }
+            }
+            let scoreAssetId;
+            if (typeof args.score_audio_asset_id === 'string' && args.score_audio_asset_id.trim()) {
+                const ref = args.score_audio_asset_id.trim();
+                const src = await store.getTake(ref, auth.tenantId);
+                scoreAssetId = src?.image ? String(src.image) : ref;
+            }
+            const runners = await store.listRunners(auth.tenantId);
+            const explicitRunnerId = typeof args.runner_id === 'string' && args.runner_id.trim() ? args.runner_id.trim() : null;
+            const routing = selectRunnerForJob(runners, { jobType: 'stitch_takes', explicitRunnerId });
+            const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : 'Stitched Master Cut';
+            const payload = {
+                ...args,
+                take_id: takeId,
+                label,
+                clips: resolvedClips,
+                ...(scoreAssetId ? { score_audio_asset_id: scoreAssetId } : {})
+            };
+            const take = {
+                id: takeId,
+                tenant_id: auth.tenantId,
+                uid: auth.uid,
+                label,
+                prompt: `Runner-side FFmpeg stitch (${resolvedClips.length} clips)`,
+                model_id: 'ffmpeg-stitch.safetensors',
+                status: 'queued',
+                stage: 'Queued for runner FFmpeg stitch',
+                progress: 0,
+                image: null,
+                error_message: null,
+                elapsed_seconds: null,
+                metadata: { tool: name, clip_count: resolvedClips.length, routed_runner_id: routing.runnerId },
+                created_at: now,
+                updated_at: now
+            };
+            const job = {
+                id: jobId,
+                tenant_id: auth.tenantId,
+                runner_id: routing.runnerId,
+                take_id: takeId,
+                job_type: 'stitch_takes',
+                status: 'queued',
+                priority: 1,
+                payload,
+                created_at: now,
+                updated_at: now
+            };
+            await store.createTakeAndJob(take, job);
+            return {
+                mode: 'runner_job',
+                take,
+                job,
+                status_url: `${baseUrl}/takes/${takeId}`,
+                note: 'Stitching runs locally via FFmpeg on your GPU runner (zero media bytes traverse the Cloud MCP server).'
+            };
         }
         case 'rti_get_job_status': {
             const id = String(args.id || '').trim();

@@ -1,4 +1,9 @@
-import { createMcpJsonRpcHandler, resolveDefaultModelId } from '@rti/core';
+import {
+  buildWebRtcUploadPlan,
+  createMcpJsonRpcHandler,
+  resolveDefaultModelId,
+  selectRunnerForJob
+} from '@rti/core';
 import {
   AuthContext,
   MCP_PROTOCOL_VERSION,
@@ -22,11 +27,13 @@ import {
   ClipTrimOptions,
   extractContinuationState,
   extractThumbnailFrame,
+  inspectMediaFile,
   normalizeClipTransition,
   probeClipInfo,
   resolveAssetPath,
   ScoreMuteRange,
-  stitchVideoFiles
+  stitchVideoFiles,
+  SubtitleCue
 } from './stitcher.js';
 import {
   renderSequenceStitcherWidget,
@@ -242,6 +249,35 @@ function handleGenerateTake(ctx: McpExecutionContext, args: Record<string, unkno
     payload.reference_audio_path = args.reference_audio_path;
     payload.reference_audio = args.reference_audio_path;
   }
+  if (Array.isArray(args.reference_audio_paths) && args.reference_audio_paths.length > 0) {
+    payload.reference_audio_paths = args.reference_audio_paths
+      .map((v) => String(v).trim())
+      .filter(Boolean)
+      .slice(0, 3);
+  }
+  if (Array.isArray(args.loras) && args.loras.length > 0) {
+    for (const entry of args.loras) {
+      if (!entry || typeof entry !== 'object') {
+        throw new Error('Each entry in loras must be an object with a .safetensors name');
+      }
+      const lora = entry as Record<string, unknown>;
+      const loraName = typeof lora.name === 'string' ? lora.name.trim() : '';
+      if (!loraName || loraName.includes('/') || loraName.includes('\\') || loraName.includes('..')) {
+        throw new Error(`Invalid LoRA name '${loraName}': filename-only .safetensors names are required`);
+      }
+      assertSafetensorsPolicy({ model_id: loraName });
+    }
+    payload.loras = args.loras;
+  }
+  if (typeof args.video_shift === 'number' && Number.isFinite(args.video_shift)) {
+    payload.video_shift = Math.min(20.0, Math.max(1.0, args.video_shift));
+  }
+  if (typeof args.audio_shift === 'number' && Number.isFinite(args.audio_shift)) {
+    payload.audio_shift = Math.min(10.0, Math.max(1.0, args.audio_shift));
+  }
+  if (typeof args.sampler === 'string' && args.sampler.trim()) {
+    payload.sampler = args.sampler.trim().toLowerCase();
+  }
   if (typeof args.reference_audio_tail_path === 'string') {
     payload.reference_audio_tail_path = args.reference_audio_tail_path;
     payload.reference_audio_tail = args.reference_audio_tail_path;
@@ -319,10 +355,14 @@ function handleGenerateTake(ctx: McpExecutionContext, args: Record<string, unkno
     payload.steps = fl === '4step' ? 4 : fl === '8step' ? 8 : 50;
   }
   if (typeof args.width === 'number' && Number.isFinite(args.width)) {
-    payload.width = Math.min(4096, Math.max(256, Math.round(args.width)));
+    payload.width = isNonVideoModel
+      ? Math.min(4096, Math.max(256, Math.round(args.width)))
+      : Math.min(2048, Math.max(256, Math.round(args.width / 32) * 32));
   }
   if (typeof args.height === 'number' && Number.isFinite(args.height)) {
-    payload.height = Math.min(4096, Math.max(256, Math.round(args.height)));
+    payload.height = isNonVideoModel
+      ? Math.min(4096, Math.max(256, Math.round(args.height)))
+      : Math.min(2048, Math.max(256, Math.round(args.height / 32) * 32));
   }
   if (typeof args.pixel_budget === 'number' && Number.isFinite(args.pixel_budget)) {
     payload.pixel_budget = Math.min(4096 * 4096, Math.max(256 * 256, Math.round(args.pixel_budget)));
@@ -420,12 +460,29 @@ function handleGenerateTake(ctx: McpExecutionContext, args: Record<string, unkno
   }
   if (typeof args.quant === 'string' && args.quant.trim()) payload.quant = args.quant.trim();
 
+  const requestedLoras = Array.isArray(payload.loras)
+    ? (payload.loras as Array<Record<string, unknown>>)
+        .filter((l) => l && typeof l.name === 'string')
+        .map((l) => ({ name: String(l.name) }))
+    : undefined;
+  const explicitRunnerId =
+    typeof args.runner_id === 'string' && args.runner_id.trim() ? args.runner_id.trim() : null;
+  const routing = selectRunnerForJob(ctx.db.listRunners(ctx.tenantId), {
+    modelId,
+    loras: requestedLoras,
+    jobType: isSenseNova ? 'image_generate' : 'generate_take',
+    explicitRunnerId
+  });
+  if (routing.missingLoras && routing.missingLoras.length > 0) {
+    throw new Error(routing.reason || `LORA_NOT_INSTALLED: ${routing.missingLoras.join(', ')}`);
+  }
+
   const { take, job } = ctx.db.createTakeAndJob({
     tenant_id: ctx.tenantId,
     label,
     prompt,
     action: typeof args.action === 'string' ? args.action : 'Generate',
-    runner_id: typeof args.runner_id === 'string' ? args.runner_id : null,
+    runner_id: routing.runnerId,
     payload
   });
   return { take, job };
@@ -718,6 +775,24 @@ async function handleStitchTakes(ctx: McpExecutionContext, args: Record<string, 
     }))
     .filter((r) => Number.isFinite(r.startSec) && Number.isFinite(r.endSec) && r.endSec > r.startSec);
 
+  const rawSubtitles = Array.isArray(args.subtitles) ? (args.subtitles as Array<Record<string, unknown>>) : [];
+  const subtitles: SubtitleCue[] = rawSubtitles
+    .map((s) => ({
+      startSec: Number(s.start_sec ?? s.startSec),
+      endSec: Number(s.end_sec ?? s.endSec),
+      text: String(s.text || '').trim(),
+      speaker: typeof s.speaker === 'string' && s.speaker.trim() ? s.speaker.trim() : undefined,
+      style:
+        s.style === 'emphasis' || s.style === 'whisper' || s.style === 'default'
+          ? (s.style as 'default' | 'emphasis' | 'whisper')
+          : undefined
+    }))
+    .filter((s) => Number.isFinite(s.startSec) && Number.isFinite(s.endSec) && s.endSec > s.startSec && s.text.length > 0);
+  const subtitleFontSize =
+    typeof args.subtitle_font_size === 'number' && Number.isFinite(args.subtitle_font_size)
+      ? Math.round(args.subtitle_font_size)
+      : undefined;
+
   const { assetId, outputPath } = await stitchVideoFiles({
     clips: stitchClips,
     transition,
@@ -727,7 +802,9 @@ async function handleStitchTakes(ctx: McpExecutionContext, args: Record<string, 
     scoreAudioFile,
     scoreVolumeDb,
     ducking,
-    scoreMuteRanges
+    scoreMuteRanges,
+    subtitles: subtitles.length > 0 ? subtitles : undefined,
+    subtitleFontSize
   });
 
   const stitchedTake = ctx.db.createCompletedTake({
@@ -941,6 +1018,49 @@ async function handleRenderWidget(ctx: McpExecutionContext, args: Record<string,
   return { widget: 'sequence-stitcher', html };
 }
 
+function handlePrepareWebRtcUpload(ctx: McpExecutionContext, args: Record<string, unknown>) {
+  return buildWebRtcUploadPlan(ctx.db.listRunners(ctx.tenantId), ctx.baseUrl, args);
+}
+
+async function handleInspectTake(ctx: McpExecutionContext, args: Record<string, unknown>) {
+  const ref =
+    typeof args.take_id === 'string' && args.take_id.trim()
+      ? args.take_id.trim()
+      : typeof args.asset_id === 'string' && args.asset_id.trim()
+        ? args.asset_id.trim()
+        : '';
+  if (!ref) {
+    throw new Error('Either take_id or asset_id is required for rti_inspect_take');
+  }
+  const { take, assetName } = assertTakeVisibleOrDirectAsset(ctx.db, ref, ctx.tenantId);
+  const resolved = resolveAssetPath(assetName);
+  if (!resolved) {
+    throw new Error(`Media file not found for '${ref}' (resolved '${assetName}')`);
+  }
+  const result = await inspectMediaFile(resolved, {
+    gridCols: typeof args.grid_cols === 'number' ? args.grid_cols : undefined,
+    gridRows: typeof args.grid_rows === 'number' ? args.grid_rows : undefined,
+    extractAudio: args.extract_audio !== false,
+    computeMotion: args.compute_motion !== false
+  });
+  return {
+    take_id: take?.id ?? null,
+    asset_id: assetName,
+    contact_sheet_asset_id: result.contactSheetAssetId,
+    contact_sheet_url: `${ctx.baseUrl}/assets/${encodeURIComponent(result.contactSheetAssetId)}`,
+    audio_preview_asset_id: result.audioPreviewAssetId,
+    audio_preview_url: result.audioPreviewAssetId
+      ? `${ctx.baseUrl}/assets/${encodeURIComponent(result.audioPreviewAssetId)}`
+      : null,
+    duration_sec: result.durationSec,
+    width: result.width,
+    height: result.height,
+    has_audio: result.hasAudio,
+    size_bytes: result.sizeBytes,
+    motion_yavg: result.motionYavg
+  };
+}
+
 const TOOL_HANDLERS: Record<string, McpToolHandler> = {
   rti_list_runners: handleListRunners,
   rti_get_model_catalog: handleGetModelCatalog,
@@ -952,6 +1072,8 @@ const TOOL_HANDLERS: Record<string, McpToolHandler> = {
   rti_generate_image: handleGenerateImage,
   rti_edit_image: handleEditImage,
   rti_generate_take: handleGenerateTake,
+  rti_prepare_webrtc_upload: handlePrepareWebRtcUpload,
+  rti_inspect_take: handleInspectTake,
   rti_get_job_status: handleGetJobStatus,
   rti_list_takes: handleListTakes,
   rti_get_asset: handleGetAsset,

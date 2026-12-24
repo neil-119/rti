@@ -1833,4 +1833,153 @@ describe('RTI Agent-First Control-Plane & MCP Server (SQLite)', () => {
       unsubB();
     }
   });
+
+  it('supports rti_prepare_webrtc_upload, rti_inspect_take QA, HD width/height + loras, and burned-in subtitles on rti_stitch_takes', async () => {
+    const clipPath = path.join(tempAssetsDir, `qa_clip_${Date.now()}.mp4`);
+    const created: string[] = [clipPath];
+    try {
+      execFileSync('ffmpeg', [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'testsrc=duration=2:size=320x192:rate=24',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=440:duration=2:sample_rate=32000',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        clipPath
+      ]);
+      const clipName = path.basename(clipPath);
+      const take = db.createCompletedTake({
+        tenant_id: 'default-tenant',
+        label: 'QA Sample Clip',
+        prompt: 'Test clip',
+        action: 'Generate',
+        image: clipName
+      });
+
+      // 1) WebRTC P2P upload staging descriptor (zero media bytes through MCP)
+      const webrtcRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 901,
+          method: 'tools/call',
+          params: {
+            name: 'rti_prepare_webrtc_upload',
+            arguments: { asset_id: 'voice_ref.wav', all_runners: true, normalize_audio_32k: true }
+          }
+        })
+      });
+      assert.equal(webrtcRes.status, 200);
+      const webrtcJson = (await webrtcRes.json()) as {
+        result: { isError: boolean; structuredContent: Record<string, unknown> };
+      };
+      assert.equal(webrtcJson.result.isError, false);
+      assert.equal(webrtcJson.result.structuredContent.transport, 'webrtc_datachannel_p2p');
+      assert.equal(webrtcJson.result.structuredContent.zero_server_data_transfer, true);
+
+      // 2) Closed-loop QA inspection via rti_inspect_take
+      const inspectRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 902,
+          method: 'tools/call',
+          params: {
+            name: 'rti_inspect_take',
+            arguments: { take_id: take.id, grid_cols: 3, grid_rows: 2 }
+          }
+        })
+      });
+      assert.equal(inspectRes.status, 200);
+      const inspectJson = (await inspectRes.json()) as {
+        result: { isError: boolean; structuredContent: Record<string, unknown> };
+      };
+      assert.equal(inspectJson.result.isError, false);
+      assert.ok(String(inspectJson.result.structuredContent.contact_sheet_asset_id).endsWith('.png'));
+      assert.equal(inspectJson.result.structuredContent.width, 320);
+      assert.equal(inspectJson.result.structuredContent.height, 192);
+      assert.equal(typeof inspectJson.result.structuredContent.motion_yavg, 'number');
+
+      // 3) Stitch with post-production ASS subtitles
+      const subStitchRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 903,
+          method: 'tools/call',
+          params: {
+            name: 'rti_stitch_takes',
+            arguments: {
+              take_ids: [take.id],
+              label: 'Subtitled QA Cut',
+              subtitles: [
+                { start_sec: 0.2, end_sec: 1.8, text: 'Arise.', speaker: 'Jinwoo', style: 'emphasis' }
+              ]
+            }
+          }
+        })
+      });
+      assert.equal(subStitchRes.status, 200);
+      const subStitchJson = (await subStitchRes.json()) as {
+        result: { isError: boolean; structuredContent: { asset_id: string; local_path: string } };
+      };
+      assert.equal(subStitchJson.result.isError, false);
+      assert.ok(subStitchJson.result.structuredContent.asset_id.endsWith('.mp4'));
+      assert.ok(fs.existsSync(subStitchJson.result.structuredContent.local_path));
+      created.push(subStitchJson.result.structuredContent.local_path);
+
+      // 4) HD width/height + loras + video_shift forwarded cleanly on self-hosted server
+      const hdRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 904,
+          method: 'tools/call',
+          params: {
+            name: 'rti_generate_take',
+            arguments: {
+              prompt: 'HD anime clash',
+              width: 1280,
+              height: 704,
+              video_shift: 12.0,
+              audio_shift: 3.0,
+              sampler: 'res_multistep',
+              loras: [{ name: 'h3_anime_lora.safetensors', strength: 0.6 }]
+            }
+          }
+        })
+      });
+      assert.equal(hdRes.status, 200);
+      const hdJson = (await hdRes.json()) as {
+        result: { isError: boolean; structuredContent: { job: { payload: Record<string, unknown> } } };
+      };
+      assert.equal(hdJson.result.isError, false);
+      assert.equal(hdJson.result.structuredContent.job.payload.width, 1280);
+      assert.equal(hdJson.result.structuredContent.job.payload.height, 704);
+      assert.equal(hdJson.result.structuredContent.job.payload.video_shift, 12);
+      assert.equal(hdJson.result.structuredContent.job.payload.sampler, 'res_multistep');
+      assert.ok(Array.isArray(hdJson.result.structuredContent.job.payload.loras));
+    } finally {
+      for (const f of created) {
+        try {
+          if (fs.existsSync(f)) fs.unlinkSync(f);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
 });

@@ -1594,3 +1594,122 @@ pub(crate) async fn start_control_loop_with_handle(
         });
     }
 }
+
+/// CLI entrypoint for peer-to-peer WebRTC DataChannel asset staging (`rti-runner upload`).
+/// Zero media bytes traverse the RTI MCP server.
+pub fn run_upload_cli(
+    file_path: &str,
+    asset_id: &str,
+    runner_ids: &[String],
+    all_runners: bool,
+    normalize_audio_32k: bool,
+) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to build tokio runtime");
+    rt.block_on(async {
+        let state = AppState::from_environment();
+        let config = match state.config.as_ref() {
+            Some(c) => c.clone(),
+            None => {
+                eprintln!("[Upload Error] Runner configuration missing.");
+                std::process::exit(1);
+            }
+        };
+        let provider = match state.token_provider.as_ref() {
+            Some(p) => p.clone(),
+            None => {
+                eprintln!("[Upload Error] Authentication provider not configured.");
+                std::process::exit(1);
+            }
+        };
+        let token = match provider.fresh_token().await {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[Upload Error] Not authenticated ({e}). Run `rti-runner login` first.");
+                std::process::exit(1);
+            }
+        };
+
+        let mut target_ids: Vec<String> = runner_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if target_ids.is_empty() || all_runners {
+            let client = reqwest::Client::new();
+            let list_url = format!("{}/runners", config.backend_url.as_str().trim_end_matches('/'));
+            match client
+                .get(&list_url)
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(runners) = resp.json::<Vec<serde_json::Value>>().await {
+                        let online: Vec<String> = runners
+                            .iter()
+                            .filter(|r| r.get("status").and_then(|v| v.as_str()) == Some("online"))
+                            .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                            .collect();
+                        if all_runners {
+                            target_ids = online;
+                        } else if let Some(first) = online.into_iter().next() {
+                            target_ids.push(first);
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    eprintln!("[Upload Error] Failed to list runners (HTTP {})", resp.status());
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("[Upload Error] Failed to query runners: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if target_ids.is_empty() {
+            eprintln!("[Upload Error] No online target runner found.");
+            std::process::exit(1);
+        }
+
+        let local_path = std::path::Path::new(file_path);
+        for target_id in &target_ids {
+            println!(
+                "[WebRTC Upload] Streaming '{}' -> runner '{}' as '{}' (P2P DataChannel, zero server bandwidth)...",
+                local_path.display(),
+                target_id,
+                asset_id
+            );
+            match crate::webrtc::upload_file_via_webrtc(
+                &config.backend_url,
+                &token,
+                target_id,
+                local_path,
+                asset_id,
+                normalize_audio_32k,
+            )
+            .await
+            {
+                Ok(receipt) => {
+                    println!(
+                        "[WebRTC Upload] OK runner={} asset={} bytes={} sha256={} normalized={:?}",
+                        receipt.runner_id,
+                        receipt.asset_id,
+                        receipt.bytes_sent,
+                        receipt.sha256,
+                        receipt.normalized_id
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[WebRTC Upload Error] runner={} failed: {e}", target_id);
+                    std::process::exit(1);
+                }
+            }
+        }
+    });
+}

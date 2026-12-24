@@ -265,3 +265,102 @@ test('rti_generate_take validates swappable loras and rejects traversal or legac
     assert.equal(queued.length, 1);
     assert.equal(queued[0].take.model_id, 'minimax-h3-ref2va-turbo-4step-int8.safetensors');
 });
+test('capability-aware routing, HD width/height, WebRTC upload plan, and runner-side stitch/inspect', async () => {
+    const { executeCoreMcpTool } = await import('./mcp.js');
+    const queued = [];
+    const runners = [
+        {
+            id: 'spark-head',
+            tenant_id: 't1',
+            name: 'DGX Spark Head',
+            status: 'online',
+            capabilities: {
+                vram_gb: 128,
+                available_loras: ['h3_anime_lora.safetensors', 'H3_Combat_V2.safetensors']
+            },
+            inventory: [
+                { model_id: 'minimax-h3', quantization: 'int8' },
+                { model_id: 'ace-music-v1-flash', quantization: 'bf16' }
+            ],
+            auto_unload_models: false
+        },
+        {
+            id: 'spark-worker',
+            tenant_id: 't1',
+            name: 'DGX Spark Worker',
+            status: 'online',
+            capabilities: {
+                vram_gb: 128,
+                available_loras: ['h3_anime_lora.safetensors']
+            },
+            inventory: [{ model_id: 'minimax-h3', quantization: 'int8' }],
+            auto_unload_models: false
+        }
+    ];
+    const store = {
+        async listRunners() { return runners; },
+        async getRunner(id) { return runners.find((r) => r.id === id) ?? null; },
+        async registerRunner(input) { return runners[0]; },
+        async updateRunner() { return null; },
+        async heartbeatRunner() { return null; },
+        async ackRunnerInbox() { return { jobs_acked: 0, messages_acked: 0 }; },
+        async recordRunnerMessage(input) {
+            return { id: 'm-1', client_message_id: input.client_message_id, created: true };
+        },
+        async listRunnerReceipts() { return []; },
+        async createTakeAndJob(take, job) { queued.push({ take: take, job: job }); },
+        async getTake() { return null; },
+        async listTakes() { return []; },
+        async cancelJobOrTake() { return false; },
+        async upsertProfile(p) { return p; },
+        async getProfile() { return null; },
+        async listProfiles() { return []; }
+    };
+    const auth = { uid: 'u1', tenantId: 't1', isTestAuth: true };
+    // 1) Music job auto-routes strictly to spark-head (the only runner with ace-music-v1-flash)
+    await executeCoreMcpTool(store, auth, 'https://rti.ai', 'rti_generate_music', {
+        prompt: 'Epic dark anime battle score',
+        duration_sec: 72
+    });
+    assert.equal(queued[0].job.runner_id, 'spark-head');
+    // 2) Combat V2 LoRA auto-routes to spark-head; width/height snap to 32px multiples
+    await executeCoreMcpTool(store, auth, 'https://rti.ai', 'rti_generate_take', {
+        prompt: 'High-speed fight',
+        width: 1285,
+        height: 700,
+        loras: [{ name: 'H3_Combat_V2.safetensors', strength: 0.65 }]
+    });
+    assert.equal(queued[1].job.runner_id, 'spark-head');
+    const p1 = queued[1].job.payload;
+    assert.equal(p1.width, 1280);
+    assert.equal(p1.height, 704);
+    // 3) Missing LoRA fails fast with LORA_NOT_INSTALLED
+    await assert.rejects(() => executeCoreMcpTool(store, auth, 'https://rti.ai', 'rti_generate_take', {
+        prompt: 'test',
+        loras: [{ name: 'missing_custom_lora.safetensors', strength: 0.5 }]
+    }), /LORA_NOT_INSTALLED/);
+    // 4) WebRTC P2P upload plan transfers zero bytes through MCP and targets all online runners
+    const uploadPlan = (await executeCoreMcpTool(store, auth, 'https://rti.ai', 'rti_prepare_webrtc_upload', {
+        asset_id: 'hisoka_ref.wav',
+        all_runners: true,
+        normalize_audio_32k: true
+    }));
+    assert.equal(uploadPlan.transport, 'webrtc_datachannel_p2p');
+    assert.equal(uploadPlan.zero_server_data_transfer, true);
+    assert.equal(uploadPlan.targets.length, 2);
+    assert.ok(String(uploadPlan.cli_command).includes('--normalize-audio-32k'));
+    // 5) Cloud Worker rti_stitch_takes & rti_inspect_take enqueue runner-side FFmpeg jobs
+    const stitchOut = (await executeCoreMcpTool(store, auth, 'https://rti.ai', 'rti_stitch_takes', {
+        take_ids: ['shot_01.mp4', 'shot_02.mp4'],
+        subtitles: [{ start_sec: 1.0, end_sec: 3.5, text: 'Arise.', speaker: 'Jinwoo', style: 'emphasis' }]
+    }));
+    assert.equal(stitchOut.mode, 'runner_job');
+    assert.equal(stitchOut.job.job_type, 'stitch_takes');
+    const inspectOut = (await executeCoreMcpTool(store, auth, 'https://rti.ai', 'rti_inspect_take', {
+        asset_id: 'shot_01.mp4',
+        grid_cols: 4,
+        grid_rows: 3
+    }));
+    assert.equal(inspectOut.mode, 'runner_job');
+    assert.equal(inspectOut.job.job_type, 'inspect_take');
+});

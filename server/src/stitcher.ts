@@ -91,6 +91,35 @@ export interface ScoreMuteRange {
   endSec: number;
 }
 
+export interface SubtitleCue {
+  startSec: number;
+  endSec: number;
+  text: string;
+  speaker?: string;
+  style?: 'default' | 'emphasis' | 'whisper';
+}
+
+export interface InspectMediaOptions {
+  gridCols?: number;
+  gridRows?: number;
+  extractAudio?: boolean;
+  computeMotion?: boolean;
+  outputDir?: string;
+}
+
+export interface InspectMediaResult {
+  contactSheetAssetId: string;
+  contactSheetPath: string;
+  audioPreviewAssetId: string | null;
+  audioPreviewPath: string | null;
+  durationSec: number;
+  width: number;
+  height: number;
+  hasAudio: boolean;
+  sizeBytes: number;
+  motionYavg: number | null;
+}
+
 export interface ClipTrimOptions {
   file: string;
   trimStartSec?: number;
@@ -122,6 +151,10 @@ export interface StitchRequest {
   ducking?: boolean;
   /** Optional timeline ranges `[startSec, endSec]` where the score bed drops to complete silence (e.g. smash cut). */
   scoreMuteRanges?: ScoreMuteRange[];
+  /** Optional timed post-production subtitle cues burned in via styled ASS overlay. */
+  subtitles?: SubtitleCue[];
+  /** Optional ASS subtitle font size (auto-scaled to height when omitted). */
+  subtitleFontSize?: number;
   outputDir?: string;
 }
 
@@ -341,7 +374,21 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
     throw new Error(`Score audio file not found: ${req.scoreAudioFile}`);
   }
 
-  // Single clip with no trimming, dedup, mute, normalization, or score bed
+  const validSubtitles: SubtitleCue[] = Array.isArray(req.subtitles)
+    ? req.subtitles.filter(
+        (s) =>
+          typeof s?.startSec === 'number' &&
+          typeof s?.endSec === 'number' &&
+          Number.isFinite(s.startSec) &&
+          Number.isFinite(s.endSec) &&
+          s.endSec > s.startSec &&
+          typeof s.text === 'string' &&
+          s.text.trim().length > 0
+      )
+    : [];
+  const hasSubtitles = validSubtitles.length > 0;
+
+  // Single clip with no trimming, dedup, mute, normalization, subtitles, or score bed
   if (
     clips.length === 1 &&
     !clips[0].trimStartSec &&
@@ -349,7 +396,8 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
     !clips[0].dedupFirstFrame &&
     !clips[0].muteAudio &&
     !req.normalizeAudio &&
-    !hasScore
+    !hasScore &&
+    !hasSubtitles
   ) {
     fs.copyFileSync(clips[0].file, outputPath);
     return { assetId, outputPath };
@@ -622,10 +670,39 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
     }
   }
 
+  let tempAssPath: string | null = null;
+  if (hasSubtitles) {
+    tempAssPath = path.join(outDir, `.sub_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.ass`);
+    fs.writeFileSync(
+      tempAssPath,
+      buildAssSubtitleFile(validSubtitles, targetW, targetH, req.subtitleFontSize),
+      'utf8'
+    );
+  }
+
+  const cleanupTempAss = () => {
+    if (tempAssPath && fs.existsSync(tempAssPath)) {
+      try {
+        fs.unlinkSync(tempAssPath);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  };
+
+  const applySubtitlesToVideo = (filters: string[], vLabel: string): string => {
+    if (!tempAssPath) return vLabel;
+    const escaped = tempAssPath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+    filters.push(`${vLabel}ass='${escaped}',format=yuv420p[vsub]`);
+    return '[vsub]';
+  };
+
+  const finalV = applySubtitlesToVideo(pipelineFilters, currentV);
   const finalA = appendScoreMix(pipelineFilters, currentA, combinedDur);
 
   try {
-    await runNormalizedFilter(pipelineFilters, currentV, finalA);
+    await runNormalizedFilter(pipelineFilters, finalV, finalA);
+    cleanupTempAss();
     return { assetId, outputPath };
   } catch (err) {
     if (groups.length >= 2) {
@@ -634,11 +711,14 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
       const concatInputs = clips.map((_, i) => `[v${i}][a${i}]`).join('');
       fallbackFilters.push(`${concatInputs}concat=n=${clips.length}:v=1:a=1[vfb][afb]`);
       const totalFallbackDur = clipDurations.reduce((acc, d) => acc + d, 0);
+      const fbVideo = applySubtitlesToVideo(fallbackFilters, '[vfb]');
       const fbAudio = appendScoreMix(fallbackFilters, '[afb]', totalFallbackDur);
       try {
-        await runNormalizedFilter(fallbackFilters, '[vfb]', fbAudio);
+        await runNormalizedFilter(fallbackFilters, fbVideo, fbAudio);
+        cleanupTempAss();
         return { assetId, outputPath };
       } catch (concatErr) {
+        cleanupTempAss();
         if (process.env.NODE_ENV === 'test') {
           const combined = Buffer.concat(clips.map((c) => fs.readFileSync(c.file)));
           fs.writeFileSync(outputPath, combined);
@@ -647,6 +727,7 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
         throw concatErr;
       }
     }
+    cleanupTempAss();
     if (process.env.NODE_ENV === 'test') {
       const combined = Buffer.concat(clips.map((c) => fs.readFileSync(c.file)));
       fs.writeFileSync(outputPath, combined);
@@ -654,6 +735,166 @@ export async function stitchVideoFiles(req: StitchRequest): Promise<StitchResult
     }
     throw err;
   }
+}
+
+function formatAssTime(sec: number): string {
+  const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
+  const totalCs = Math.round(safe * 100);
+  const cs = totalCs % 100;
+  const totalS = Math.floor(totalCs / 100);
+  const s = totalS % 60;
+  const totalM = Math.floor(totalS / 60);
+  const m = totalM % 60;
+  const h = Math.floor(totalM / 60);
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function escapeAssText(text: string): string {
+  return text
+    .replace(/\\/g, '\\\\')
+    .replace(/\{/g, '\\{')
+    .replace(/\}/g, '\\}')
+    .replace(/\r\n/g, '\\N')
+    .replace(/\n/g, '\\N');
+}
+
+export function buildAssSubtitleFile(
+  cues: SubtitleCue[],
+  width: number,
+  height: number,
+  fontSizeOpt?: number
+): string {
+  const baseFs =
+    typeof fontSizeOpt === 'number' && Number.isFinite(fontSizeOpt)
+      ? Math.max(16, Math.min(96, Math.round(fontSizeOpt)))
+      : Math.max(24, Math.min(56, Math.round(height * 0.054)));
+  const empFs = Math.round(baseFs * 1.15);
+  const header = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    `PlayResX: ${width}`,
+    `PlayResY: ${height}`,
+    'WrapStyle: 0',
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: Default,Arial,${baseFs},&H00FFFFFF,&H000000FF,&H00201010,&H80000000,-1,0,0,0,100,100,0,0,1,3.0,1.5,2,60,60,34,1`,
+    `Style: Emphasis,Arial,${empFs},&H00FFE6FF,&H000000FF,&H00581038,&H90000000,-1,0,0,0,100,100,1.2,0,1,3.5,2.0,2,60,60,34,1`,
+    `Style: Whisper,Arial,${baseFs},&H00FFF0FA,&H000000FF,&H00380838,&H80000000,0,-1,0,0,100,100,0,0,1,2.5,1.5,2,60,60,34,1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+  ];
+  for (const cue of cues) {
+    const style =
+      cue.style === 'emphasis' ? 'Emphasis' : cue.style === 'whisper' ? 'Whisper' : 'Default';
+    const speaker = (cue.speaker || 'Speaker').replace(/,/g, ' ');
+    header.push(
+      `Dialogue: 0,${formatAssTime(cue.startSec)},${formatAssTime(cue.endSec)},${style},${speaker},0,0,0,,${escapeAssText(cue.text.trim())}`
+    );
+  }
+  return `${header.join('\n')}\n`;
+}
+
+/**
+ * Generates closed-loop visual & audio QA artifacts (contact sheet PNG, MP3 audio preview,
+ * exact ffprobe dimensions/duration, and tblend YAVG motion score) for a completed media file.
+ */
+export async function inspectMediaFile(
+  mediaPath: string,
+  opts: InspectMediaOptions = {}
+): Promise<InspectMediaResult> {
+  if (!fs.existsSync(mediaPath)) {
+    throw new Error(`Media file not found: ${mediaPath}`);
+  }
+  const outDir = opts.outputDir || getStitchedOutputDir();
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const info = await probeClipInfo(mediaPath);
+  const sizeBytes = fs.statSync(mediaPath).size;
+  const cols = Math.max(2, Math.min(8, Math.round(opts.gridCols ?? 4)));
+  const rows = Math.max(2, Math.min(6, Math.round(opts.gridRows ?? 3)));
+  const fps = Math.max(0.1, (cols * rows) / Math.max(0.25, info.duration));
+  const token = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const contactSheetAssetId = `inspect_strip_${token}.png`;
+  const contactSheetPath = path.join(outDir, contactSheetAssetId);
+
+  await execFileAsync('ffmpeg', [
+    '-y',
+    '-v',
+    'error',
+    '-i',
+    mediaPath,
+    '-vf',
+    `fps=${fps.toFixed(5)},scale=320:176:force_original_aspect_ratio=decrease,pad=320:176:(ow-iw)/2:(oh-ih)/2,tile=${cols}x${rows}:padding=4:color=black`,
+    '-frames:v',
+    '1',
+    contactSheetPath
+  ]);
+
+  let audioPreviewAssetId: string | null = null;
+  let audioPreviewPath: string | null = null;
+  if (opts.extractAudio !== false && info.hasAudio) {
+    const mp3Name = `inspect_audio_${token}.mp3`;
+    const mp3Path = path.join(outDir, mp3Name);
+    try {
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-v',
+        'error',
+        '-i',
+        mediaPath,
+        '-vn',
+        '-c:a',
+        'libmp3lame',
+        '-q:a',
+        '3',
+        mp3Path
+      ]);
+      if (fs.existsSync(mp3Path) && fs.statSync(mp3Path).size > 0) {
+        audioPreviewAssetId = mp3Name;
+        audioPreviewPath = mp3Path;
+      }
+    } catch {
+      // Non-fatal if MP3 encoder unavailable
+    }
+  }
+
+  let motionYavg: number | null = null;
+  if (opts.computeMotion !== false) {
+    try {
+      const { stderr } = await execFileAsync('ffmpeg', [
+        '-i',
+        mediaPath,
+        '-vf',
+        'tblend=all_mode=difference,signalstats,metadata=print:key=lavfi.signalstats.YAVG',
+        '-f',
+        'null',
+        '-'
+      ]);
+      const matches = Array.from(stderr.matchAll(/YAVG=([0-9.]+)/g));
+      if (matches.length > 0) {
+        const sum = matches.reduce((acc, m) => acc + Number(m[1]), 0);
+        motionYavg = Math.round((sum / matches.length) * 100) / 100;
+      }
+    } catch {
+      // Non-fatal if tblend fails
+    }
+  }
+
+  return {
+    contactSheetAssetId,
+    contactSheetPath,
+    audioPreviewAssetId,
+    audioPreviewPath,
+    durationSec: Math.round(info.duration * 1000) / 1000,
+    width: info.width,
+    height: info.height,
+    hasAudio: info.hasAudio,
+    sizeBytes,
+    motionYavg
+  };
 }
 
 /**

@@ -50,7 +50,7 @@ headless runners (`rti-runner`) for media generation and editing.
        - **Full-Quality Base 20-Step (`1280×704`, best biomechanics & voice timbre):** **`h3_anime_lora.safetensors @ 0.60` ONLY** (zero trigger word, NO Turbo, NO Combat LoRA needed), `steps: 20`, `sampler: "res_multistep"`, `video_shift: 12.0`, `audio_shift: 3.0`.
      - **Action velocity & beat-time budget:** Keep each strike/dash to **`0.3–0.6s`** (7–14 frames) with stillness → explosive lunge → impact smear → recoil rhythm, and **finish strikes before spoken dialogue begins** (overlapping combat + voice refs freezes bodies for lip-sync).
      - Use **strictly positive-only phrasing** (never write `"no tail"`, `"no animal ears"`, `"no second table"`, `"no crossfade"`, or `"zero distortion"` — negated words leak directly into pixels).
-     - **Single-speaker `<Audio 1>` isolation, register matching, single-pass stitch & QA gate:** Render each speaker's dialogue in separate shots with the active speaker alone as `<Audio 1>` (`reference_audio_paths: [speaker_wav]`, true `32 kHz` stereo `<= 15s`; `-ar 32000` *after* `loudnorm`) and match scripted vocal energy to the ref's register (hushed ref → whispered lines, never shouting). Render pure-action & transitory bridge shots with zero reference audio (`reference_audio_paths: None`). Stitch in a single-pass FFmpeg `filter_complex` trimming each clip's audio to exact probed video duration (`atrim=0:${vdurFmt}`; avoid intermediate `.mkv` concat files that add padding drift), and visually/aurally QA every shot's contact strip, audio track, and cross-shot character consistency grid before delivery.
+     - **Single-speaker `<Audio 1>` isolation, register matching, single-pass stitch & QA gate:** Render each speaker's dialogue in separate shots with the active speaker alone as `<Audio 1>` (`reference_audio_paths: [speaker_wav]`, true `32 kHz` stereo `<= 15s`; stage via `rti_prepare_webrtc_upload` + `rti-runner upload --normalize-audio-32k` over P2P WebRTC — **never** send media bytes through the MCP server!) and match scripted vocal energy to the ref's register (hushed ref → whispered lines, never shouting). Render pure-action & transitory bridge shots with zero reference audio (`reference_audio_paths: None`). Always pass explicit 32px-aligned `width`/`height` (`1280`×`704` or `1344`×`768`) on `rti_generate_take`, run `rti_inspect_take` on every shot (contact sheet + audio preview + `motion_yavg`) before stitching, and burn in post-production dialogue captions via `rti_stitch_takes`'s `subtitles` array (never rely on AI-rendered text).
    - Need the **fastest video without voice cloning** (T2VA / I2VA / FL2VA / 16–60s MovieRoll)? Use **`minimax-h3-pi-4step-dwd-int8.safetensors`** (or `2step`) with the strict `integrated_multimodal_description` + alignment header prompt format. Do **not** pass `reference_audio_path` or `reference_image_paths` to `pi-H3`.
 5. **Story-driven hard cuts & transitory bridge clips (no manual wipe/fade masks)**: Stitch multi-shot
    sequences using crisp theatrical hard cuts (`transition: "cut"` with
@@ -152,10 +152,11 @@ Read state directly via `resources/list` and `resources/read`:
   - Optional:
     - `label`: Shot title (e.g., `"Shot 1 - Opening Pitch"`)
     - `action`: Generation action (default `"Generate"`)
-    - `runner_id`: Specific target runner ID
+    - `runner_id`: Specific target runner ID (when omitted, the control plane automatically routes to an online runner whose installed `.safetensors` models and `available_loras` satisfy the job, spreading work across multi-GPU clusters)
     - `model_id`: `.safetensors` checkpoint ID (auto-selects `"minimax-h3-ref2va-turbo-4step-int8.safetensors"` when `reference_audio_path` or `reference_image_paths` is supplied, otherwise `"minimax-h3-pi-4step-dwd-int8.safetensors"`)
     - `profile_id`: Continuity Profile ID (`rti_upsert_profile`) enforcing `forbidden_terms`, `audio_policy: "diegetic_only"` (`non_diegetic_music: N/A`), and optional `default_seed`
     - `aspect_ratio`: `"16:9"` (default) | `"9:16"` | `"1:1"` | `"2.39:1"`
+    - `width`, `height`: Explicit 32px-aligned pixel dimensions (`256`–`2048`, e.g. `1280`×`704` or `1344`×`768` for HD; overrides `aspect_ratio` default `704×480`)
     - `camera_movement`: `"static"` (default) | `"pan_right"` | `"pan_left"` | `"zoom_in"` | `"tracking"`
     - `seed`: Optional deterministic seed
     - `reference_image_paths`: `string[]` (up to 9 character/style/scene reference images `<Picture 1>`..`<Picture 9>`; automatically selects Ref2VA)
@@ -239,6 +240,12 @@ Read state directly via `resources/list` and `resources/read`:
     - **Still Images:** `{ batch_size: 1, temporal_overlap: 0, tile_size: 1024, color_fix: "wavelet" }`
 - **`rti_upsert_profile` / `rti_get_profile` / `rti_list_profiles`** — Create and inspect Continuity Profiles (character/set bible, `forbidden_terms`, `audio_policy: "diegetic_only"` enforcing `non_diegetic_music: N/A`, canonical reference images, default seed).
 - **`rti_extract_continuation`** — Extract exact final PNG frame and trailing 0.25s stereo WAV tail from a completed take for seamless shot-to-shot chaining.
+- **`rti_prepare_webrtc_upload`** — Negotiate a **zero-server-bandwidth** peer-to-peer WebRTC DataChannel upload (`rti-assets`, `<= 64 KiB` chunks + SHA-256 verification) to stage reference PNGs, keyframes, or voice-cloning WAVs directly onto one or all online GPU runners. **Never transfer media bytes through the MCP server.**
+  - Required: `asset_id` (`string`, filename-only e.g. `"ref_hero.png"` or `"hisoka_ref.wav"`)
+  - Optional: `runner_id` (`string`), `runner_ids` (`string[]`), `all_runners` (`boolean` — stage across every online GPU runner in parallel), `content_type` (`string`), `normalize_audio_32k` (`boolean` — runner automatically normalizes uploaded audio to true `32 kHz` stereo `<= 15s` PCM WAV `<stem>_32k.wav` inside its enclave)
+  - Returns signaling metadata, DataChannel `upload_start`/`upload_finish` handshake, and exact local CLI command (`rti-runner upload --file <path> --asset-id <id> [--runner-id <id> | --all-runners] [--normalize-audio-32k]`).
+- **`rti_inspect_take`** — Closed-loop visual & audio QA on any completed take/asset: extracts a contact sheet PNG grid (default `4×3` = 12 frames), MP3 audio preview, exact `ffprobe` duration/dimensions, and `tblend` `motion_yavg` score. Runs locally on `server/` or as a runner-side job (`job_type: "inspect_take"`) on Cloud MCP so zero media bytes traverse the control plane.
+  - Optional: `take_id` (`string`), `asset_id` (`string`), `grid_cols` (`2`–`8`, default `4`), `grid_rows` (`2`–`6`, default `3`), `extract_audio` (`boolean`, default `true`), `compute_motion` (`boolean`, default `true`), `runner_id` (`string`)
 - **`rti_cancel_job`** — Cancel a queued or running job or take.
   - Input: `{ id: string }` *(required: `job_id` or `take_id`)*
 
@@ -260,6 +267,9 @@ Read state directly via `resources/list` and `resources/read`:
     - `score_volume_db`: `number` (gain in dB for the score bed, default `-10`)
     - `ducking`: `boolean` (sidechain-duck score bed under diegetic dialogue/SFX, default `true`)
     - `score_mute_ranges`: Array of `{ start_sec: number, end_sec: number }` for dramatic smash-cuts to complete silence
+    - `subtitles`: Array of `{ start_sec: number, end_sec: number, text: string, speaker?: string, style?: "default" | "emphasis" | "whisper" }` — timed post-production captions burned into the master MP4 via styled ASS subtitles (always use this instead of AI-rendered text for dialogue captions)
+    - `subtitle_font_size`: `integer` (`16`–`96`, auto-scaled to video height when omitted)
+    - `runner_id`: Optional target runner ID when running FFmpeg stitching on a GPU runner via Cloud MCP (`worker/` automatically dispatches `job_type: "stitch_takes"` to an online runner with zero server bandwidth!)
     - `upscale_4k_16_9`: `boolean` — When `true`, automatically queues a pure-Rust Candle SeedVR2 `16:9` 4K (`3840×2160`) tiled restoration job on the stitched master video and returns `upscale_take` & `upscale_job`
     - `upscale_with_seedvr2` / `upscale_model_id` / `upscale_target_resolution` / `upscale_aspect_ratio` / `upscale_tile_size` / `upscale_color_fix` / `upscale_runner_id`: Fine-grained post-stitch SeedVR2 upscaling options
 

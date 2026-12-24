@@ -1024,8 +1024,11 @@ test('MCP OAuth 2.1 end-to-end: discovery, dynamic register, authorize, PKCE tok
     );
     assert.equal(mcpRes.status, 200);
     const mcpBody = (await mcpRes.json()) as { result: { tools: Array<{ name: string }> } };
-    assert.equal(mcpBody.result.tools.length, 14);
+    assert.equal(mcpBody.result.tools.length, 17);
     assert.ok(mcpBody.result.tools.some((t) => t.name === 'rti_generate_take'));
+    assert.ok(mcpBody.result.tools.some((t) => t.name === 'rti_prepare_webrtc_upload'));
+    assert.ok(mcpBody.result.tools.some((t) => t.name === 'rti_inspect_take'));
+    assert.ok(mcpBody.result.tools.some((t) => t.name === 'rti_stitch_takes'));
 
     // 8. Refresh token rotation invalidates old refresh token
     const refRes = await handleRequest(

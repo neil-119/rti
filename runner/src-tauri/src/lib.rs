@@ -20,7 +20,7 @@ pub mod commands;
 pub use runner_setup::{
     bootstrap_session, download_model_core, ensure_bootstrap_models_from_env,
     install_model_family_core, logout_internal, run_cli, run_download_model_cli,
-    run_install_model_cli, run_logout_cli, start_asset_server_standalone,
+    run_install_model_cli, run_logout_cli, run_upload_cli, start_asset_server_standalone,
 };
 #[cfg(feature = "desktop")]
 pub use runner_setup::{login_via_browser_internal, run_login_cli};
