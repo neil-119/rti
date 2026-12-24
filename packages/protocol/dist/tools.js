@@ -5,7 +5,7 @@ export const RTI_MCP_INSTRUCTIONS = [
     '- Video WITH native voice cloning (<Audio 1>) or multi-image character/world references (<Picture 1..9>): use `minimax-h3-ref2va-turbo-4step-int8.safetensors` (fast 4-step 768p Turbo, default when refs/audio are provided) or `minimax-h3-ref2va-turbo-8step-int8.safetensors` (higher fidelity 8-step v1.1 Turbo).',
     '- Fastest video WITHOUT voice cloning (T2VA / I2VA / FL2VA / 16-60s MovieRoll MultiDiffusion): use `minimax-h3-pi-4step-dwd-int8.safetensors` (default) or `minimax-h3-pi-2step-dwd-int8.safetensors` (ultra-fast draft). Do NOT pass reference_audio_path or reference_image_paths to pi-H3 DWD.',
     '- Still images & multi-reference keyframe editing (up to 4K): `sensenova-u1.6-int8-convrot.safetensors` via rti_generate_image / rti_edit_image.',
-    '- Music / film scores (48 kHz stereo, 5-600s): `ace-music-v1-flash.safetensors` (default) or `ace-step-1.5-turbo.safetensors` via rti_generate_music.',
+    '- Music / film scores (48 kHz stereo, 5-600s): ALWAYS prefer `ace-music-v1-flash.safetensors` FIRST whenever installed on an online runner (richer wall-of-sound orchestral/hybrid production density); fall back to `ace-step-1.5-turbo.safetensors` only if ACE Music V1 Flash is unavailable. Call via rti_generate_music.',
     '- Standalone TTS / zero-shot voice cloning (44.1 kHz): `ming-3.0-tts-0.5b` (enable_video: false, enable_speech: true).',
     '- 4K restoration / upscaling: `seedvr2-3b-int8-convrot.safetensors` via rti_upscale_take (video preset: batch_size=49, temporal_overlap=9, tile_size=1024, color_fix="wavelet").',
     '',
@@ -242,7 +242,7 @@ export const MCP_TOOLS = [
     },
     {
         name: 'rti_generate_music',
-        description: 'Generate a cohesive 48 kHz stereo soundtrack, cinematic score, or vocal song using pure-Rust Candle ACE Music V1 Flash (`ace-music-v1-flash.safetensors`, default) or ACE-Step 1.5 Turbo (`ace-step-1.5-turbo.safetensors`).',
+        description: 'Generate a cohesive 48 kHz stereo soundtrack, cinematic score, or vocal song using pure-Rust Candle. ALWAYS prefer ACE Music V1 Flash (`ace-music-v1-flash.safetensors`, default) FIRST whenever installed on an online runner for richer full-density production; fall back to ACE-Step 1.5 Turbo (`ace-step-1.5-turbo.safetensors`) only when ACE Music V1 Flash is unavailable.',
         inputSchema: {
             type: 'object',
             required: ['prompt'],

@@ -192,21 +192,22 @@ Read state directly via `resources/list` and `resources/read`:
     - `voice_id`: `"US_Emma"` | `"US_James"` | `"UK_George"` | `"UK_Charlotte"` | `"US_Stella"` (built-in Ming 3.0 voice when not cloning via `reference_audio_path`)
     - `reference_text`: `string` (optional transcript of `reference_audio_path` for acoustic prompt-latent continuation in Ming 3.0 cloning)
     - `voice_description`: `string` (free-form Director Mode description without `reference_audio_path`/`voice_id`, or folded into `"风格"` when cloning)
-- **`rti_generate_music`** — **Default tool for ALL music, cinematic scores, soundtracks, and songs.** Runs pure-Rust Candle **ACE-Step 1.5 Turbo** (`ace-step-1.5-turbo.safetensors`) to produce a cohesive 48 kHz stereo WAV (`10s`–`600s`).
-  - Required: `prompt` (`string` — rich musical caption describing instrumentation, texture, dynamics, genre, and emotional arc)
+- **`rti_generate_music`** — **Default tool for ALL music, cinematic scores, soundtracks, and songs.** **Always prefer pure-Rust Candle ACE Music V1 Flash (`ace-music-v1-flash.safetensors`) FIRST whenever installed on an online runner** (dramatically richer wall-of-sound production density than ACE-Step 1.5); fall back to **ACE-Step 1.5 Turbo** (`ace-step-1.5-turbo.safetensors`) only when `ace-music-v1-flash` is unavailable. Produces a cohesive 48 kHz stereo WAV (`5s`–`600s`).
+  - Required: `prompt` (`string` — rich musical caption describing instrumentation, texture, dynamics, tempo/groove feel, genre, and emotional arc)
   - Optional:
     - `label`: Track title (e.g., `"Main Trailer Score"`)
-    - `lyrics`: `string` (omit or pass `"[Instrumental]"` for film scores/instrumentals; provide structured `[Verse]`/`[Chorus]` lyrics for vocal tracks)
-    - `duration_sec`: `number` (`10.0` to `600.0`, default `60.0`)
+    - `model_id`: `"ace-music-v1-flash.safetensors"` (default — always try first if installed) | `"ace-step-1.5-turbo.safetensors"` (fallback)
+    - `lyrics`: `string` (omit or pass `"[Instrumental]"` for pure instrumentals/film scores with zero vocals; provide structured `[Verse]`/`[Chorus]` lyrics for vocal tracks)
+    - `duration_sec`: `number` (`5.0` to `600.0`, default `60.0`)
     - `bpm`: `integer` (`30`–`300`)
-    - `keyscale`: `string` (e.g., `"D minor"`, `"C major"`, `"F# minor"`)
+    - `keyscale`: `string` (e.g., `"Eb minor"`, `"D minor"`, `"C major"`, `"F# minor"`)
     - `timesignature`: `string` (`"2"`, `"3"`, `"4"`, `"6"`)
     - `vocal_language`: `string` (defaults to `"unknown"` for instrumental, `"en"` for vocal lyrics)
     - `shift`: `number` (`1.0`, `2.0`, or `3.0`; default `3.0`)
     - `infer_method`: `"ode"` (default) | `"sde"`
     - `seed`: `integer` (deterministic seed)
-    - `reference_audio_path`: `string` (optional reference WAV for timbre conditioning)
-    - `runner_id`: `string` (specific runner ID with `ace-step-1.5` installed)
+    - `reference_audio_path`: `string` (optional reference WAV for timbre conditioning on ACE-Step 1.5)
+    - `runner_id`: `string` (specific runner ID with `ace-music-v1-flash` or `ace-step-1.5` installed)
 - **`rti_generate_image`** — **Default local image generator (up to 4K).** Runs pure-Rust Candle **SenseNova-U1.6-8B-MoT** (`NEO-unify` VAE-free Mixture-of-Transformers, Apache 2.0, zero Python, strictly `.safetensors`-only) with optional 4-step or 8-step distilled `.safetensors` LoRAs.
   - Required: `prompt` (`string` — English or Chinese description; wrap desired rendered text in quotes)
   - Optional:
