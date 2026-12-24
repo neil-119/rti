@@ -176,7 +176,7 @@ Controlled A/B tests and multi-version full-sequence runs on `MiniMax-H3 Ref2VA`
    | `minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors` | `lightx2v/Minimax-h3-Turbo` | Rapid Ref2VA previs / drafts | `1.0` | *(none)* | Default 4-step Ref2VA draft |
    | `H3_Combat_V2.safetensors` | `JOKER141/MiniMax-H3-Combat-Base-V2` | High-speed fight choreography, hit reactions, impacts | `0.5–0.8` (Pass 1 `0.7`, Pass 2 `0.5`) | *(empty)* natural; `prfight2` intense; `prfight2, prfin1` finishers | Finish strikes BEFORE spoken dialogue |
    | `H3_COMBAT_V3.safetensors` | `JOKER141/MiniMax-H3-Combat-Base-V2` | Latest Combat V3 action booster | `0.5–0.8` | `prfight2` / `prfin1` | Optional upgrade over V2 |
-   | `h3_anime_lora.safetensors` | `JOKER141/H3-ANIME-LORA` | Stylizing non-anime inputs or boosting 8-step Turbo sakuga (omit on 20-step Base when `<Picture>` refs are already 2D anime!) | `0.55` (8-step Turbo Arm E); on 20-step Base ONLY `0.55–0.65` with `start_step: 0, end_step: 10..12` (cut to `0.0` on steps `12..20`) | *(none — zero trigger)* | Leaving active on low-noise steps `12..20` injects embossed/bezel diagonal hatching on fast-moving hands & cloth |
+   | `h3_anime_lora.safetensors` | `JOKER141/H3-ANIME-LORA` | **Essential for 2D anime speed, sakuga energy & styling** (zero-LoRA loses anime animation speed!) | `0.55` (8-step Turbo Arm E); on 20-step Base **step-gated `0.65 [0..12)` → `0.25 [12..20)`** | *(none — zero trigger)* | Always step down to `0.25` on low-noise steps `12..20` to eliminate distracting bezel/hatching while keeping snappy sakuga speed |
 
 9. **Two Proven MiniMax-H3 Anime Presets, High-Speed Micro-Cut Density & Beat-Time Budget:**
    - **Never stretch one action beat across 1.6–2.6s (causes slow-motion feather-floating even at 20 steps!):** MiniMax-H3's shortest grid clip is `5.125s` (`124` frames). Giving a single jump, knockback, coat removal, or smoke flyby `2+` seconds forces slow interpolation. Budget **`0.35–0.6s`** per strike/burst inside **`0.8–1.3s` rapid micro-cuts** (`3–4` cuts per `5.17s`–`6.58s` combat clip), AND trim dead tail frames (`trim_start`/`trim_end`) on non-dialogue action shots during `rti_stitch_takes` so fights stay deadly fast with zero slow pockets.
@@ -197,7 +197,7 @@ Controlled A/B tests and multi-version full-sequence runs on `MiniMax-H3 Ref2VA`
        ]
      }
      ```
-   - **Preset B — Full-Quality Base 20-Step (`~20–30 min / 5–7s @ 1280×704`, empirically best biomechanics, velocity, 100% bezel-free cel-shading & voice timbre):** When your `<Picture 1..K>` character references **already define a crisp 2D anime art style**, run **pure Base MiniMax-H3 Ref2VA with NO LoRA (`loras: []`)** — omitting Turbo, Combat, AND `h3_anime_lora`. **Why zero-LoRA wins (proven 3-way A/B bezel/cross-hatch fix):** Controlled testing proved that embossed/beveled diagonal cross-hatching on fast-moving hands and dark cloth seams comes **100% from `h3_anime_lora.safetensors`** (not Base MiniMax-H3, not INT8 ConvRot, and not the 3D ViT Video VAE) — even stepping `h3_anime_lora` down to `0.25` on low-noise steps `12..20` still left subtle hatching, whereas pure Base (`loras: []`) eliminated it 100%, produced razor-sharp broadcast flat cel-shading, and ran ~11% faster! Only add `h3_anime_lora.safetensors` on 20-step Base when stylizing non-anime/photoreal inputs, and **cut it strictly to `0.0` after step 10–12 (`start_step: 0, end_step: 10..12` ONLY — never leave a low-noise branch on steps `12..20`)**. *(Also avoid scripting bright full-screen energy flashes on the very first frame after an internal hard cut.)*
+   - **Preset B — Full-Quality Base 20-Step (`~23–35 min / 5–7s @ 1280×704`, empirically best anime speed, biomechanics, clean cel-shading & voice timbre):** Omit Turbo and Combat LoRAs and **always run `h3_anime_lora.safetensors` step-gated (`0.65` on high-noise steps `0..12` → `0.25` on low-noise steps `12..20`)** for anime content (zero trigger word; per `JOKER141/H3-ANIME-LORA`, Combat LoRA is NOT required). **Why stepped `h3_anime_lora` beats both flat LoRA and zero-LoRA:** Real-time playback A/B testing proved that `h3_anime_lora` delivers a **huge positive boost in snappy anime motion speed and sakuga energy** compared to pure zero-LoRA Base, while stepping its strength down from `0.65` to `0.25` on low-noise steps `12..20` cleans up the flat-LoRA embossed/bezel diagonal hatching artifact so it is virtually unnoticeable at 24 fps. *(Also avoid scripting bright full-screen energy flashes on the very first frame after an internal hard cut.)*
      ```json
      {
        "model_id": "minimax-h3-ref2va-int8.safetensors",
@@ -207,7 +207,10 @@ Controlled A/B tests and multi-version full-sequence runs on `MiniMax-H3 Ref2VA`
        "video_shift": 12.0,
        "audio_shift": 3.0,
        "sampler": "res_multistep",
-       "loras": []
+       "loras": [
+         { "name": "h3_anime_lora.safetensors", "strength": 0.65, "start_step": 0, "end_step": 12 },
+         { "name": "h3_anime_lora.safetensors", "strength": 0.25, "start_step": 12, "end_step": 20 }
+       ]
      }
      ```
    - **WARNING — Do NOT drop Turbo during steps `0..5` of an 8-step Ref2VA run (Arm F):** Step-gating un-stabilized Combat+Anime LoRAs under `shift_v=12.0` on an 8-step schedule ran slower (`19m43s`), dropped opening `first_frame_path` framing, and caused blinding impact-flash washouts. Reserve `start_step`/`end_step` 2-stage schedules for 20-step Base runs.
