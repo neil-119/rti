@@ -145,7 +145,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         loras: {
           type: 'array',
           description:
-            'Optional stackable/step-gated .safetensors LoRA adapters (filename-only, resolved in minimax-h3/loras/). Supported: `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors`, `H3_Combat_V2.safetensors` (triggers: `prfight2`, `prfin1`), `H3_COMBAT_V3.safetensors`, `h3_anime_lora.safetensors` (zero trigger). If missing, runner returns `LORA_NOT_INSTALLED`.',
+            'Optional stackable/step-gated .safetensors LoRA adapters (filename-only, resolved in minimax-h3/loras/). Supported: `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors`, `H3_Combat_V2.safetensors` (triggers: `prfight2`, `prfin1`), `H3_COMBAT_V3.safetensors`, `h3_anime_lora.safetensors` (zero trigger — omit on 20-step Base when `<Picture>` refs are already 2D anime to avoid embossed/bezel hatching on fast motion, or cut strictly to 0.0 on low-noise steps `12..20` via `start_step: 0, end_step: 12`). If missing, runner returns `LORA_NOT_INSTALLED`.',
           items: {
             type: 'object',
             required: ['name'],
