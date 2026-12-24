@@ -197,7 +197,7 @@ Controlled A/B tests and multi-version full-sequence runs on `MiniMax-H3 Ref2VA`
        ]
      }
      ```
-   - **Preset B — Full-Quality Base 20-Step (`~23–31 min / 5–7s @ 1280×704`, empirically best biomechanics, velocity & voice timbre):** Omit Turbo and Combat LoRAs and run **`h3_anime_lora.safetensors` alone at `0.60`** (zero trigger word; per `JOKER141/H3-ANIME-LORA`, Combat LoRA is NOT required; recommended `0.6–0.7` high-noise / `0.3` low-noise or `0.60` fused). At `1280×704` (`40×22 = 880` DiT patches, +73% spatial detail over `960×544`), Base 20-step + `H3-ANIME-LORA` alone outperformed 8-step Arm E on pure-action velocity with true articulated arm-whip biomechanics and eliminated Turbo voice flattening:
+   - **Preset B — Full-Quality Base 20-Step (`~23–35 min / 5–7s @ 1280×704`, empirically best biomechanics, velocity, clean cel-shading & voice timbre):** Omit Turbo and Combat LoRAs and run **`h3_anime_lora.safetensors` step-gated (`0.65` on high-noise steps `0..12` → `0.25` on low-noise steps `12..20`)** (zero trigger word; per `JOKER141/H3-ANIME-LORA`, Combat LoRA is NOT required). **Why step-gating matters (bezel/cross-hatch fix):** Holding `h3_anime_lora` flat at `0.60+` through low-noise steps `12..20` over-etches fast-motion and post-cut 4-frame temporal latent tokens with embossed/bezel diagonal hatching; stepping down to `0.25` on steps `12..20` preserves crisp 2D sakuga silhouettes and velocity while keeping flat cel-shading clean and smooth. *(Also avoid scripting bright full-screen energy flashes on the very first frame after an internal hard cut, which strains MiniMax-H3's 4-frame temporal VAE token.)*
      ```json
      {
        "model_id": "minimax-h3-ref2va-int8.safetensors",
@@ -208,7 +208,8 @@ Controlled A/B tests and multi-version full-sequence runs on `MiniMax-H3 Ref2VA`
        "audio_shift": 3.0,
        "sampler": "res_multistep",
        "loras": [
-         { "name": "h3_anime_lora.safetensors", "strength": 0.60 }
+         { "name": "h3_anime_lora.safetensors", "strength": 0.65, "start_step": 0, "end_step": 12 },
+         { "name": "h3_anime_lora.safetensors", "strength": 0.25, "start_step": 12, "end_step": 20 }
        ]
      }
      ```
