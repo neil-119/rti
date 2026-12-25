@@ -300,7 +300,7 @@ jobs:
     name: Container ${{ matrix.variant }} (${{ matrix.platform }})
     needs: prepare-version
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:

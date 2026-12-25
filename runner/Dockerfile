@@ -10,6 +10,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_TOOLKIT_ROOT_DIR=/usr/local/cuda \
     CUDA_PATH=/usr/local/cuda \
     CUDARC_CUDA_VERSION=${CUDARC_CUDA_VERSION} \
+    NVCC_THREADS=4 \
     CARGO_HOME=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:/usr/local/cuda/bin:${PATH}
