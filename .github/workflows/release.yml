@@ -300,7 +300,7 @@ jobs:
     name: Container ${{ matrix.variant }} (${{ matrix.platform }})
     needs: prepare-version
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -322,6 +322,11 @@ jobs:
             runner: ubuntu-latest
           - variant: cuda
             dockerfile: runner/Dockerfile.cuda
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - variant: cuda-spark
+            dockerfile: runner/Dockerfile
             platform: linux/arm64
             arch: arm64
             runner: ubuntu-24.04-arm
@@ -404,7 +409,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [cli, cuda]
+        variant: [cli, cuda, cuda-spark]
     steps:
       - name: Download digest artifacts
         uses: actions/download-artifact@v4
@@ -440,6 +445,11 @@ jobs:
             tags=("${IMAGE}:${VERSION}" "${IMAGE}:${MAJOR_MINOR}" "${IMAGE}:sha-${SHA_SHORT}")
             if [[ "$PRERELEASE" != "true" ]]; then
               tags+=("${IMAGE}:latest" "${IMAGE}:cli")
+            fi
+          elif [[ "$VARIANT" == "cuda-spark" ]]; then
+            tags=("${IMAGE}:cuda-spark-${VERSION}" "${IMAGE}:cuda-spark-${MAJOR_MINOR}" "${IMAGE}:cuda-spark-sha-${SHA_SHORT}")
+            if [[ "$PRERELEASE" != "true" ]]; then
+              tags+=("${IMAGE}:cuda-spark")
             fi
           else
             tags=("${IMAGE}:cuda-${VERSION}" "${IMAGE}:cuda-${MAJOR_MINOR}" "${IMAGE}:cuda-sha-${SHA_SHORT}")
@@ -500,5 +510,6 @@ jobs:
           body: |
             ### Container Images (GHCR)
             - **Portable CLI (`linux/amd64`, `linux/arm64`):** `docker pull ghcr.io/${{ github.repository_owner }}/rti-runner:${{ needs.prepare-version.outputs.version }}`
-            - **NVIDIA CUDA 13.0 CLI (`linux/amd64`):** `docker pull ghcr.io/${{ github.repository_owner }}/rti-runner:cuda-${{ needs.prepare-version.outputs.version }}`
+            - **NVIDIA CUDA 13.0 CLI (`linux/amd64`, `linux/arm64`):** `docker pull ghcr.io/${{ github.repository_owner }}/rti-runner:cuda-${{ needs.prepare-version.outputs.version }}`
+            - **NVIDIA DGX Spark Optimized (`linux/arm64`, Blackwell `sm_121` + FlashAttention2):** `docker pull ghcr.io/${{ github.repository_owner }}/rti-runner:cuda-spark-${{ needs.prepare-version.outputs.version }}`
           files: release-assets/*

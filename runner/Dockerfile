@@ -37,12 +37,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=rti-cargo-registry \
          rm -rf /app/src-tauri/target/release/build/candle-flash-attn* /app/src-tauri/target/release/.fingerprint/candle-flash-attn*; \
        fi \
     && CANDLE_FLASH_ATTN_BUILD_DIR=/app/src-tauri/target/candle-flash-attn \
-    cargo build --release --no-default-features --features cuda,flash-attn --bin rti-runner \
+    RUSTFLAGS="-C target-feature=+fp16" \
+    cargo build --release --locked --no-default-features --features cuda,flash-attn --bin rti-runner \
     && cp /app/src-tauri/target/release/rti-runner /usr/local/bin/rti-runner \
     && (strip /usr/local/bin/rti-runner || true)
 
 
 FROM --platform=linux/arm64 nvidia/cuda:13.0.0-runtime-ubuntu24.04 AS runtime
+
+LABEL org.opencontainers.image.source="https://github.com/neil-119/rti" \
+      org.opencontainers.image.description="RTI headless CLI runner (NVIDIA DGX Spark ARM64 · CUDA 13.0 · sm_121 + FlashAttention2)" \
+      org.opencontainers.image.licenses="MIT"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     RTI_MODELS_DIR=/models \
