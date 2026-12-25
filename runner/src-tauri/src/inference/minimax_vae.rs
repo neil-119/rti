@@ -797,4 +797,283 @@ impl MiniMaxH3VideoVAE {
         );
         Ok(z_norm)
     }
+
+    /// Encodes a multi-frame RGB24 video (`frames_rgb.len()` frames of `width x height x 3`)
+    /// into normalized 3D video latents `[1, 24, lat_t, height/16, width/16]` matching
+    /// `MiniMaxH3VideoVAE.encode_temporal` in `comfy/ldm/minimax/vae.py`:
+    /// - `space_down = (2, 2, 2, 2, 1, 1)` (16x spatial compression)
+    /// - `time_down  = (1, 2, 2, 1, 1, 1)` (4x temporal compression)
+    /// - `clip_length = 17`, `token_drop = 3`
+    pub fn encode_rgb_video(
+        vae_path: &Path,
+        frames_rgb: &[Vec<u8>],
+        width: usize,
+        height: usize,
+        device: &Device,
+    ) -> CandleResult<Tensor> {
+        if frames_rgb.is_empty() {
+            return Err(candle_core::Error::Msg(
+                "encode_rgb_video requires at least 1 frame".to_string(),
+            ));
+        }
+        if frames_rgb.len() == 1 {
+            return Self::encode_rgb_image(vae_path, &frames_rgb[0], width, height, device);
+        }
+
+        let t0 = Instant::now();
+        let sf = SafeTensorsFile::open(vae_path)?;
+        let clip_length = 17usize;
+        let token_drop = 3usize;
+        let space_down = [2usize, 2, 2, 2, 1, 1];
+        let time_down = [1usize, 2, 2, 1, 1, 1];
+        let dtype = DType::F32;
+
+        // Helper: spatial reflect pad on 4D `[T, C, H, W]`
+        let reflect_pad_hw = |x: &Tensor, left: usize, right: usize, top: usize, bottom: usize| -> CandleResult<Tensor> {
+            let (_, _, h, w) = x.dims4()?;
+            let mut out = x.clone();
+            if top > 0 || bottom > 0 {
+                let mut parts: Vec<Tensor> = Vec::with_capacity(top + 1 + bottom);
+                for i in (0..top).rev() {
+                    let idx = (i + 1).min(h.saturating_sub(1));
+                    parts.push(out.narrow(2, idx, 1)?);
+                }
+                parts.push(out.clone());
+                for i in 0..bottom {
+                    let idx = h.saturating_sub(2 + i).min(h.saturating_sub(1));
+                    parts.push(out.narrow(2, idx, 1)?);
+                }
+                let refs: Vec<&Tensor> = parts.iter().collect();
+                out = Tensor::cat(&refs, 2)?;
+            }
+            if left > 0 || right > 0 {
+                let mut parts: Vec<Tensor> = Vec::with_capacity(left + 1 + right);
+                for i in (0..left).rev() {
+                    let idx = (i + 1).min(w.saturating_sub(1));
+                    parts.push(out.narrow(3, idx, 1)?);
+                }
+                parts.push(out.clone());
+                for i in 0..right {
+                    let idx = w.saturating_sub(2 + i).min(w.saturating_sub(1));
+                    parts.push(out.narrow(3, idx, 1)?);
+                }
+                let refs: Vec<&Tensor> = parts.iter().collect();
+                out = Tensor::cat(&refs, 3)?;
+            }
+            Ok(out)
+        };
+
+        // Helper: 3D CausalConv3d operating on `[T, C, H, W]` (batch=1 folded into T for fast batched conv2d).
+        // Front zero-pads time by `pad_t * 2`, reflect-pads space, then sums across `k_t` temporal taps.
+        let causal_conv3d = |x: &Tensor,
+                             w_name: &str,
+                             b_name: &str,
+                             pad_t: usize,
+                             spatial_pad: (usize, usize, usize, usize),
+                             t_stride: usize,
+                             s_stride: usize|
+         -> CandleResult<Tensor> {
+            let w5 = sf.load_tensor(w_name, device, dtype)?;
+            let b = sf.load_tensor(b_name, device, dtype)?;
+            let (t_in, c_in, _, _) = x.dims4()?;
+            let x_sp = if spatial_pad != (0, 0, 0, 0) {
+                reflect_pad_hw(x, spatial_pad.0, spatial_pad.1, spatial_pad.2, spatial_pad.3)?
+            } else {
+                x.clone()
+            };
+            let (_, _, h_sp, w_sp) = x_sp.dims4()?;
+
+            if w5.dims().len() == 4 || (w5.dims().len() == 5 && w5.dim(2)? == 1) {
+                let w4 = if w5.dims().len() == 5 {
+                    w5.squeeze(2)?
+                } else {
+                    w5
+                };
+                let out = x_sp.conv2d(&w4, 0, s_stride, 1, 1)?;
+                let b4 = b.reshape((1, b.elem_count(), 1, 1))?;
+                return out.broadcast_add(&b4);
+            }
+
+            let kt = w5.dim(2)?;
+            let front = pad_t * 2;
+            let x_tpad = if front > 0 {
+                let zeros = Tensor::zeros((front, c_in, h_sp, w_sp), dtype, device)?;
+                Tensor::cat(&[&zeros, &x_sp], 0)?
+            } else {
+                x_sp
+            };
+            let t_padded = t_in + front;
+            let t_out = (t_padded - kt) / t_stride + 1;
+
+            let mut acc: Option<Tensor> = None;
+            // Chunk along T (<= 4 frames per conv2d call) so no 4D activation buffer exceeds i32::MAX bytes in cuDNN/Candle.
+            let t_chunk = 4usize;
+            for k in 0..kt {
+                let wk = w5.narrow(2, k, 1)?.squeeze(2)?.contiguous()?;
+                let mut parts: Vec<Tensor> = Vec::new();
+                let mut o_start = 0usize;
+                while o_start < t_out {
+                    let o_len = (t_out - o_start).min(t_chunk);
+                    let x_sub = if t_stride == 1 {
+                        x_tpad.narrow(0, o_start + k, o_len)?.contiguous()?
+                    } else {
+                        let mut slices = Vec::with_capacity(o_len);
+                        for o in o_start..(o_start + o_len) {
+                            slices.push(x_tpad.narrow(0, o * t_stride + k, 1)?);
+                        }
+                        let refs: Vec<&Tensor> = slices.iter().collect();
+                        Tensor::cat(&refs, 0)?
+                    };
+                    parts.push(x_sub.conv2d(&wk, 0, s_stride, 1, 1)?);
+                    o_start += o_len;
+                }
+                let refs: Vec<&Tensor> = parts.iter().collect();
+                let term = if parts.len() == 1 {
+                    parts.into_iter().next().unwrap()
+                } else {
+                    Tensor::cat(&refs, 0)?
+                };
+                acc = Some(match acc {
+                    Some(prev) => (prev + term)?,
+                    None => term,
+                });
+            }
+            let b4 = b.reshape((1, b.elem_count(), 1, 1))?;
+            acc.expect("kt >= 1").broadcast_add(&b4)
+        };
+
+        // Helper: TemporalIsolatedGroupNorm (32 groups, eps = 1e-6) matching `group_norm_3d` in
+        // `comfy/ldm/minimax/vae.py`: normalizes per-frame over `(C/32, H, W)` isolated across time `T`.
+        // Processes <= 4 frames per slice so no intermediate buffer exceeds i32::MAX bytes on CUDA.
+        let group_norm_3d = |x: &Tensor, w_name: &str, b_name: &str| -> CandleResult<Tensor> {
+            let (t_len, c, h_sp, w_sp) = x.dims4()?;
+            let groups = 32usize;
+            let w = sf.load_tensor(w_name, device, DType::F32)?.reshape((1, c, 1, 1))?;
+            let b = sf.load_tensor(b_name, device, DType::F32)?.reshape((1, c, 1, 1))?;
+            let mut parts: Vec<Tensor> = Vec::new();
+            let mut t0 = 0usize;
+            while t0 < t_len {
+                let n = (t_len - t0).min(4);
+                let xf = x.narrow(0, t0, n)?.contiguous()?.to_dtype(DType::F32)?;
+                let xg = xf.reshape((n, groups, c / groups, h_sp, w_sp))?;
+                let mean = xg.mean_keepdim(2)?.mean_keepdim(3)?.mean_keepdim(4)?;
+                let centered = xg.broadcast_sub(&mean)?;
+                let var = centered
+                    .sqr()?
+                    .mean_keepdim(2)?
+                    .mean_keepdim(3)?
+                    .mean_keepdim(4)?;
+                let inv_std = (var + 1e-6)?.sqrt()?.recip()?;
+                let normed = centered
+                    .broadcast_mul(&inv_std)?
+                    .reshape((n, c, h_sp, w_sp))?;
+                parts.push(normed.broadcast_mul(&w)?.broadcast_add(&b)?.to_dtype(dtype)?);
+                t0 += n;
+            }
+            if parts.len() == 1 {
+                Ok(parts.into_iter().next().unwrap())
+            } else {
+                let refs: Vec<&Tensor> = parts.iter().collect();
+                Tensor::cat(&refs, 0)
+            }
+        };
+
+        let num_frames = frames_rgb.len();
+        let num_chunks = (num_frames + clip_length - 1) / clip_length;
+        let plane = width * height;
+        let mut z_chunks: Vec<Tensor> = Vec::with_capacity(num_chunks);
+
+        for chunk_idx in 0..num_chunks {
+            let f_start = chunk_idx * clip_length;
+            let mut tchw = vec![0.0f32; clip_length * 3 * plane];
+            for fi in 0..clip_length {
+                let src_idx = (f_start + fi).min(num_frames - 1);
+                let rgb = &frames_rgb[src_idx];
+                let base = fi * 3 * plane;
+                for p in 0..plane {
+                    let idx = p * 3;
+                    tchw[base + p] = (rgb[idx] as f32 / 255.0 - IMAGENET_MEAN[0]) / IMAGENET_STD[0];
+                    tchw[base + plane + p] =
+                        (rgb[idx + 1] as f32 / 255.0 - IMAGENET_MEAN[1]) / IMAGENET_STD[1];
+                    tchw[base + 2 * plane + p] =
+                        (rgb[idx + 2] as f32 / 255.0 - IMAGENET_MEAN[2]) / IMAGENET_STD[2];
+                }
+            }
+            let mut h = Tensor::from_vec(tchw, (clip_length, 3, height, width), device)?
+                .to_dtype(dtype)?;
+
+            // encoder.conv_in
+            h = causal_conv3d(&h, "encoder.conv_in.weight", "encoder.conv_in.bias", 1, (1, 1, 1, 1), 1, 1)?;
+
+            // encoder.down.0..5
+            for stage in 0..6 {
+                for blk in 0..2 {
+                    let p = format!("encoder.down.{stage}.block.{blk}.");
+                    let mut r = group_norm_3d(&h, &format!("{p}norm1.weight"), &format!("{p}norm1.bias"))?;
+                    r = silu(&r)?.to_dtype(dtype)?;
+                    r = causal_conv3d(&r, &format!("{p}conv1.weight"), &format!("{p}conv1.bias"), 1, (1, 1, 1, 1), 1, 1)?;
+                    r = group_norm_3d(&r, &format!("{p}norm2.weight"), &format!("{p}norm2.bias"))?;
+                    r = silu(&r)?.to_dtype(dtype)?;
+                    r = causal_conv3d(&r, &format!("{p}conv2.weight"), &format!("{p}conv2.bias"), 1, (1, 1, 1, 1), 1, 1)?;
+
+                    let sw = format!("{p}nin_shortcut.weight");
+                    let sb = format!("{p}nin_shortcut.bias");
+                    let residual = if sf.tensor_shape(&sw).is_ok() {
+                        causal_conv3d(&h, &sw, &sb, 0, (0, 0, 0, 0), 1, 1)?
+                    } else {
+                        h
+                    };
+                    h = (residual + r)?;
+                }
+
+                let ds_w = format!("encoder.down.{stage}.downsample.conv.weight");
+                let ds_b = format!("encoder.down.{stage}.downsample.conv.bias");
+                if sf.tensor_shape(&ds_w).is_ok() {
+                    let s_st = space_down[stage];
+                    let t_st = time_down[stage];
+                    let sp_pad = if s_st == 2 { (0, 1, 0, 1) } else { (1, 1, 1, 1) };
+                    h = causal_conv3d(&h, &ds_w, &ds_b, 1, sp_pad, t_st, s_st)?;
+                }
+            }
+
+            // encoder.norm_out -> SiLU -> encoder.conv_out -> quant_conv
+            h = group_norm_3d(&h, "encoder.norm_out.weight", "encoder.norm_out.bias")?;
+            h = silu(&h)?.to_dtype(dtype)?;
+            h = causal_conv3d(&h, "encoder.conv_out.weight", "encoder.conv_out.bias", 1, (1, 1, 1, 1), 1, 1)?;
+            h = causal_conv3d(&h, "quant_conv.weight", "quant_conv.bias", 0, (0, 0, 0, 0), 1, 1)?;
+
+            // [T_chunk_lat, 24, H/16, W/16] -> [1, 24, T_chunk_lat, H/16, W/16]
+            let mean_24 = h
+                .to_dtype(DType::F32)?
+                .narrow(1, 0, 24)?
+                .contiguous()?
+                .transpose(0, 1)?
+                .contiguous()?
+                .unsqueeze(0)?;
+            z_chunks.push(mean_24.to_device(&Device::Cpu)?);
+        }
+
+        let refs: Vec<&Tensor> = z_chunks.iter().collect();
+        let mut z_all = Tensor::cat(&refs, 2)?;
+        let z_t = z_all.dim(2)?;
+        if z_t > token_drop {
+            z_all = z_all.narrow(2, 0, z_t - token_drop)?;
+        }
+
+        let lat_mean = Tensor::from_slice(&LATENTS_MEAN, (1, 24, 1, 1, 1), &Device::Cpu)?;
+        let lat_std = Tensor::from_slice(&LATENTS_STD, (1, 24, 1, 1, 1), &Device::Cpu)?;
+        let z_norm = z_all.broadcast_sub(&lat_mean)?.broadcast_div(&lat_std)?;
+        let z_rms = z_norm.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?;
+
+        println!(
+            "[RTI Pure Rust VAE] Encoded {} video frames ({}x{}) -> neural latent {:?} (rms={:.3}) in {:.2?}!",
+            num_frames,
+            width,
+            height,
+            z_norm.dims(),
+            z_rms,
+            t0.elapsed()
+        );
+        Ok(z_norm)
+    }
 }

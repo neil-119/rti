@@ -26,6 +26,7 @@ pub mod seedvr2_dit;
 pub mod seedvr2_pipeline;
 pub mod seedvr2_vae;
 pub mod span_upscaler;
+pub mod face_fix;
 pub mod sensenova_mot;
 pub mod sensenova_pipeline;
 pub mod vram_manager;

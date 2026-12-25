@@ -7,7 +7,8 @@ export const RTI_MCP_INSTRUCTIONS = [
     '- Still images & multi-reference keyframe editing (up to 4K): `sensenova-u1.6-int8-convrot.safetensors` via rti_generate_image / rti_edit_image.',
     '- Music / film scores (48 kHz stereo, 5-600s): ALWAYS prefer `ace-music-v1-flash.safetensors` FIRST whenever installed on an online runner (richer wall-of-sound orchestral/hybrid production density); fall back to `ace-step-1.5-turbo.safetensors` only if ACE Music V1 Flash is unavailable. Call via rti_generate_music.',
     '- Standalone TTS / zero-shot voice cloning (44.1 kHz): `ming-3.0-tts-0.5b` (enable_video: false, enable_speech: true).',
-    '- 4K restoration / upscaling: Use **`span-modern-spanimation-2x.safetensors`** (`2x_ModernSpanimationV1.safetensors`, pure-Rust SPAN) or **`animesharp-v4-fast.safetensors`** (`2x-AnimeSharpV4_Fast_RCAN_PU.safetensors` / `2x-AnimeSharpV4_RCAN.safetensors`, pure-Rust RCAN/RCAN-PU) for **2D anime, cel-shaded animation, and illustration** (much faster, crisp clean anime eyes & flat cel fills with zero photoreal hallucination/speckles). Use **`seedvr2-3b-int8-convrot.safetensors`** (video preset: batch_size=49, temporal_overlap=9, tile_size=1024, color_fix="wavelet") for **photorealistic, live-action, and 3D CGI** footage.',
+    '- 4K restoration / upscaling: Use **`span-modern-spanimation-2x.safetensors`** (`2x_ModernSpanimationV1.safetensors`, pure-Rust SPAN — preferred for 2D anime) or optional alternatives **`animesharp-v4-fast.safetensors`** / **`2x-AnimeSharpV4_RCAN.safetensors`** for **2D anime, cel-shaded animation, and illustration**. Use **`seedvr2-3b-int8-convrot.safetensors`** (video preset: batch_size=49, temporal_overlap=9, tile_size=1024, color_fix="wavelet") for **photorealistic, live-action, and 3D CGI** footage.',
+    '- H3 FACE FIX (`rti_face_fix`): Whenever `rti_inspect_take` shows a distant/wide-shot character face (`< 120px` tall) with small-token eye or facial distortion, run `rti_face_fix` BEFORE upscaling (pure-Rust `.safetensors`-only V2V track-crop-refine-composite at `512x512` using the canonical `<Picture 1>` bust reference; preserves background & audio). Agents should proactively run it when relevant unless the user disables it (`enabled: false`).',
     '',
     'STRICT MINIMAX-H3 PROMPT FORMAT (required for pi-H3 1.5 and LightX2V Ref2VA Turbo):',
     '- T2VA / I2VA / FL2VA (pi-H3 1.5): For I2VA start line 1 with `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.` followed by a blank line, then strictly: `integrated_multimodal_description: [Shot 1] ...` (use `(S1)`/`(S2)` and `<d>[Language] Spoken text.</d>`), `overall_soundscape: ...` (or `N/A` if silent), and `non_diegetic_music: N/A` (generate music separately with ACE Music V1 Flash).',
@@ -286,6 +287,48 @@ export const MCP_TOOLS = [
                 temporal_overlap: { type: 'integer', minimum: 0, maximum: 32 },
                 steps: { type: 'integer' },
                 seed: { type: 'integer' },
+                runner_id: { type: 'string' }
+            }
+        }
+    },
+    {
+        name: 'rti_face_fix',
+        description: 'Pure-Rust `.safetensors`-only H3 Face Fix (V2V track-crop-refine-composite): fixes small/distant character faces (< 120px tall) that suffer from 16x16 DiT token starvation in wide shots. Crops and scales the tracked face/head box up to 512x512, runs a fast low-denoise MiniMax-H3 Ref2VA V2V pass anchored to the character bust reference (<Picture 1>), and blends it back with a cosine-feathered elliptical mask while preserving background and audio. Run before SPAN/SeedVR2 upscaling whenever relevant, or pass `enabled: false` to skip.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                enabled: {
+                    type: 'boolean',
+                    description: 'Toggle H3 Face Fix on/off (default: true). When false, returns the source take unchanged.'
+                },
+                source_take_id: { type: 'string', description: 'Completed take ID to refine' },
+                source_asset_id: { type: 'string', description: 'Direct source MP4 filename (alternative to source_take_id)' },
+                reference_image_path: {
+                    type: 'string',
+                    description: 'Canonical character bust reference image filename (<Picture 1>) staged in the runner enclave'
+                },
+                prompt: {
+                    type: 'string',
+                    description: 'Optional positive Ref2VA portrait prompt describing the character face/eyes/markings'
+                },
+                start_sec: { type: 'number', description: 'Optional window start time in seconds (default 0.0)' },
+                end_sec: { type: 'number', description: 'Optional window end time in seconds (default full clip)' },
+                start_box: {
+                    type: 'array',
+                    items: { type: 'number' },
+                    description: 'Normalized starting crop box [cx, cy, w, h] in 0..1 coordinates (default [0.5, 0.25, 0.32, 0.45])'
+                },
+                end_box: {
+                    type: 'array',
+                    items: { type: 'number' },
+                    description: 'Optional normalized ending crop box [cx, cy, w, h] linearly interpolated across [start_sec..end_sec) to track zooms/pans'
+                },
+                crop_size: { type: 'integer', minimum: 256, maximum: 768, description: 'Square V2V crop resolution (multiple of 32, default 512)' },
+                denoise_strength: { type: 'number', minimum: 0.15, maximum: 0.85, description: 'Partial-noise V2V denoise strength (default 0.45)' },
+                steps: { type: 'integer', minimum: 2, maximum: 24, description: 'V2V denoising steps (default 8 with Turbo LoRA)' },
+                use_anime_lora: { type: 'boolean', description: 'Include h3_anime_lora.safetensors when installed (default true)' },
+                seed: { type: 'integer' },
+                label: { type: 'string' },
                 runner_id: { type: 'string' }
             }
         }

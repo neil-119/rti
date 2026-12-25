@@ -386,7 +386,7 @@ pub fn generate_minimax_h3_video_with_options(
     };
     let shift_v = opts.video_shift.unwrap_or(default_shift_v).clamp(1.0, 20.0);
     let shift_a = opts.audio_shift.unwrap_or(default_shift_a).clamp(1.0, 10.0);
-    let sigmas_v = match custom_sigmas {
+    let mut sigmas_v = match custom_sigmas {
         Some(ref s) if s.len() >= 2 => s.clone(),
         _ if use_dwd => {
             let dwd_steps = steps.clamp(1, 4);
@@ -396,6 +396,28 @@ pub fn generate_minimax_h3_video_with_options(
         _ if use_lora_turbo => lightx2v_turbo_sigmas(steps.clamp(1, 16), shift_v),
         _ => simple_flow_sigmas(steps.clamp(4, 50), shift_v),
     };
+    if opts.init_video_path.is_some() {
+        let denoise = opts.denoise_strength.unwrap_or(0.45).clamp(0.05, 1.0);
+        if denoise < 0.999 {
+            // Treat `denoise` directly as the starting noise fraction `sigma_0` in
+            // `x_0 = (1 - sigma_0) * z_clean + sigma_0 * noise`, then invert the flow shift
+            // to step smoothly along the exact `shift_v` curvature from `sigma_0` down to `0.0`.
+            let n_v2v = steps.clamp(2, 24);
+            let q0 = denoise / (shift_v - (shift_v - 1.0) * denoise);
+            let mut v2v_sigmas = Vec::with_capacity(n_v2v + 1);
+            for i in 0..n_v2v {
+                let q = q0 * ((n_v2v - i) as f64 / n_v2v as f64);
+                let s = (shift_v * q) / (1.0 + (shift_v - 1.0) * q);
+                v2v_sigmas.push(s);
+            }
+            v2v_sigmas.push(0.0);
+            println!(
+                "[RTI Pure Rust MiniMax-H3] V2V partial-noise schedule: denoise={:.2}, shift_v={:.1}, steps={}, sigma_0={:.4} -> 0.0",
+                denoise, shift_v, n_v2v, v2v_sigmas[0]
+            );
+            sigmas_v = v2v_sigmas;
+        }
+    }
     let total_steps = sigmas_v.len().saturating_sub(1);
     let sigmas_a: Vec<f64> = sigmas_v
         .iter()
@@ -877,6 +899,55 @@ pub fn generate_minimax_h3_video_with_options(
         }
     }
 
+    // Optional V2V init video encoding via 3D Causal Video VAE (e.g. H3 Face Fix / V2V Detailer)
+    let init_video_latent_cpu: Option<Tensor> = if let Some(init_vid_path) = opts.init_video_path {
+        let mut cmd = crate::inference::ffmpeg::ffmpeg_command();
+        let out = cmd
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(init_vid_path)
+            .args([
+                "-vf",
+                &format!("scale={width}:{height}:flags=lanczos,setsar=1"),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "pipe:1",
+            ])
+            .output()
+            .map_err(|e| candle_core::Error::Msg(format!("V2V ffmpeg decode failed: {e}")))?;
+        if !out.status.success() {
+            return Err(candle_core::Error::Msg(format!(
+                "V2V ffmpeg decode exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let frame_bytes = width * height * 3;
+        let n_dec = out.stdout.len() / frame_bytes;
+        if n_dec == 0 {
+            return Err(candle_core::Error::Msg(format!(
+                "V2V init video {:?} decoded 0 frames",
+                init_vid_path
+            )));
+        }
+        let mut frames_rgb = Vec::with_capacity(n_dec);
+        for i in 0..n_dec {
+            frames_rgb.push(out.stdout[i * frame_bytes..(i + 1) * frame_bytes].to_vec());
+        }
+        let vae_dev = Device::new_cuda(cuda_device_id).unwrap_or(Device::Cpu);
+        let z = MiniMaxH3VideoVAE::encode_rgb_video(&video_vae_path, &frames_rgb, width, height, &vae_dev)?;
+        Some(z.to_device(&Device::Cpu)?)
+    } else {
+        None
+    };
+
+    let lat_t = if let Some(ref z_init) = init_video_latent_cpu {
+        z_init.dim(2)?
+    } else {
+        lat_t
+    };
+
     if let Some(cb) = on_progress {
         cb(ProgressUpdate {
             progress: 14,
@@ -1009,7 +1080,15 @@ pub fn generate_minimax_h3_video_with_options(
 
         let mut video_x = seeded_randn(Some(seed_base), 1, &[1, 24, lat_t, lat_h, lat_w], &dev2)?;
         let mut audio_x = seeded_randn(Some(seed_base), 2, &[1, 32, 2, audio_t], &dev2)?;
-        if use_dwd {
+        if let Some(ref z_init_cpu) = init_video_latent_cpu {
+            let s0 = sigmas_v[0];
+            let z_dev = z_init_cpu.to_device(&dev2)?.to_dtype(DType::F32)?;
+            video_x = ((z_dev * (1.0 - s0))? + (video_x * s0)?)?;
+            println!(
+                "[RTI Pure Rust MiniMax-H3] Initialized V2V latent {:?} at sigma_0={:.4} (clean weight={:.4})",
+                video_x.dims(), s0, 1.0 - s0
+            );
+        } else if use_dwd {
             // Match ComfyUI `CONST.noise_scaling(sigma_0, noise, zeros)` when `sigma_0 < 1.0`
             video_x = (video_x * sigmas_v[0])?;
             audio_x = (audio_x * sigmas_a[0])?;

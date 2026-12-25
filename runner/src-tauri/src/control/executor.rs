@@ -170,6 +170,41 @@ async fn execute_generation_job(
     let seedvr2_tile_size = job.payload.get("tile_size").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(768);
     let seedvr2_tile_overlap = job.payload.get("tile_overlap").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(64);
 
+    let is_face_fix_action = job
+        .payload
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("face_fix"))
+        .unwrap_or(false);
+    let face_fix_ref_image = match job
+        .payload
+        .get("reference_image_path")
+        .and_then(|v| v.as_str())
+    {
+        Some(s) => resolve_enclave_asset(plane, &enclave_dir, s).await,
+        None => None,
+    };
+    let parse_norm_box = |key: &str| -> Option<crate::inference::face_fix::NormBox> {
+        let arr = job.payload.get(key)?.as_array()?;
+        if arr.len() < 4 {
+            return None;
+        }
+        Some(crate::inference::face_fix::NormBox {
+            cx: arr[0].as_f64()? as f32,
+            cy: arr[1].as_f64()? as f32,
+            w: arr[2].as_f64()? as f32,
+            h: arr[3].as_f64()? as f32,
+        })
+    };
+    let face_fix_start_box = parse_norm_box("start_box").unwrap_or_default();
+    let face_fix_end_box = parse_norm_box("end_box");
+    let face_fix_start_sec = job.payload.get("start_sec").and_then(|v| v.as_f64());
+    let face_fix_end_sec = job.payload.get("end_sec").and_then(|v| v.as_f64());
+    let face_fix_crop_size = job.payload.get("crop_size").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(512);
+    let face_fix_denoise = job.payload.get("denoise_strength").and_then(|v| v.as_f64()).unwrap_or(0.45);
+    let face_fix_steps = job.payload.get("steps").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(8);
+    let face_fix_use_anime_lora = job.payload.get("use_anime_lora").and_then(|v| v.as_bool()).unwrap_or(true);
+
     let last_frame = match job
         .payload
         .get("last_frame")
@@ -545,7 +580,60 @@ async fn execute_generation_job(
             None
         };
 
-        let video_res = match model_id_owned.as_str() {
+        let video_res = if is_face_fix_action {
+            let input_str = source_asset_path
+                .clone()
+                .ok_or_else(|| {
+                    crate::inference::InferenceError::Config(
+                        "H3 Face Fix requires source_asset_id (or source_take_id) pointing to an input video.".to_string(),
+                    )
+                });
+            let ref_str = face_fix_ref_image
+                .clone()
+                .or_else(|| req_clone.reference_frames.first().cloned())
+                .ok_or_else(|| {
+                    crate::inference::InferenceError::Config(
+                        "H3 Face Fix requires reference_image_path (canonical character bust portrait).".to_string(),
+                    )
+                });
+            input_str.and_then(|in_str| {
+                ref_str.and_then(|r_str| {
+                    let out_filename = format!("facefix_{}.mp4", uuid::Uuid::new_v4());
+                    let out_path = enclave_clone.join(&out_filename);
+                    let cfg = crate::inference::face_fix::FaceFixConfig {
+                        reference_image_path: PathBuf::from(&r_str),
+                        prompt: req_clone.prompt.clone(),
+                        start_sec: face_fix_start_sec,
+                        end_sec: face_fix_end_sec,
+                        start_box: face_fix_start_box,
+                        end_box: face_fix_end_box,
+                        crop_size: face_fix_crop_size,
+                        denoise_strength: face_fix_denoise,
+                        steps: face_fix_steps,
+                        use_anime_lora: face_fix_use_anime_lora,
+                        seed: req_clone.seed,
+                        ..Default::default()
+                    };
+                    let pipe = crate::inference::face_fix::H3FaceFixPipeline::new(cfg);
+                    pipe.refine_video(&PathBuf::from(&in_str), &out_path, None)
+                        .map(|res| crate::inference::GenerationResult {
+                            model_id: model_id_owned.clone(),
+                            asset_filename: out_filename,
+                            width: res.width,
+                            height: res.height,
+                            duration_seconds: if res.fps > 0.0 {
+                                res.total_frames as f64 / res.fps
+                            } else {
+                                0.0
+                            },
+                            format: "mp4".to_string(),
+                            prompt: req_clone.prompt.clone(),
+                            latent_tail_filename: None,
+                        })
+                })
+            })
+        } else {
+        match model_id_owned.as_str() {
             m if m.starts_with("sensenova") || m.contains("sensenova") => {
                 let models_root = crate::model_store::ModelStore::default_dir();
                 crate::inference::sensenova_pipeline::resolve_sensenova_local_paths(
@@ -895,10 +983,12 @@ async fn execute_generation_job(
                 )?;
                 pipeline.generate_to_file(&req_clone, &enclave_clone)
             }
+        }
         };
 
         let mut final_video = video_res?;
-        let is_minimax_engine = !model_id_owned.starts_with("wan-2.1")
+        let is_minimax_engine = !is_face_fix_action
+            && !model_id_owned.starts_with("wan-2.1")
             && !model_id_owned.starts_with("ltx-video")
             && !model_id_owned.contains("ming")
             && !model_id_owned.contains("ace-step")

@@ -57,6 +57,10 @@ pub struct MiniMaxChainedOptions<'a> {
     pub audio_shift: Option<f64>,
     /// Optional explicit sampler override (`Auto` uses `Euler` for Turbo/DWD, `ResMultistep` for pure Base/Combat).
     pub sampler: Option<MiniMaxSampler>,
+    /// Optional source video path for Video-to-Video (V2V) partial-noise refinement (e.g. H3 Face Fix).
+    pub init_video_path: Option<&'a Path>,
+    /// Optional V2V denoise strength in `(0.05..=1.0]` when `init_video_path` is set (default `0.45`).
+    pub denoise_strength: Option<f64>,
     pub seed: Option<u64>,
     pub continuation: bool,
     pub enable_scene_cuts: bool,

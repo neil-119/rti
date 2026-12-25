@@ -8,6 +8,14 @@
 
 RTI gives your AI agents the power to generate **video, images, music, and voices (including voice cloning)** right on your own hardware. It is **100% free, open source, and built in Rust** — running on **Windows, Mac, and Linux** with zero Python environments to fight. Use it with your favorite AI chat agent, like **OpenAI Codex**, **Anthropic Claude**, or **Google Antigravity**.
 
+**Table of Contents:**
+1. [Getting Started](#getting-started)
+2. [Capabilities & Supported Models](#capabilities--supported-models)
+3. [Examples](#examples)
+4. [Support](#support)
+5. [Repository Map](#repository-map)
+6. [Credits & Acknowledgments](#credits--acknowledgments)
+
 ---
 
 ## Getting Started
@@ -62,8 +70,9 @@ All models run locally in pure Rust and strictly enforce our **`.safetensors`-on
 
 | Capability | Model (`.safetensors`) | Highlights |
 | :--- | :--- | :--- |
-| **Video + Synced Audio** | `minimax-h3-pi-4step-dwd.safetensors` | 4-step Direct Wavelet Decoding (`pi-H3`) synchronized 24 fps video + 32 kHz stereo audio; T2V, I2V, first/last frame, voice lip-sync, and 16–60s continuous MultiDiffusion |
-| **4K Video Upscaling** | `seedvr2-3b-int8-convrot.safetensors` | 1-step temporal video & image restoration with custom CUDA Winograd kernels and causal temporal VAE slicing (`batch_size=49`, `temporal_overlap=9`, `tile_size=1024`) |
+| **Video + Synced Audio** | `minimax-h3-ref2va-int8-convrot.safetensors` · `minimax-h3-fl2va-int8-convrot.safetensors` · `pi-h3-4step-dwd.safetensors` | Synchronized 24 fps video + 32 kHz stereo audio; full 20-step Base Ref2VA (character/voice reference conditioning), 4-step Direct Wavelet Decoding (`pi-H3`), first/last frame chaining, 16–60s continuous MultiDiffusion, and **H3 Face Fix (`rti_face_fix`)** V2V track-crop-refine-composite for distant/wide-shot faces |
+| **LoRA Adapters** | `H3-ANIME-LORA` · `MiniMax-H3-Combat-Base-V2` · `Minimax-h3-Turbo` (4/8-step) · `pi-H3 1.5` (2/4-step DWD) | Swappable `.safetensors` adapters fused cleanly at load time — stepped 2D anime sakuga motion (`H3-ANIME-LORA`), combat hit-reaction choreography (`Combat-Base-V2`), and fast Turbo/DWD distillation |
+| **4K Video Upscaling** | `2x_ModernSpanimationV1.safetensors` *(2D Anime)* · `2x-AnimeSharpV4` *(RCAN/RCAN-PU)* · `seedvr2-3b-int8-convrot.safetensors` *(Photoreal / 3D CGI)* | Domain-matched pure-Rust super-resolution: fast **SPAN** & **RCAN** for razor-sharp 2D anime lineart without eye distortion, plus 1-step **SeedVR2** with custom CUDA Winograd kernels & causal temporal VAE slicing (`batch_size=49`) for photorealistic & 3D CGI footage |
 | **Image Gen & Editing** | `sensenova-u1.6-int8-convrot.safetensors` | VAE-free unified text-to-image + single/multi-reference instruction editing with 4-step & 8-step distilled `.safetensors` LoRAs |
 | **Music & Film Scores** | `ace-music-v1-flash.safetensors` *(default)* / `ace-step-1.5-turbo.safetensors` | 48 kHz stereo soundtracks, orchestral scores, and vocal songs (10s to 10 min) with BPM, key, time signature, and lyric control |
 | **Voice Cloning & TTS** | `ming-3.0-tts-0.5b.safetensors` | Zero-shot 44.1 kHz voice cloning (CAM++ speaker encoder), prosody controls, and inline tags (`[Laughter]`, `[Sigh]`, `[Breathing]`) |
@@ -88,6 +97,7 @@ Browse what RTI can generate 100% locally on your own GPUs *(all examples below 
 | Example | Modality | Models Used | Links |
 | :--- | :--- | :--- | :--- |
 | ***THE LAST ORBIT*** *(2m23s Sci-Fi Short Film)* | Video + Synced Audio + 4K Upscale + Score | `pi-H3`, `SeedVR2`, `SenseNova-U1.6`, `ACE Music V1 Flash` | [Walkthrough & Prompts](examples/the-last-orbit/README.md) · [Watch MP4](examples/the-last-orbit/the_last_orbit.mp4) |
+| ***Ossuary Skeleton Legion*** *(15s 2D Anime Action)* | Ref2VA Anime + Face Fix + 4K SPAN + Score | `MiniMax-H3 Ref2VA`, `H3-ANIME-LORA`, `rti_face_fix`, `SPAN`, `ACE Music V1 Flash` | [Walkthrough & Prompts](examples/ossuary-skeleton-legion/README.md) · [Watch MP4](examples/ossuary-skeleton-legion/ossuary_skeleton_legion.mp4) |
 | ***D-Minor Cinematic Symphony*** *(60s Orchestral Score)* | 48 kHz Stereo Music | `ACE Music V1 Flash` | [Walkthrough & Prompt](examples/d-minor-symphony/README.md) · [Listen MP3](examples/d-minor-symphony/d_minor_symphony.mp3) |
 | **Keyframe Generation & Editing** | Text-to-Image + Instruction Edit | `SenseNova-U1.6-8B-MoT` | [See Workflow](examples/the-last-orbit/README.md#2-generate--edit-keyframes-rti_generate_image--rti_edit_image) |
 
@@ -100,6 +110,16 @@ Directed, generated (16 shots of `pi-H3` video + synced audio), scored (`ACE Mus
 ![THE LAST ORBIT Hero Frame](examples/the-last-orbit/hero_black_hole.jpg)
 
 ![THE LAST ORBIT 9-Frame Storyboard](examples/the-last-orbit/storyboard_grid.jpg)
+
+### *Ossuary Skeleton Legion* — 2D Dark-Fantasy Anime Action (`Ref2VA` + `H3-ANIME-LORA` + `rti_face_fix` + `SPAN` 4K)
+A 15-second original-IP 2D anime action sequence generated with 20-step Base **MiniMax-H3 Ref2VA** and stepped **`H3-ANIME-LORA`**, scored with **`ACE Music V1 Flash`**, refined on distant character faces with pure-Rust **H3 Face Fix (`rti_face_fix`)**, and upscaled to 4K with pure-Rust **SPAN (`2x_ModernSpanimationV1.safetensors`)**:
+
+- **Watch the sequence:** [`examples/ossuary-skeleton-legion/ossuary_skeleton_legion.mp4`](examples/ossuary-skeleton-legion/ossuary_skeleton_legion.mp4)
+- **Full prompt & workflow breakdown:** [`examples/ossuary-skeleton-legion/README.md`](examples/ossuary-skeleton-legion/README.md)
+
+![Ossuary Skeleton Legion Hero Frame](examples/ossuary-skeleton-legion/hero_ossuary_legion.jpg)
+
+![Ossuary Skeleton Legion 9-Frame Storyboard](examples/ossuary-skeleton-legion/storyboard_grid.jpg)
 
 ### *D-Minor Cinematic Symphony* — Pure-Rust Orchestral Score (`ACE Music V1 Flash`)
 A 60-second, 48 kHz stereo orchestral score generated in a single `rti_generate_music` call — zero Python, pure Rust + CUDA:
@@ -130,6 +150,7 @@ If you find RTI useful, please consider supporting me on **Patreon** to help pay
 - [`worker/`](worker/) — Cloudflare Worker MCP Server & Control-Plane (D1 + R2)
 - [`server/`](server/) — Self-hosted Node.js/TypeScript Control-Plane, SQLite store, FFmpeg stitcher, and inline widgets
 - [`examples/the-last-orbit/`](examples/the-last-orbit/) — Full black hole short film example, storyboard, and prompts
+- [`examples/ossuary-skeleton-legion/`](examples/ossuary-skeleton-legion/) — Original 2D anime action example (`Ref2VA`, `H3-ANIME-LORA`, `rti_face_fix`, `SPAN` 4K)
 - [`examples/d-minor-symphony/`](examples/d-minor-symphony/) — 60s pure-Rust orchestral film score example (`ACE Music V1 Flash`)
 - [`skills/`](skills/) — Portable AI agent skills ([`rti-mcp`](skills/rti-mcp/SKILL.md), [`rti-director`](skills/rti-director/SKILL.md))
 - [`docs/`](docs/) — Architecture notes & Rust/CUDA optimization write-ups
@@ -140,16 +161,21 @@ If you find RTI useful, please consider supporting me on **Patreon** to help pay
 
 RTI stands on the shoulders of an incredible open-source community:
 
-- **Reference Workflows:** Special thanks to [**ComfyUI**](https://github.com/comfyanonymous/ComfyUI) and [**ComfyUI-SeedVR2_VideoUpscaler**](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) — their reference workflows and implementations were immensely helpful when porting these models to run natively in Rust.
+- **Reference Workflows:** Special thanks to [**ComfyUI**](https://github.com/comfyanonymous/ComfyUI), [**ComfyUI-SeedVR2_VideoUpscaler**](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler), and [**spandrel (`chaiNNer-org`)**](https://github.com/chaiNNer-org/spandrel) — their reference workflows and architecture implementations were immensely helpful when porting these models to run natively in Rust.
 - **Core Libraries & Standards:**
   - [**Candle**](https://github.com/huggingface/candle) — Pure-Rust ML tensor & CUDA inference framework
   - [**safetensors**](https://github.com/huggingface/safetensors) — Safe, fast, zero-copy tensor weight format
   - [**Tauri**](https://github.com/tauri-apps/tauri) — Lightweight cross-platform desktop runner shell
   - [**FFmpeg**](https://ffmpeg.org/) — Video/audio muxing, color-accurate encoding, and sequence stitching
   - [**Model Context Protocol (MCP)**](https://modelcontextprotocol.io/) — Open standard connecting AI chat agents to local tools
-- **Model Authors:**
-  - [**MiniMax (`MiniMax-H3` / `pi-H3`)**](https://huggingface.co/MiniMaxAI) — Synchronized video + audio generation & Direct Wavelet Decoding
-  - [**ByteDance Seed (`SeedVR2`)**](https://huggingface.co/ByteDance-Seed) — 1-step diffusion video & image super-resolution
+- **Model & Adapter Authors:**
+  - [**MiniMax (`MiniMax-H3`)**](https://huggingface.co/MiniMaxAI) — Synchronized video + audio generation & 3D Video/Audio VAEs
+  - [**Lakonik (`pi-H3 1.5`)**](https://huggingface.co/Lakonik) — 2-step & 4-step Direct Wavelet Decoding (DWD) adapters
+  - [**LightX2V (`Minimax-h3-Turbo`)**](https://huggingface.co/lightx2v/Minimax-h3-Turbo) — 4-step & 8-step Ref2VA / FL2VA distilled Turbo LoRAs
+  - [**JOKER141 (`H3-ANIME-LORA` & `MiniMax-H3-Combat-Base-V2`)**](https://huggingface.co/JOKER141) — 2D anime sakuga motion & combat hit-reaction LoRA adapters
+  - [**AshtakaOOf (`safetensored-upscalers` / `2x_ModernSpanimationV1` SPAN)**](https://huggingface.co/AshtakaOOf/safetensored-upscalers) — Fast, crisp 2D anime super-resolution weights in `.safetensors`
+  - [**Kim2091 (`2x-AnimeSharpV4` RCAN / RCAN-PU)**](https://huggingface.co/Kim2091/2x-AnimeSharpV4) — H.264-trained anime video super-resolution weights in `.safetensors`
+  - [**ByteDance Seed (`SeedVR2`)**](https://huggingface.co/ByteDance-Seed) — 1-step diffusion video & image super-resolution for photoreal & 3D CGI
   - [**OpenSenseNova (`SenseNova-U1.6-8B-MoT`)**](https://github.com/OpenSenseNova/SenseNova-U1) ([HuggingFace](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT)) — Unified VAE-free text-to-image & instruction editing
   - [**ACE Music (`ACE Music V1 Flash`)**](https://acemusic.ai) & [**ACE-Step (`ACE-Step 1.5`)**](https://github.com/ace-step/ACE-Step) — 48 kHz stereo music & film score synthesis
   - [**InclusionAI (`Ming-3.0-TTS`)**](https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5B) — Zero-shot 44.1 kHz voice cloning & speech synthesis

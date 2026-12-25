@@ -706,6 +706,8 @@ impl MiniMaxH3Pipeline {
                 video_shift: req.video_shift,
                 audio_shift: req.audio_shift,
                 sampler: explicit_sampler,
+                init_video_path: None,
+                denoise_strength: None,
                 seed: req.seed,
                 continuation: req.continuation,
                 enable_scene_cuts: req.enable_scene_cuts.unwrap_or(false),

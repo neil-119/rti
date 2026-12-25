@@ -8,6 +8,7 @@ export const CORE_MCP_TOOL_NAMES = new Set([
     'rti_edit_image',
     'rti_generate_music',
     'rti_upscale_take',
+    'rti_face_fix',
     'rti_prepare_webrtc_upload',
     'rti_inspect_take',
     'rti_stitch_takes',
@@ -25,6 +26,7 @@ export const JOB_QUEUE_TOOLS = new Set([
     'rti_edit_image',
     'rti_generate_music',
     'rti_upscale_take',
+    'rti_face_fix',
     'rti_inspect_take',
     'rti_stitch_takes'
 ]);
@@ -45,6 +47,8 @@ export function resolveDefaultModelId(toolName, rawModelId, args) {
             return 'ace-music-v1-flash.safetensors';
         case 'rti_upscale_take':
             return 'seedvr2-3b-int8-convrot.safetensors';
+        case 'rti_face_fix':
+            return 'minimax-h3-ref2va-turbo-8step-int8.safetensors';
         default: {
             const hasRefAudio = (typeof args?.reference_audio_path === 'string' && args.reference_audio_path.trim().length > 0) ||
                 (Array.isArray(args?.reference_audio_paths) &&
@@ -84,7 +88,8 @@ export async function executeCoreMcpTool(store, auth, baseUrl, name, args) {
         case 'rti_generate_image':
         case 'rti_edit_image':
         case 'rti_generate_music':
-        case 'rti_upscale_take': {
+        case 'rti_upscale_take':
+        case 'rti_face_fix': {
             const now = nowSec();
             const takeId = globalThis.crypto.randomUUID();
             const jobId = globalThis.crypto.randomUUID();
@@ -125,12 +130,25 @@ export async function executeCoreMcpTool(store, auth, baseUrl, name, args) {
                 }
                 sourceAssetId = String(src.image);
             }
-            if ((name === 'rti_edit_image' || name === 'rti_upscale_take') &&
+            if (name === 'rti_face_fix' && args.enabled === false) {
+                return {
+                    skipped: true,
+                    reason: 'face_fix_disabled',
+                    source_take_id: args.source_take_id ?? null,
+                    source_asset_id: sourceAssetId || null
+                };
+            }
+            if ((name === 'rti_edit_image' || name === 'rti_upscale_take' || name === 'rti_face_fix') &&
                 !sourceAssetId &&
                 !Array.isArray(args.reference_image_paths)) {
                 throw new Error(`${name} requires source_take_id or source_asset_id`);
             }
-            const prompt = String(args.prompt || (name === 'rti_upscale_take' ? 'SeedVR2 upscale' : '')).trim();
+            const prompt = String(args.prompt ||
+                (name === 'rti_upscale_take'
+                    ? 'SeedVR2 upscale'
+                    : name === 'rti_face_fix'
+                        ? 'H3 Face Fix portrait refinement'
+                        : '')).trim();
             if (!prompt) {
                 throw new Error(`prompt is required for ${name}`);
             }
@@ -144,6 +162,7 @@ export async function executeCoreMcpTool(store, auth, baseUrl, name, args) {
                 weights_format: 'safetensors',
                 prompt,
                 label,
+                ...(name === 'rti_face_fix' ? { action: 'face_fix' } : {}),
                 ...(sourceAssetId ? { source_asset_id: sourceAssetId } : {})
             };
             if (name === 'rti_generate_take') {
