@@ -281,7 +281,7 @@ export const SAFETENSORS_MODEL_CATALOG: SafetensorsCatalogModel[] = [
       'wavelet-color-fix'
     ],
     description:
-      'Pure-Rust + custom CUDA Winograd SeedVR2 1-step video & image super-resolution with causal temporal VAE slicing and Wavelet color fix.',
+      'Pure-Rust + custom CUDA Winograd SeedVR2 1-step video & image super-resolution with causal temporal VAE slicing and Wavelet color fix. Best for PHOTOREALISTIC, live-action, and 3D CGI footage (use SPAN `span-modern-spanimation-2x.safetensors` for 2D anime/cel-shaded animation).',
     recommended_defaults: {
       target_resolution: 1080,
       aspect_ratio: '16:9',
@@ -290,6 +290,48 @@ export const SAFETENSORS_MODEL_CATALOG: SafetensorsCatalogModel[] = [
       tile_size: 1024,
       color_fix: 'wavelet',
       steps: 1
+    }
+  },
+  {
+    model_id: 'span-modern-spanimation-2x.safetensors',
+    id: 'span-modern-spanimation-2x.safetensors',
+    family: 'SPAN Anime 2D Super-Resolution (AshtakaOOf/safetensored-upscalers)',
+    modality: 'upscale',
+    weights_format: 'safetensors',
+    quantization: 'F32 fused Conv3XC SPAN safetensors (15 MB)',
+    files: ['2x_ModernSpanimationV1.safetensors'],
+    capabilities: [
+      'anime-video-super-resolution',
+      'anime-image-super-resolution',
+      '2d-cel-lineart-preservation',
+      'fast-span-sr'
+    ],
+    description:
+      'Pure-Rust Candle SPAN (Swift Parameter-free Attention Network) upscaler. Best for 2D ANIME, cel-shaded animation, and illustration (~100x faster than SeedVR2, razor-sharp clean eyes & flat cel fills with zero photoreal iris hallucination or white ink-edge speckles). Also supports `2x_AniSD_AC_G6i2b_SPAN_190K.safetensors`, `2x_AniSD_G6i1_SPAN_215K.safetensors`, and `4x_SPANkendata.safetensors`.',
+    recommended_defaults: {
+      target_resolution: 2160,
+      aspect_ratio: '16:9'
+    }
+  },
+  {
+    model_id: 'animesharp-v4-fast.safetensors',
+    id: 'animesharp-v4-fast.safetensors',
+    family: 'Kim2091 2x-AnimeSharpV4 (RCAN / RCAN-PU Anime Video Super-Resolution)',
+    modality: 'upscale',
+    weights_format: 'safetensors',
+    quantization: 'BF16/F32 RCAN PixelUnshuffle safetensors (31 MB)',
+    files: ['2x-AnimeSharpV4_Fast_RCAN_PU.safetensors', '2x-AnimeSharpV4_RCAN.safetensors'],
+    capabilities: [
+      'anime-video-super-resolution',
+      'anime-image-super-resolution',
+      '2d-cel-lineart-preservation',
+      'h264-decompression-sr'
+    ],
+    description:
+      'Pure-Rust Candle RCAN / RCAN-PU upscaler from Kim2091/2x-AnimeSharpV4. Trained specifically on anime video with H.264/MPEG2 compression artifacts for faithful, artifact-free 2D cel upscaling. Supports both `2x-AnimeSharpV4_Fast_RCAN_PU.safetensors` (fast video default) and `2x-AnimeSharpV4_RCAN.safetensors` (full RCAN).',
+    recommended_defaults: {
+      target_resolution: 2160,
+      aspect_ratio: '16:9'
     }
   },
   {
@@ -431,6 +473,12 @@ export const ALLOWED_MODEL_FAMILY_IDS: ReadonlySet<string> = new Set([
   'seedvr2',
   'seedvr2-3b',
   'seedvr2-7b',
+  'span',
+  'span-modern-spanimation-2x',
+  'animesharp',
+  'animesharp-v4',
+  'animesharp-v4-fast',
+  'animesharp-v4-rcan',
   'sensenova-u1.6-8b-mot',
   'sensenova-u1.5-8b-mot',
   'sensenova',

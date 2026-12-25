@@ -46,6 +46,10 @@ impl ResidentModelManager {
             Arc::new(super::seedvr2_pipeline::clear_resident_seedvr2_cache),
         );
         self.register_evictor(
+            "span",
+            Arc::new(super::span_upscaler::clear_resident_span_cache),
+        );
+        self.register_evictor(
             "sensenova",
             Arc::new(super::sensenova_pipeline::clear_resident_sensenova_cache),
         );

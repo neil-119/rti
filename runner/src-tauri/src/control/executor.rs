@@ -676,6 +676,65 @@ async fn execute_generation_job(
                         })
                 })
             }
+            m if m.starts_with("span")
+                || m.contains("spanimation")
+                || m.contains("anisd")
+                || m.contains("animesharp")
+                || m.contains("rcan") => {
+                let input_str = source_asset_path
+                    .clone()
+                    .or_else(|| req_clone.first_frame.clone())
+                    .ok_or_else(|| {
+                        crate::inference::InferenceError::Config(
+                            "SPAN anime upscale requires source_asset_id (or first_frame_path) pointing to an input video or image.".to_string(),
+                        )
+                    });
+                input_str.and_then(|in_str| {
+                    let in_path = PathBuf::from(&in_str);
+                    let in_ext = in_path.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_ascii_lowercase();
+                    let out_is_video = matches!(in_ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi");
+                    let out_ext = if out_is_video { "mp4" } else { "png" };
+                    let out_filename = format!("span_{}.{}", uuid::Uuid::new_v4(), out_ext);
+                    let out_path = enclave_clone.join(&out_filename);
+
+                    let weight_filename = crate::inference::span_upscaler::resolve_span_filename(&model_id_owned)?;
+                    let cfg = crate::inference::span_upscaler::SpanConfig {
+                        weight_filename,
+                        target_resolution: seedvr2_target_resolution,
+                        aspect_ratio: seedvr2_aspect_ratio.clone(),
+                        batch_frames: 4,
+                    };
+                    let cb_opt = req_clone.progress_callback.clone();
+                    let pipeline = crate::inference::span_upscaler::SpanUpscalerPipeline::new(cfg, false)?;
+                    pipeline
+                        .upscale_media(&in_path, &out_path, |frac, stage| {
+                            if let Some(cb) = &cb_opt {
+                                (cb.0)(crate::inference::ProgressUpdate {
+                                    progress: (frac * 100.0).clamp(0.0, 100.0) as u8,
+                                    step: None,
+                                    total_steps: None,
+                                    chunk: None,
+                                    total_chunks: None,
+                                    stage: Some(stage.to_string()),
+                                });
+                            }
+                        })
+                        .map(|res| crate::inference::GenerationResult {
+                            model_id: model_id_owned.clone(),
+                            asset_filename: out_filename,
+                            width: res.width,
+                            height: res.height,
+                            duration_seconds: if res.is_video && res.fps > 0.0 {
+                                res.num_frames as f64 / res.fps
+                            } else {
+                                0.0
+                            },
+                            format: out_ext.to_string(),
+                            prompt: req_clone.prompt.clone(),
+                            latent_tail_filename: None,
+                        })
+                })
+            }
             m if m.starts_with("ace-music") || m.contains("acemusic") => {
                 let audio_req = crate::inference::AudioGenerationRequest {
                     prompt: req_clone.prompt.clone(),
@@ -847,6 +906,12 @@ async fn execute_generation_job(
             && !model_id_owned.contains("ace-music")
             && !model_id_owned.contains("acemusic")
             && !model_id_owned.contains("seedvr2")
+            && !model_id_owned.starts_with("span")
+            && !model_id_owned.contains("spanimation")
+            && !model_id_owned.contains("anisd")
+            && !model_id_owned.contains("animesharp")
+            && !model_id_owned.contains("rcan")
+            && !model_id_owned.contains("anisd")
             && !model_id_owned.contains("sensenova");
         let minimax_native_conditioned =
             is_minimax_engine && req_clone.reference_audio.is_some() && req_clone.audio.unwrap_or(true);

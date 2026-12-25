@@ -9,7 +9,7 @@ export const RTI_MCP_INSTRUCTIONS = [
   '- Still images & multi-reference keyframe editing (up to 4K): `sensenova-u1.6-int8-convrot.safetensors` via rti_generate_image / rti_edit_image.',
   '- Music / film scores (48 kHz stereo, 5-600s): ALWAYS prefer `ace-music-v1-flash.safetensors` FIRST whenever installed on an online runner (richer wall-of-sound orchestral/hybrid production density); fall back to `ace-step-1.5-turbo.safetensors` only if ACE Music V1 Flash is unavailable. Call via rti_generate_music.',
   '- Standalone TTS / zero-shot voice cloning (44.1 kHz): `ming-3.0-tts-0.5b` (enable_video: false, enable_speech: true).',
-  '- 4K restoration / upscaling: `seedvr2-3b-int8-convrot.safetensors` via rti_upscale_take (video preset: batch_size=49, temporal_overlap=9, tile_size=1024, color_fix="wavelet").',
+  '- 4K restoration / upscaling: Use **`span-modern-spanimation-2x.safetensors`** (`2x_ModernSpanimationV1.safetensors`, pure-Rust SPAN) or **`animesharp-v4-fast.safetensors`** (`2x-AnimeSharpV4_Fast_RCAN_PU.safetensors` / `2x-AnimeSharpV4_RCAN.safetensors`, pure-Rust RCAN/RCAN-PU) for **2D anime, cel-shaded animation, and illustration** (much faster, crisp clean anime eyes & flat cel fills with zero photoreal hallucination/speckles). Use **`seedvr2-3b-int8-convrot.safetensors`** (video preset: batch_size=49, temporal_overlap=9, tile_size=1024, color_fix="wavelet") for **photorealistic, live-action, and 3D CGI** footage.',
   '',
   'STRICT MINIMAX-H3 PROMPT FORMAT (required for pi-H3 1.5 and LightX2V Ref2VA Turbo):',
   '- T2VA / I2VA / FL2VA (pi-H3 1.5): For I2VA start line 1 with `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.` followed by a blank line, then strictly: `integrated_multimodal_description: [Shot 1] ...` (use `(S1)`/`(S2)` and `<d>[Language] Spoken text.</d>`), `overall_soundscape: ...` (or `N/A` if silent), and `non_diegetic_music: N/A` (generate music separately with ACE Music V1 Flash).',
@@ -289,7 +289,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'rti_upscale_take',
     description:
-      'Upscale and restore a generated video or image take using pure-Rust Candle SeedVR2 (.safetensors-only). Recommended for video: batch_size=49, temporal_overlap=9, tile_size=1024, color_fix="wavelet".',
+      'Upscale and restore a generated video or image take using pure-Rust Candle (.safetensors-only). Choose by visual domain: use `span-modern-spanimation-2x.safetensors` (`2x_ModernSpanimationV1.safetensors`) or `animesharp-v4-fast.safetensors` (`2x-AnimeSharpV4_Fast_RCAN_PU.safetensors` / `2x-AnimeSharpV4_RCAN.safetensors`) for **2D anime / cel-shaded animation** (much faster, clean anime eyes & ink lines, zero speckles); use `seedvr2-3b-int8-convrot.safetensors` (recommended video preset: batch_size=49, temporal_overlap=9, tile_size=1024, color_fix="wavelet") for **photorealistic / live-action / 3D CGI** footage.',
     inputSchema: {
       type: 'object',
       properties: {

@@ -23,6 +23,11 @@ pub(crate) fn canonical_store_model_id(safe_model_id: &str) -> &str {
         m if m.starts_with("ace-music") || m.contains("acemusic") => "ace-music-v1-flash",
         m if m.starts_with("ace-step") || m.contains("acestep") => "ace-step-1.5",
         m if m.starts_with("seedvr2") || m.contains("seedvr2") => "seedvr2",
+        m if m.starts_with("span")
+            || m.contains("spanimation")
+            || m.contains("anisd")
+            || m.contains("animesharp")
+            || m.contains("rcan") => "span",
         m if m.starts_with("sensenova") || m.contains("sensenova") => "sensenova-u1.6-8b-mot",
         m if m.starts_with("ming-3.0-tts") || m == "ming-tts" => "ming-3.0-tts-0.5b",
         m if m.starts_with("wan-2.1") => "wan-2.1",
@@ -51,6 +56,8 @@ pub(crate) fn resolve_model_manifest(
         "acestep_v15_turbo.safetensors"
     } else if store_model_id == "seedvr2" {
         "seedvr2_3b_int8_convrot.safetensors"
+    } else if store_model_id == "span" {
+        "2x_ModernSpanimationV1.safetensors"
     } else if store_model_id == "sensenova-u1.6-8b-mot" {
         "SenseNova-U1.6-INT8-ConvRot-W8A8.safetensors"
     } else if store_model_id.contains("ming") || store_model_id.contains("tts") {

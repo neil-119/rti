@@ -139,6 +139,11 @@ pub fn canonical_storage_model_id(model_id: &str) -> &str {
             "ace-step-1.5"
         }
         m if m.starts_with("seedvr2") => "seedvr2",
+        m if m.starts_with("span")
+            || m.contains("spanimation")
+            || m.contains("anisd")
+            || m.contains("animesharp")
+            || m.contains("rcan") => "span",
         other => other,
     }
 }
