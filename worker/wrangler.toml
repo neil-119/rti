@@ -5,6 +5,7 @@ compatibility_flags = ["nodejs_compat"]
 
 [vars]
 RTI_ALLOW_TEST_AUTH = "false"
+# RTI_PUBLIC_BASE_URL = "https://mcp.your-rti-domain.com"
 
 # Bind a Cloudflare D1 database (create once with `wrangler d1 create rti-db`):
 # [[d1_databases]]
@@ -16,6 +17,11 @@ RTI_ALLOW_TEST_AUTH = "false"
 # [[r2_buckets]]
 # binding = "RTI_ASSETS"
 # bucket_name = "rti-assets"
+
+# Bind a Cloudflare KV namespace for @cloudflare/workers-oauth-provider (`wrangler kv namespace create rti-oauth-kv`):
+# [[kv_namespaces]]
+# binding = "OAUTH_KV"
+# id = "<YOUR_KV_NAMESPACE_ID>"
 
 # Custom domain route (uncomment and set your RTI domain on Cloudflare):
 # routes = [

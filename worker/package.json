@@ -11,9 +11,10 @@
     "build": "tsc --noEmit && wrangler deploy --dry-run --outdir dist",
     "db:migrate:local": "wrangler d1 execute rti-db --local --file=./schema.sql",
     "db:migrate:remote": "wrangler d1 execute rti-db --remote --file=./schema.sql",
-    "test": "node --experimental-strip-types --test src/worker.test.ts"
+    "test": "node --import ./src/test-loader.mjs --experimental-strip-types --test src/worker.test.ts"
   },
   "dependencies": {
+    "@cloudflare/workers-oauth-provider": "^1.5.0",
     "@rti/core": "file:../packages/core",
     "@rti/protocol": "file:../packages/protocol",
     "hono": "^4.7.0"
@@ -25,6 +26,9 @@
     "wrangler": "^4.0.0"
   },
   "pnpm": {
-    "onlyBuiltDependencies": ["esbuild", "workerd"]
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "workerd"
+    ]
   }
 }

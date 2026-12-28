@@ -1,7 +1,7 @@
+import { insufficientScope, OAuthProvider, type OAuthResourceContext } from '@cloudflare/workers-oauth-provider';
 import {
   clearFirebaseJwksCacheForTest,
   contentTypeForAsset,
-  getRequestBaseUrl,
   JOB_QUEUE_TOOLS,
   parseByteRange,
   registerCoreControlPlaneRoutes,
@@ -15,7 +15,7 @@ import {
 import { validateAssetFilename } from '@rti/protocol';
 import { type Context, Hono } from 'hono';
 import { RunnerHubDO } from './hub.ts';
-import { handleMcpJsonRpc } from './mcp.ts';
+import { getRequiredScopeForMcpMethod, handleMcpJsonRpc } from './mcp.ts';
 import {
   AUTH_HTML_SECURITY_HEADERS,
   decryptWithCode,
@@ -25,6 +25,7 @@ import {
   handleOAuthAuthorizeGet,
   handleOAuthRegister,
   handleOAuthRevoke,
+  handleOAuthRevokeAll,
   handleOAuthToken,
   handleProtectedResourceMetadata,
   isValidPkceS256Challenge,
@@ -45,28 +46,32 @@ const DEFAULT_DAILY_RATE_LIMIT = 1000;
 const IDLE_POLL_RETRY_AFTER_MS = 15_000;
 const FALLBACK_STORE = new MemoryRtiStore();
 const ALLOWED_STATIC_HOSTS = new Set(['https://rti.ai', 'https://www.rti.ai', 'https://mcp.rti.ai']);
+const DEFAULT_PUBLIC_BASE_URL = 'https://mcp.rti.ai';
+const MAX_OAUTH_PROVIDERS_CACHE = 8;
+const MAX_OAUTH_DCR_BODY_BYTES = 16 * 1024;
+const COMPACT_JWS_REGEX = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
-type WorkerHonoEnv = {
-  Bindings: Env & { __storeOverride?: RtiStore };
-  Variables: {
-    store: RtiStore;
-    baseUrl: string;
-    path: string;
-    auth: WorkerAuthContext;
-    bearer: string;
-  };
-};
+function isLoopbackOrigin(parsed: URL): boolean {
+  return (
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')
+  );
+}
 
-function isAllowedBrowserOrigin(origin: string, baseUrl: string): boolean {
+function isAllowedBrowserOrigin(origin: string, baseUrl: string, allowTestAuth: boolean): boolean {
   if (!origin) return false;
   const norm = origin.replace(/\/+$/, '');
-  if (ALLOWED_STATIC_HOSTS.has(norm) || norm === baseUrl.replace(/\/+$/, '')) return true;
+  const normBase = baseUrl.replace(/\/+$/, '');
+  if (ALLOWED_STATIC_HOSTS.has(norm) || norm === normBase) return true;
+  let baseIsLoopback = false;
   try {
-    const parsed = new URL(norm);
-    return (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')
-    );
+    baseIsLoopback = isLoopbackOrigin(new URL(normBase));
+  } catch {
+    baseIsLoopback = false;
+  }
+  if (!allowTestAuth && !baseIsLoopback) return false;
+  try {
+    return isLoopbackOrigin(new URL(norm));
   } catch {
     return false;
   }
@@ -75,6 +80,7 @@ function isAllowedBrowserOrigin(origin: string, baseUrl: string): boolean {
 function isSensitiveAuthRoute(path: string): boolean {
   return (
     path === '/oauth/approve' ||
+    path === '/oauth/revoke-all' ||
     path.startsWith('/auth/') ||
     path === '/api/terms/status' ||
     path === '/api/terms/accept'
@@ -86,7 +92,7 @@ function corsHeaders(extra: Record<string, string> = {}): Record<string, string>
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept, Range, x-rti-tenant-id, Mcp-Session-Id',
-    'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length, ETag, WWW-Authenticate',
+    'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length, ETag, WWW-Authenticate, Retry-After',
     ...extra
   };
 }
@@ -95,6 +101,7 @@ function corsHeadersForRequest(
   req: Request,
   path: string,
   baseUrl: string,
+  allowTestAuth: boolean,
   extra: Record<string, string> = {}
 ): Record<string, string> {
   if (path === '/oauth/authorize') {
@@ -108,13 +115,24 @@ function corsHeadersForRequest(
       'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept',
       ...extra
     };
-    if (isAllowedBrowserOrigin(origin, baseUrl)) {
+    if (isAllowedBrowserOrigin(origin, baseUrl, allowTestAuth)) {
       hdrs['Access-Control-Allow-Origin'] = origin;
     }
     return hdrs;
   }
   return corsHeaders(extra);
 }
+
+type WorkerHonoEnv = {
+  Bindings: Env & { __storeOverride?: RtiStore };
+  Variables: {
+    store: RtiStore;
+    baseUrl: string;
+    path: string;
+    auth: WorkerAuthContext;
+    bearer: string;
+  };
+};
 
 function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
@@ -127,13 +145,14 @@ function jsonForReq(
   req: Request,
   path: string,
   baseUrl: string,
+  allowTestAuth: boolean,
   data: unknown,
   status = 200,
   extraHeaders: Record<string, string> = {}
 ): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: corsHeadersForRequest(req, path, baseUrl, {
+    headers: corsHeadersForRequest(req, path, baseUrl, allowTestAuth, {
       'Content-Type': 'application/json; charset=utf-8',
       ...extraHeaders
     })
@@ -179,6 +198,26 @@ async function enforceUnauthIpLimit(
   return null;
 }
 
+async function enforceUidHourlyLimit(
+  env: Env,
+  store: RtiStore,
+  uid: string,
+  bucket: string,
+  limit: number
+): Promise<Response | null> {
+  if (env.RTI_ALLOW_TEST_AUTH === 'true') return null;
+  const uidHash = (await sha256Hex(uid)).slice(0, 24);
+  const hourKey = new Date().toISOString().slice(0, 13);
+  const quota = await store.incrementDailyQuota(`rl_uid:${bucket}:${uidHash}:${hourKey}`, limit);
+  if (!quota.allowed) {
+    return jsonResponse(
+      { error: 'Too many requests; please try again later.' },
+      429,
+      { 'Retry-After': '3600' }
+    );
+  }
+  return null;
+}
 function resolveDailyLimit(env: Env): number {
   const parsed = Number(env.RTI_DAILY_RATE_LIMIT);
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : DEFAULT_DAILY_RATE_LIMIT;
@@ -256,6 +295,7 @@ async function resolveAuth(
       req,
       path,
       baseUrl,
+      env.RTI_ALLOW_TEST_AUTH === 'true',
       { error: 'Unauthorized: Authorization Bearer token required' },
       401,
       buildWwwAuthHeaders(false)
@@ -263,10 +303,27 @@ async function resolveAuth(
   }
 
   if (bearer.startsWith('rti_at_')) {
+    if (env.OAUTH_KV) {
+      return jsonForReq(
+        req,
+        path,
+        baseUrl,
+        env.RTI_ALLOW_TEST_AUTH === 'true',
+        { error: 'Unauthorized: legacy D1 OAuth access tokens are disabled when OAUTH_KV is configured' },
+        401,
+        buildWwwAuthHeaders(true)
+      );
+    }
     const tokenRec = await store.getActiveOAuthToken(await sha256Hex(bearer), 'access');
     if (tokenRec) {
       return {
-        auth: { uid: tokenRec.uid, tenantId: tokenRec.tenant_id, isTestAuth: false, authMethod: 'oauth' },
+        auth: {
+          uid: tokenRec.uid,
+          tenantId: tokenRec.tenant_id,
+          isTestAuth: false,
+          authMethod: 'oauth',
+          scopes: tokenRec.scope.split(/\s+/).filter(Boolean)
+        },
         bearer
       };
     }
@@ -274,6 +331,7 @@ async function resolveAuth(
       req,
       path,
       baseUrl,
+      env.RTI_ALLOW_TEST_AUTH === 'true',
       { error: 'Unauthorized: invalid or expired OAuth access token' },
       401,
       buildWwwAuthHeaders(true)
@@ -302,27 +360,49 @@ async function resolveAuth(
     req,
     path,
     baseUrl,
+    env.RTI_ALLOW_TEST_AUTH === 'true',
     { error: 'Unauthorized: invalid or expired bearer token' },
     401,
     buildWwwAuthHeaders(true)
   );
 }
 
+function normalizeCanonicalOrigin(raw: string): string | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === 'https:' && parsed.hostname) {
+      return parsed.origin.toLowerCase();
+    }
+    if (isLoopbackOrigin(parsed)) {
+      return parsed.origin.toLowerCase();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function getBaseUrl(req: Request, env: Env): string {
-  return getRequestBaseUrl(req, env.RTI_PUBLIC_BASE_URL);
+  if (env.RTI_PUBLIC_BASE_URL && env.RTI_PUBLIC_BASE_URL.trim()) {
+    const configured = normalizeCanonicalOrigin(env.RTI_PUBLIC_BASE_URL);
+    if (configured) return configured;
+  }
+  const fromReq = normalizeCanonicalOrigin(req.url);
+  if (fromReq) return fromReq;
+  return DEFAULT_PUBLIC_BASE_URL;
 }
 
 function resolveStore(env: Env): RtiStore {
   return env.RTI_DB ? new D1RtiStore(env.RTI_DB) : FALLBACK_STORE;
 }
 
-function withCorsHeaders(res: Response, req: Request, path: string, baseUrl: string): Response {
+function withCorsHeaders(res: Response, req: Request, path: string, baseUrl: string, allowTestAuth: boolean): Response {
   if (path === '/oauth/authorize') return res;
   const headers = new Headers(res.headers);
   if (isSensitiveAuthRoute(path)) {
     const origin = (req.headers.get('origin') || '').trim();
     headers.set('Vary', 'Origin');
-    if (isAllowedBrowserOrigin(origin, baseUrl)) {
+    if (isAllowedBrowserOrigin(origin, baseUrl, allowTestAuth)) {
       headers.set('Access-Control-Allow-Origin', origin);
     } else {
       headers.delete('Access-Control-Allow-Origin');
@@ -352,7 +432,10 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     c.set('baseUrl', baseUrl);
 
     if (req.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: corsHeadersForRequest(req, path, baseUrl) });
+      return new Response(null, {
+        status: 204,
+        headers: corsHeadersForRequest(req, path, baseUrl, c.env.RTI_ALLOW_TEST_AUTH === 'true')
+      });
     }
 
     await next();
@@ -362,7 +445,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     if (c.res.headers.has('X-Frame-Options') && c.req.method === 'GET' && (path === '/' || path === '/index.html' || path.startsWith('/assets/'))) {
       return;
     }
-    c.res = withCorsHeaders(c.res, req, path, baseUrl);
+    c.res = withCorsHeaders(c.res, req, path, baseUrl, c.env.RTI_ALLOW_TEST_AUTH === 'true');
   });
 
   const requireTermsAuth = async (c: Context<WorkerHonoEnv>): Promise<WorkerAuthContext | Response> => {
@@ -381,6 +464,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
           c.req.raw,
           c.get('path'),
           c.get('baseUrl'),
+          c.env.RTI_ALLOW_TEST_AUTH === 'true',
           {
             error:
               'You must accept the RTI Terms of Service and Zero-Liability Agreement before using the cloud MCP service.',
@@ -407,6 +491,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
       signaling: env.RUNNER_HUB ? 'ws-hibernation' : 'http-poll',
       daily_rate_limit: resolveDailyLimit(env),
       auth: env.RTI_FIREBASE_PROJECT_ID ? 'firebase' : 'bearer',
+      oauth_provider: env.OAUTH_KV ? 'cloudflare-kv' : 'd1-fallback',
       terms_version: CURRENT_TERMS_VERSION,
       oauth_metadata: `${baseUrl}/.well-known/oauth-protected-resource`,
       endpoints: { mcp: `${baseUrl}/mcp`, auth_config: `${baseUrl}/api/auth-config`, health: `${baseUrl}/healthz` }
@@ -427,24 +512,41 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     return healthHandler(c);
   });
 
-  // OAuth 2.1 Discovery & Endpoints
-  app.get('/.well-known/oauth-protected-resource', (c) => handleProtectedResourceMetadata(c.get('baseUrl')));
-  app.get('/.well-known/oauth-protected-resource/mcp', (c) => handleProtectedResourceMetadata(c.get('baseUrl')));
-  app.get('/.well-known/oauth-authorization-server', (c) => handleAuthServerMetadata(c.get('baseUrl')));
-  app.get('/.well-known/openid-configuration', (c) => handleAuthServerMetadata(c.get('baseUrl')));
+  // OAuth 2.1 Discovery & Endpoints (D1 fallback only when OAUTH_KV is not bound)
+  app.get('/.well-known/oauth-protected-resource', (c) =>
+    c.env.OAUTH_KV ? jsonResponse({ error: 'Not found' }, 404) : handleProtectedResourceMetadata(c.get('baseUrl'))
+  );
+  app.get('/.well-known/oauth-protected-resource/mcp', (c) =>
+    c.env.OAUTH_KV ? jsonResponse({ error: 'Not found' }, 404) : handleProtectedResourceMetadata(c.get('baseUrl'))
+  );
+  app.get('/.well-known/oauth-authorization-server', (c) =>
+    c.env.OAUTH_KV ? jsonResponse({ error: 'Not found' }, 404) : handleAuthServerMetadata(c.get('baseUrl'))
+  );
+  app.get('/.well-known/openid-configuration', (c) =>
+    c.env.OAUTH_KV ? jsonResponse({ error: 'Not found' }, 404) : handleAuthServerMetadata(c.get('baseUrl'))
+  );
+  app.all('/.well-known/*', (c) => {
+    if (c.env.OAUTH_KV) return jsonResponse({ error: 'Not found' }, 404);
+    return jsonResponse({ error: `Not found: ${c.req.method} ${c.get('path')}` }, 404);
+  });
 
   app.post('/oauth/register', async (c) => {
+    if (c.env.OAUTH_KV) return jsonResponse({ error: 'Not found' }, 404);
     const rlErr = await enforceUnauthIpLimit(c.req.raw, c.env, c.get('store'), 'oauth_reg', 20);
     if (rlErr) return rlErr;
     return handleOAuthRegister(c.req.raw, c.get('store'));
   });
-  app.get('/oauth/authorize', (c) => handleOAuthAuthorizeGet(new URL(c.req.raw.url), c.get('store'), c.get('baseUrl')));
+  app.get('/oauth/authorize', (c) =>
+    handleOAuthAuthorizeGet(new URL(c.req.raw.url), c.get('store'), c.get('baseUrl'), c.req.raw, c.env.OAUTH_PROVIDER)
+  );
   app.post('/oauth/token', async (c) => {
+    if (c.env.OAUTH_KV) return jsonResponse({ error: 'Not found' }, 404);
     const rlErr = await enforceUnauthIpLimit(c.req.raw, c.env, c.get('store'), 'oauth_tok', 120);
     if (rlErr) return rlErr;
     return handleOAuthToken(c.req.raw, c.get('store'));
   });
   app.post('/oauth/revoke', async (c) => {
+    if (c.env.OAUTH_KV) return jsonResponse({ error: 'Not found' }, 404);
     const rlErr = await enforceUnauthIpLimit(c.req.raw, c.env, c.get('store'), 'oauth_rev', 60);
     if (rlErr) return rlErr;
     return handleOAuthRevoke(c.req.raw, c.get('store'));
@@ -505,6 +607,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     const path = c.get('path');
     const baseUrl = c.get('baseUrl');
     const store = c.get('store');
+    const allowTestAuth = c.env.RTI_ALLOW_TEST_AUTH === 'true';
 
     const rlErr = await enforceUnauthIpLimit(req, c.env, store, 'runner_ex', 60);
     if (rlErr) return rlErr;
@@ -517,7 +620,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     const codeVerifier = typeof body.code_verifier === 'string' ? body.code_verifier.trim() : '';
     const state = typeof body.state === 'string' ? body.state.trim() : '';
     if (!code || !codeVerifier || !state) {
-      return jsonForReq(req, path, baseUrl, { error: 'code, code_verifier, and state are required' }, 400);
+      return jsonForReq(req, path, baseUrl, allowTestAuth, { error: 'code, code_verifier, and state are required' }, 400);
     }
 
     const rec = await store.consumeRunnerAuthCode(await sha256Hex(code));
@@ -526,16 +629,17 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
         req,
         path,
         baseUrl,
+        allowTestAuth,
         { error: 'Invalid, expired, or already used runner authorization code' },
         401
       );
     }
     if (!rec.state || !(await timingSafeEqualStr(rec.state, state))) {
-      return jsonForReq(req, path, baseUrl, { error: 'OAuth/runner state mismatch' }, 401);
+      return jsonForReq(req, path, baseUrl, allowTestAuth, { error: 'OAuth/runner state mismatch' }, 401);
     }
     const computedChallenge = await sha256Base64Url(codeVerifier);
     if (!(await timingSafeEqualStr(computedChallenge, rec.code_challenge))) {
-      return jsonForReq(req, path, baseUrl, { error: 'PKCE code_verifier verification failed' }, 401);
+      return jsonForReq(req, path, baseUrl, allowTestAuth, { error: 'PKCE code_verifier verification failed' }, 401);
     }
 
     const termsRec = await store.getTermsAcceptance(rec.uid, CURRENT_TERMS_VERSION);
@@ -544,6 +648,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
         req,
         path,
         baseUrl,
+        allowTestAuth,
         {
           error: 'You must accept the RTI Terms of Service and Zero-Liability Agreement before connecting a runner.',
           code: 'terms_not_accepted',
@@ -557,13 +662,14 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     const decryptedIdToken = await decryptWithCode(code, rec.id_token);
     const decryptedRefreshToken = await decryptWithCode(code, rec.refresh_token);
     if (!decryptedIdToken || !decryptedRefreshToken) {
-      return jsonForReq(req, path, baseUrl, { error: 'Failed to decrypt runner authorization payload' }, 500);
+      return jsonForReq(req, path, baseUrl, allowTestAuth, { error: 'Failed to decrypt runner authorization payload' }, 500);
     }
 
     return jsonForReq(
       req,
       path,
       baseUrl,
+      allowTestAuth,
       {
         id_token: decryptedIdToken,
         refresh_token: decryptedRefreshToken,
@@ -595,7 +701,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     const authRes = await resolveAuth(c.req.raw, c.env, c.get('store'), c.get('baseUrl'));
     if (authRes instanceof Response) return authRes;
     const rec = await c.get('store').getTermsAcceptance(authRes.auth.uid, CURRENT_TERMS_VERSION);
-    return jsonForReq(c.req.raw, c.get('path'), c.get('baseUrl'), {
+    return jsonForReq(c.req.raw, c.get('path'), c.get('baseUrl'), c.env.RTI_ALLOW_TEST_AUTH === 'true', {
       accepted: Boolean(rec),
       current_version: CURRENT_TERMS_VERSION,
       acceptance: rec
@@ -613,6 +719,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     const path = c.get('path');
     const baseUrl = c.get('baseUrl');
     const store = c.get('store');
+    const allowTestAuth = c.env.RTI_ALLOW_TEST_AUTH === 'true';
     const authRes = await resolveAuth(req, c.env, store, baseUrl);
     if (authRes instanceof Response) return authRes;
     const { auth } = authRes;
@@ -622,6 +729,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
         req,
         path,
         baseUrl,
+        allowTestAuth,
         { error: 'Interactive Firebase authentication is required to accept Terms.' },
         403
       );
@@ -634,6 +742,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
         req,
         path,
         baseUrl,
+        allowTestAuth,
         { error: 'Explicit acceptance (accepted: true) of the Zero-Liability Agreement is required.' },
         400
       );
@@ -644,6 +753,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
         req,
         path,
         baseUrl,
+        allowTestAuth,
         {
           error: `terms_version must match current version '${CURRENT_TERMS_VERSION}'.`,
           current_version: CURRENT_TERMS_VERSION
@@ -665,7 +775,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
       ip_hash: rawIp ? await sha256Hex(rawIp) : null
     });
 
-    return jsonForReq(req, path, baseUrl, {
+    return jsonForReq(req, path, baseUrl, allowTestAuth, {
       accepted: true,
       uid: saved.uid,
       terms_version: saved.terms_version,
@@ -679,7 +789,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     if (authRes instanceof Response) return authRes;
     const { auth } = authRes;
     const termsRec = await c.get('store').getTermsAcceptance(auth.uid, CURRENT_TERMS_VERSION);
-    return jsonForReq(c.req.raw, c.get('path'), c.get('baseUrl'), {
+    return jsonForReq(c.req.raw, c.get('path'), c.get('baseUrl'), c.env.RTI_ALLOW_TEST_AUTH === 'true', {
       uid: auth.uid,
       email: auth.email || null,
       memberships: [{ tenant_id: auth.tenantId, role: 'owner' }],
@@ -693,9 +803,37 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     const path = c.get('path');
     const baseUrl = c.get('baseUrl');
     const store = c.get('store');
+    const allowTestAuth = c.env.RTI_ALLOW_TEST_AUTH === 'true';
     const authRes = await resolveAuth(req, c.env, store, baseUrl);
     if (authRes instanceof Response) return authRes;
-    return handleOAuthApprove(req, store, authRes.auth, baseUrl, corsHeadersForRequest(req, path, baseUrl));
+    const rlErr = await enforceUidHourlyLimit(c.env, store, authRes.auth.uid, 'oauth_approve', 30);
+    if (rlErr) return rlErr;
+    return handleOAuthApprove(
+      req,
+      store,
+      authRes.auth,
+      baseUrl,
+      corsHeadersForRequest(req, path, baseUrl, allowTestAuth),
+      c.env.OAUTH_PROVIDER
+    );
+  });
+
+  app.post('/oauth/revoke-all', async (c) => {
+    const req = c.req.raw;
+    const path = c.get('path');
+    const baseUrl = c.get('baseUrl');
+    const store = c.get('store');
+    const allowTestAuth = c.env.RTI_ALLOW_TEST_AUTH === 'true';
+    const authRes = await resolveAuth(req, c.env, store, baseUrl);
+    if (authRes instanceof Response) return authRes;
+    const rlErr = await enforceUidHourlyLimit(c.env, store, authRes.auth.uid, 'oauth_revoke_all', 30);
+    if (rlErr) return rlErr;
+    return handleOAuthRevokeAll(
+      store,
+      authRes.auth,
+      c.env.OAUTH_PROVIDER,
+      corsHeadersForRequest(req, path, baseUrl, allowTestAuth)
+    );
   });
 
   app.post('/auth/runner-code', async (c) => {
@@ -704,12 +842,14 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     const req = c.req.raw;
     const path = c.get('path');
     const baseUrl = c.get('baseUrl');
+    const allowTestAuth = c.env.RTI_ALLOW_TEST_AUTH === 'true';
 
     if (auth.authMethod !== 'firebase') {
       return jsonForReq(
         req,
         path,
         baseUrl,
+        allowTestAuth,
         { error: 'Interactive Firebase authentication is required to mint a runner code.' },
         403
       );
@@ -726,6 +866,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
         req,
         path,
         baseUrl,
+        allowTestAuth,
         { error: 'Valid S256 code_challenge, state, and refresh_token are required' },
         400
       );
@@ -749,7 +890,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
       used_at: null,
       created_at: now
     });
-    return jsonForReq(req, path, baseUrl, { code }, 200, { 'Cache-Control': 'no-store' });
+    return jsonForReq(req, path, baseUrl, allowTestAuth, { code }, 200, { 'Cache-Control': 'no-store' });
   });
 
   // Assets: serve public website/assets/* when bound & unauthenticated; otherwise tenant-prefixed R2 with Range support
@@ -835,6 +976,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     const auth = await requireTermsAuth(c);
     if (auth instanceof Response) return auth;
     const store = c.get('store');
+    const baseUrl = c.get('baseUrl');
 
     const bodyRes = await readJsonBody(c.req.raw, 256 * 1024);
     if (!bodyRes.ok) return bodyRes.response;
@@ -857,9 +999,29 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
       );
     }
 
-    const rpcRes = await handleMcpJsonRpc(store, auth, c.get('baseUrl'), body);
+    if (auth.authMethod === 'oauth') {
+      const requiredScope = getRequiredScopeForMcpMethod(String(body.method || ''));
+      const grantedScopes = Array.isArray(auth.scopes) ? auth.scopes : [];
+      if (requiredScope && !grantedScopes.includes(requiredScope)) {
+        return jsonResponse(
+          {
+            error: 'insufficient_scope',
+            error_description: `Insufficient OAuth scope: requires ${requiredScope}`
+          },
+          403,
+          {
+            ...rateHeaders,
+            'WWW-Authenticate': `Bearer error="insufficient_scope", scope="${requiredScope}", resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`
+          }
+        );
+      }
+    }
 
-    if (body.method === 'tools/call') {
+    const rpcRes = await handleMcpJsonRpc(store, auth, baseUrl, body);
+    const isRpcFailure =
+      'error' in rpcRes || Boolean((rpcRes.result as { isError?: boolean } | undefined)?.isError);
+
+    if (body.method === 'tools/call' && !isRpcFailure) {
       const params = (body.params as Record<string, unknown> | undefined) || {};
       const toolName = String(params.name || '');
       if (JOB_QUEUE_TOOLS.has(toolName)) {
@@ -1029,12 +1191,317 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
 
 const workerApp = createWorkerApp();
 
-export async function handleRequest(req: Request, env: Env, storeOverride?: RtiStore): Promise<Response> {
-  return workerApp.fetch(req, storeOverride ? { ...env, __storeOverride: storeOverride } : env);
+type OAuthTokenProps = {
+  uid?: string;
+  tenantId?: string;
+  email?: string | null;
+};
+
+const OAUTH_PROVIDERS_BY_BASE = new Map<string, OAuthProvider<Env>>();
+
+function noopExecutionContext(): ExecutionContext {
+  return {
+    waitUntil(_promise: Promise<unknown>) {},
+    passThroughOnException() {},
+    props: {}
+  } as unknown as ExecutionContext;
+}
+
+async function handleOAuthMcpApi(
+  req: Request,
+  env: Env & { __storeOverride?: RtiStore },
+  ctx: OAuthResourceContext<OAuthTokenProps>
+): Promise<Response> {
+  const baseUrl = getBaseUrl(req, env);
+  const allowTestAuth = env.RTI_ALLOW_TEST_AUTH === 'true';
+  const reqUrl = new URL(req.url);
+  const normPath = reqUrl.pathname.replace(/\/+$/, '') || '/';
+  if (normPath !== '/mcp') {
+    return jsonResponse({ error: `Not found: ${req.method} ${normPath}` }, 404);
+  }
+  if (req.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: corsHeadersForRequest(req, '/mcp', baseUrl, allowTestAuth) });
+  }
+  if (req.method !== 'POST') {
+    return jsonResponse({ error: 'Method not allowed' }, 405, { Allow: 'POST, OPTIONS' });
+  }
+
+  const store = env.__storeOverride || resolveStore(env);
+  const props = (ctx.props || {}) as OAuthTokenProps;
+  const authUserId = typeof ctx.auth.userId === 'string' ? ctx.auth.userId.trim() : '';
+  const propsUid = typeof props.uid === 'string' ? props.uid.trim() : '';
+  if (authUserId && propsUid && authUserId !== propsUid) {
+    return jsonResponse({ error: 'Unauthorized: OAuth grant identity mismatch' }, 401);
+  }
+  const uid = authUserId || propsUid;
+  if (!uid) {
+    return jsonResponse({ error: 'Unauthorized: missing user identity in OAuth grant' }, 401);
+  }
+  const scopes = Array.isArray(ctx.auth.scope) ? ctx.auth.scope : [];
+  const auth: WorkerAuthContext = {
+    uid,
+    email: props.email || undefined,
+    tenantId: props.tenantId || `user:${uid}`,
+    isTestAuth: false,
+    authMethod: 'oauth',
+    scopes
+  };
+
+  const termsRec = await store.getTermsAcceptance(auth.uid, CURRENT_TERMS_VERSION);
+  if (!termsRec) {
+    return jsonForReq(
+      req,
+      '/mcp',
+      baseUrl,
+      allowTestAuth,
+      {
+        error:
+          'You must accept the RTI Terms of Service and Zero-Liability Agreement before using the cloud MCP service.',
+        code: 'terms_not_accepted',
+        terms_version: CURRENT_TERMS_VERSION,
+        accept_url: 'https://rti.ai/#signup'
+      },
+      403
+    );
+  }
+
+  const bodyRes = await readJsonBody(req, 256 * 1024);
+  if (!bodyRes.ok) return bodyRes.response;
+  const body = bodyRes.data;
+
+  const limit = resolveDailyLimit(env);
+  const quotaKey = `${auth.tenantId}:${auth.uid}:${utcDayKey()}`;
+  const quota = await store.incrementDailyQuota(quotaKey, limit);
+  const rateHeaders = {
+    'X-RateLimit-Limit': String(quota.limit),
+    'X-RateLimit-Remaining': String(quota.remaining)
+  };
+  if (!quota.allowed) {
+    return jsonResponse(
+      {
+        error: `Daily MCP rate limit exceeded (${quota.limit} requests/day). Self-host the RTI MCP server or retry tomorrow UTC.`
+      },
+      429,
+      { ...rateHeaders, 'Retry-After': '3600' }
+    );
+  }
+
+  const requiredScope = getRequiredScopeForMcpMethod(String(body.method || ''));
+  if (requiredScope && !scopes.includes(requiredScope)) {
+    const scopeRes = insufficientScope(
+      ctx.auth,
+      [requiredScope],
+      `Insufficient OAuth scope: requires ${requiredScope}`
+    );
+    const scopeHeaders = new Headers(scopeRes.headers);
+    for (const [k, v] of Object.entries(rateHeaders)) {
+      scopeHeaders.set(k, v);
+    }
+    return new Response(scopeRes.body, { status: scopeRes.status, headers: scopeHeaders });
+  }
+
+  const rpcRes = await handleMcpJsonRpc(store, auth, baseUrl, body);
+  const isRpcFailure =
+    'error' in rpcRes || Boolean((rpcRes.result as { isError?: boolean } | undefined)?.isError);
+
+  if (body.method === 'tools/call' && !isRpcFailure) {
+    const params = (body.params as Record<string, unknown> | undefined) || {};
+    const toolName = String(params.name || '');
+    if (JOB_QUEUE_TOOLS.has(toolName)) {
+      const args = (params.arguments as Record<string, unknown> | undefined) || {};
+      const targetRunner = typeof args.runner_id === 'string' && args.runner_id.trim() ? args.runner_id.trim() : null;
+      await notifyRunnerHub(env, auth.tenantId, targetRunner);
+    }
+  }
+
+  return jsonResponse(rpcRes, 200, rateHeaders);
+}
+
+function getOAuthProvider(baseUrl: string): OAuthProvider<Env> {
+  const existing = OAUTH_PROVIDERS_BY_BASE.get(baseUrl);
+  if (existing) return existing;
+  if (OAUTH_PROVIDERS_BY_BASE.size >= MAX_OAUTH_PROVIDERS_CACHE) {
+    const oldestKey = OAUTH_PROVIDERS_BY_BASE.keys().next().value;
+    if (oldestKey !== undefined) {
+      OAUTH_PROVIDERS_BY_BASE.delete(oldestKey);
+    }
+  }
+  const provider = new OAuthProvider<Env>({
+    apiRoute: '/mcp',
+    apiHandler: {
+      fetch(req, env, ctx) {
+        return handleOAuthMcpApi(
+          req,
+          env as Env & { __storeOverride?: RtiStore },
+          ctx as OAuthResourceContext<OAuthTokenProps>
+        );
+      }
+    },
+    defaultHandler: {
+      fetch(req, env, ctx) {
+        return workerApp.fetch(req, env as Env & { __storeOverride?: RtiStore }, ctx);
+      }
+    },
+    authorizeEndpoint: '/oauth/authorize',
+    tokenEndpoint: '/oauth/token',
+    clientRegistrationEndpoint: '/oauth/register',
+    scopesSupported: ['mcp:tools', 'mcp:resources'],
+    requiredScopes: ['mcp:tools', 'mcp:resources'],
+    accessTokenTTL: 3600,
+    refreshTokenTTL: 14 * 24 * 3600,
+    clientRegistrationTTL: 30 * 24 * 3600,
+    resourceMetadata: {
+      resource: `${baseUrl}/mcp`,
+      authorization_servers: [baseUrl],
+      bearer_methods_supported: ['header'],
+      resource_name: 'RTI Cloud MCP Server'
+    }
+  });
+  OAUTH_PROVIDERS_BY_BASE.set(baseUrl, provider);
+  return provider;
+}
+
+async function shouldBypassOAuthProviderForMcp(req: Request, env: Env): Promise<boolean> {
+  const authHeader = (req.headers.get('authorization') || '').trim();
+  const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  if (env.RTI_ALLOW_TEST_AUTH === 'true') {
+    return !bearer || bearer.startsWith('test-token');
+  }
+  if (!bearer) return false;
+  if (env.RTI_API_KEY && env.RTI_API_KEY.trim().length > 0 && (await timingSafeEqualStr(bearer, env.RTI_API_KEY.trim()))) {
+    return true;
+  }
+  // Strict 3-segment base64url compact JWS -> Firebase RS256 ID token
+  if (COMPACT_JWS_REGEX.test(bearer)) return true;
+  return false;
+}
+
+function rewriteRequestPath(req: Request, newPathname: string): Request {
+  const u = new URL(req.url);
+  if (u.pathname === newPathname) return req;
+  u.pathname = newPathname;
+  return new Request(u.toString(), req);
+}
+
+export async function handleRequest(
+  req: Request,
+  env: Env,
+  storeOverride?: RtiStore,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  const effectiveEnv: Env & { __storeOverride?: RtiStore } = storeOverride
+    ? { ...env, __storeOverride: storeOverride }
+    : { ...env };
+  const execCtx = ctx || noopExecutionContext();
+  if (!effectiveEnv.OAUTH_KV) {
+    return workerApp.fetch(req, effectiveEnv, execCtx);
+  }
+
+  const url = new URL(req.url);
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+  const baseUrl = getBaseUrl(req, effectiveEnv);
+  const allowTestAuth = effectiveEnv.RTI_ALLOW_TEST_AUTH === 'true';
+  const store = storeOverride || resolveStore(effectiveEnv);
+
+  if (req.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: corsHeadersForRequest(req, path, baseUrl, allowTestAuth) });
+  }
+
+  // Enforce POST on exact /mcp before OAuthProvider so GET /mcp returns 405 consistently.
+  if (path === '/mcp' && req.method !== 'POST') {
+    return jsonResponse({ error: 'Method not allowed' }, 405, { Allow: 'POST, OPTIONS' });
+  }
+
+  // Normalize trailing slashes on /oauth/* and /.well-known/* so OAuthProvider always handles them.
+  let effectiveReq =
+    path !== url.pathname && (path.startsWith('/oauth/') || path.startsWith('/.well-known/'))
+      ? rewriteRequestPath(req, path)
+      : req;
+
+  // Protect OAUTH_KV against unauthenticated write spam and oversized payloads on DCR/token/revocation routes.
+  if (req.method === 'POST' && path === '/oauth/register') {
+    const rlErr = await enforceUnauthIpLimit(effectiveReq, effectiveEnv, store, 'oauth_reg', 20);
+    if (rlErr) return rlErr;
+    const read = await readLimitedBody(effectiveReq, MAX_OAUTH_DCR_BODY_BYTES);
+    if (!read.ok) return read.response;
+    effectiveReq = new Request(effectiveReq.url, {
+      method: effectiveReq.method,
+      headers: effectiveReq.headers,
+      body: read.text
+    });
+  } else if (req.method === 'POST' && path === '/oauth/token') {
+    const rlErr = await enforceUnauthIpLimit(effectiveReq, effectiveEnv, store, 'oauth_tok', 120);
+    if (rlErr) return rlErr;
+  } else if (path === '/oauth/revoke') {
+    if (req.method !== 'POST') {
+      return jsonResponse({ error: 'Method not allowed' }, 405, { Allow: 'POST, OPTIONS' });
+    }
+    const rlErr = await enforceUnauthIpLimit(effectiveReq, effectiveEnv, store, 'oauth_rev', 60);
+    if (rlErr) return rlErr;
+    const read = await readLimitedBody(effectiveReq, MAX_OAUTH_DCR_BODY_BYTES);
+    if (!read.ok) return read.response;
+    const contentType = (effectiveReq.headers.get('content-type') || '').toLowerCase();
+    let formBody = read.text;
+    if (contentType.includes('application/json')) {
+      try {
+        const obj = JSON.parse(read.text) as Record<string, unknown>;
+        const params = new URLSearchParams();
+        for (const [k, v] of Object.entries(obj)) {
+          if (typeof v === 'string') params.set(k, v);
+        }
+        formBody = params.toString();
+      } catch {
+        formBody = '';
+      }
+    }
+    const fwdHeaders = new Headers(effectiveReq.headers);
+    fwdHeaders.set('Content-Type', 'application/x-www-form-urlencoded');
+    const fwdUrl = new URL(effectiveReq.url);
+    fwdUrl.pathname = '/oauth/token';
+    const revRes = await getOAuthProvider(baseUrl).fetch(
+      new Request(fwdUrl.toString(), { method: 'POST', headers: fwdHeaders, body: formBody }),
+      effectiveEnv,
+      execCtx
+    );
+    return withCorsHeaders(revRes, effectiveReq, path, baseUrl, allowTestAuth);
+  }
+
+  // Allow runners, API keys, and explicit test-auth callers to bypass OAuthProvider on /mcp.
+  if (path === '/mcp' && (await shouldBypassOAuthProviderForMcp(effectiveReq, effectiveEnv))) {
+    return workerApp.fetch(effectiveReq, effectiveEnv, execCtx);
+  }
+
+  // Preserve root protected-resource metadata alias for older MCP clients (OAuthProvider serves /.well-known/oauth-protected-resource/mcp per RFC 9728).
+  if (path === '/.well-known/oauth-protected-resource') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return jsonResponse({ error: 'Method not allowed' }, 405, { Allow: 'GET, HEAD, OPTIONS' });
+    }
+    const prRes = handleProtectedResourceMetadata(baseUrl);
+    if (req.method === 'HEAD') {
+      return new Response(null, { status: prRes.status, headers: prRes.headers });
+    }
+    return prRes;
+  }
+
+  // Serve OIDC discovery alias using OAuthProvider's authorization-server metadata (so revocation_endpoint matches /oauth/token).
+  if (path === '/.well-known/openid-configuration') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return jsonResponse({ error: 'Method not allowed' }, 405, { Allow: 'GET, HEAD, OPTIONS' });
+    }
+    effectiveReq = rewriteRequestPath(effectiveReq, '/.well-known/oauth-authorization-server');
+  }
+
+  const res = await getOAuthProvider(baseUrl).fetch(effectiveReq, effectiveEnv, execCtx);
+  if (res.status === 101) return res;
+  if (path === '/oauth/authorize') return res;
+  if (res.headers.has('X-Frame-Options') && req.method === 'GET' && (path === '/' || path === '/index.html' || path.startsWith('/assets/'))) {
+    return res;
+  }
+  return withCorsHeaders(res, effectiveReq, path, baseUrl, allowTestAuth);
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    return handleRequest(request, env);
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    return handleRequest(request, env, undefined, ctx);
   }
 };

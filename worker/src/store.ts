@@ -910,6 +910,15 @@ export class D1RtiStore implements RtiStore {
     return (res.meta?.changes || 0) > 0;
   }
 
+  async revokeAllOAuthTokensForUser(uid: string): Promise<number> {
+    const now = nowSec();
+    const res = await this.db
+      .prepare('UPDATE oauth_tokens SET revoked_at = ? WHERE uid = ? AND revoked_at IS NULL')
+      .bind(now, uid)
+      .run();
+    return Number(res.meta?.changes || 0);
+  }
+
   async createRunnerAuthCode(code: RunnerAuthCodeRecord): Promise<void> {
     const now = nowSec();
     await this.db.batch([
@@ -1425,6 +1434,18 @@ export class MemoryRtiStore implements RtiStore {
     if (!rec || rec.revoked_at !== null) return false;
     rec.revoked_at = nowSec();
     return true;
+  }
+
+  async revokeAllOAuthTokensForUser(uid: string): Promise<number> {
+    const now = nowSec();
+    let count = 0;
+    for (const rec of this.oauthTokens.values()) {
+      if (rec.uid === uid && rec.revoked_at === null) {
+        rec.revoked_at = now;
+        count += 1;
+      }
+    }
+    return count;
   }
 
   async createRunnerAuthCode(code: RunnerAuthCodeRecord): Promise<void> {

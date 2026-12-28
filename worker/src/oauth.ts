@@ -1,3 +1,4 @@
+import type { AuthRequest, OAuthHelpers } from '@cloudflare/workers-oauth-provider';
 import { sha256Base64Url, sha256Hex, timingSafeEqualStr } from '@rti/core';
 import { CURRENT_TERMS_VERSION, TERMS_TEXT, TERMS_TITLE } from './terms.ts';
 import type { OAuthClientRecord, OAuthTokenRecord, RtiStore, WorkerAuthContext } from './types.ts';
@@ -5,9 +6,10 @@ import type { OAuthClientRecord, OAuthTokenRecord, RtiStore, WorkerAuthContext }
 export { sha256Base64Url, sha256Hex, timingSafeEqualStr };
 
 const ACCESS_TOKEN_TTL_SEC = 3600;
-const REFRESH_TOKEN_TTL_SEC = 30 * 24 * 3600;
+const REFRESH_TOKEN_TTL_SEC = 14 * 24 * 3600;
 const AUTH_CODE_TTL_SEC = 300;
 const MAX_OAUTH_BODY_BYTES = 16 * 1024;
+const MAX_OAUTH_STATE_LEN = 512;
 const ALLOWED_SCOPES = new Set(['mcp:tools', 'mcp:resources']);
 const PKCE_S256_REGEX = /^[A-Za-z0-9_-]{43}$/;
 
@@ -26,6 +28,7 @@ function publicCorsHeaders(extra: Record<string, string> = {}): Record<string, s
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept',
+    'Access-Control-Expose-Headers': 'Retry-After, WWW-Authenticate',
     ...extra
   };
 }
@@ -162,6 +165,46 @@ export function validateRedirectUri(raw: string): boolean {
   }
   if (parsed.protocol === 'http:') {
     return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]';
+  }
+  return false;
+}
+
+function isLoopbackHttpUrl(parsed: URL): boolean {
+  return (
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]') &&
+    !parsed.username &&
+    !parsed.password &&
+    !parsed.hash
+  );
+}
+
+export function matchesRegisteredRedirectUri(registeredUris: string[], requestedUri: string): boolean {
+  if (!validateRedirectUri(requestedUri)) return false;
+  if (registeredUris.includes(requestedUri)) return true;
+  let reqUrl: URL;
+  try {
+    reqUrl = new URL(requestedUri);
+  } catch {
+    return false;
+  }
+  if (!isLoopbackHttpUrl(reqUrl)) return false;
+  for (const registered of registeredUris) {
+    let regUrl: URL;
+    try {
+      regUrl = new URL(registered);
+    } catch {
+      continue;
+    }
+    if (!isLoopbackHttpUrl(regUrl)) continue;
+    if (
+      reqUrl.protocol === regUrl.protocol &&
+      reqUrl.hostname === regUrl.hostname &&
+      reqUrl.pathname === regUrl.pathname &&
+      reqUrl.search === regUrl.search
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -340,43 +383,108 @@ export async function handleOAuthRegister(req: Request, store: RtiStore): Promis
   );
 }
 
-export async function handleOAuthAuthorizeGet(url: URL, store: RtiStore, baseUrl: string): Promise<Response> {
-  const responseType = (url.searchParams.get('response_type') || '').trim();
-  const clientId = (url.searchParams.get('client_id') || '').trim();
-  const redirectUri = (url.searchParams.get('redirect_uri') || '').trim();
-  const codeChallenge = (url.searchParams.get('code_challenge') || '').trim();
-  const codeChallengeMethod = (url.searchParams.get('code_challenge_method') || '').trim();
-  const state = (url.searchParams.get('state') || '').trim();
-  const rawScope = url.searchParams.get('scope');
-  const scope = normalizeAndValidateScope(rawScope);
-  const resource = (url.searchParams.get('resource') || '').trim();
+export async function handleOAuthAuthorizeGet(
+  url: URL,
+  store: RtiStore,
+  baseUrl: string,
+  req?: Request,
+  oauthProvider?: OAuthHelpers
+): Promise<Response> {
+  let clientId = '';
+  let clientName = 'MCP Client';
+  let redirectUri = '';
+  let codeChallenge = '';
+  let codeChallengeMethod = '';
+  let state = '';
+  let scope = '';
+  let resource = '';
+  let parsedOAuthReq: AuthRequest | null = null;
 
-  if (responseType !== 'code') {
-    return oauthError('unsupported_response_type', 'Only response_type=code is supported.', 400, {}, false);
-  }
-  if (!clientId) {
-    return oauthError('invalid_request', 'Missing client_id.', 400, {}, false);
-  }
-  const client = await store.getOAuthClient(clientId);
-  if (!client) {
-    return oauthError('invalid_client', 'Unknown OAuth client_id.', 400, {}, false);
-  }
-  if (!redirectUri || !client.redirect_uris.includes(redirectUri) || !validateRedirectUri(redirectUri)) {
-    return oauthError('invalid_request', 'redirect_uri does not match registered client redirect URIs.', 400, {}, false);
-  }
-  if (!isValidPkceS256Challenge(codeChallenge) || codeChallengeMethod !== 'S256') {
-    return oauthError('invalid_request', 'Valid 43-char base64url PKCE S256 code_challenge is required.', 400, {}, false);
-  }
-  if (!scope) {
-    return oauthError('invalid_scope', 'Requested scope is not supported.', 400, {}, false);
-  }
-  if (!isValidResource(resource || null, baseUrl)) {
-    return oauthError('invalid_target', 'Requested resource indicator does not match this MCP server.', 400, {}, false);
+  if (oauthProvider && req) {
+    try {
+      parsedOAuthReq = await oauthProvider.parseAuthRequest(req);
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'invalid_request';
+      const desc =
+        err && typeof err === 'object' && 'description' in err && typeof (err as { description?: unknown }).description === 'string'
+          ? (err as { description: string }).description
+          : err instanceof Error
+            ? err.message
+            : 'Invalid OAuth authorization request.';
+      return oauthError(code, desc, 400, {}, false);
+    }
+    clientId = parsedOAuthReq.clientId;
+    redirectUri = parsedOAuthReq.redirectUri;
+    codeChallenge = parsedOAuthReq.codeChallenge || '';
+    codeChallengeMethod = parsedOAuthReq.codeChallengeMethod || '';
+    state = parsedOAuthReq.state || '';
+    resource = parsedOAuthReq.resource || '';
+    const rawJoinedScope = parsedOAuthReq.scope.join(' ');
+    const normalized = normalizeAndValidateScope(rawJoinedScope);
+    if (!normalized) {
+      return oauthError('invalid_scope', 'Requested scope is not supported.', 400, {}, false);
+    }
+    scope = normalized;
+    if (!isValidPkceS256Challenge(codeChallenge) || codeChallengeMethod !== 'S256') {
+      return oauthError('invalid_request', 'Valid 43-char base64url PKCE S256 code_challenge is required.', 400, {}, false);
+    }
+    if (state.length > MAX_OAUTH_STATE_LEN) {
+      return oauthError('invalid_request', `state must not exceed ${MAX_OAUTH_STATE_LEN} characters.`, 400, {}, false);
+    }
+    const lookedUp = await oauthProvider.lookupClient(clientId);
+    if (!lookedUp) {
+      return oauthError('invalid_client', 'Unknown OAuth client_id.', 400, {}, false);
+    }
+    if (!matchesRegisteredRedirectUri(lookedUp.redirectUris, redirectUri)) {
+      return oauthError('invalid_request', 'redirect_uri does not match registered client redirect URIs.', 400, {}, false);
+    }
+    clientName = lookedUp.clientName || clientId;
+  } else {
+    const responseType = (url.searchParams.get('response_type') || '').trim();
+    clientId = (url.searchParams.get('client_id') || '').trim();
+    redirectUri = (url.searchParams.get('redirect_uri') || '').trim();
+    codeChallenge = (url.searchParams.get('code_challenge') || '').trim();
+    codeChallengeMethod = (url.searchParams.get('code_challenge_method') || '').trim();
+    state = (url.searchParams.get('state') || '').trim();
+    const rawScope = url.searchParams.get('scope');
+    const normalized = normalizeAndValidateScope(rawScope);
+    resource = (url.searchParams.get('resource') || '').trim();
+
+    if (responseType !== 'code') {
+      return oauthError('unsupported_response_type', 'Only response_type=code is supported.', 400, {}, false);
+    }
+    if (state.length > MAX_OAUTH_STATE_LEN) {
+      return oauthError('invalid_request', `state must not exceed ${MAX_OAUTH_STATE_LEN} characters.`, 400, {}, false);
+    }
+    if (!clientId) {
+      return oauthError('invalid_request', 'Missing client_id.', 400, {}, false);
+    }
+    const client = await store.getOAuthClient(clientId);
+    if (!client) {
+      return oauthError('invalid_client', 'Unknown OAuth client_id.', 400, {}, false);
+    }
+    if (!redirectUri || !matchesRegisteredRedirectUri(client.redirect_uris, redirectUri)) {
+      return oauthError('invalid_request', 'redirect_uri does not match registered client redirect URIs.', 400, {}, false);
+    }
+    if (!isValidPkceS256Challenge(codeChallenge) || codeChallengeMethod !== 'S256') {
+      return oauthError('invalid_request', 'Valid 43-char base64url PKCE S256 code_challenge is required.', 400, {}, false);
+    }
+    if (!normalized) {
+      return oauthError('invalid_scope', 'Requested scope is not supported.', 400, {}, false);
+    }
+    if (!isValidResource(resource || null, baseUrl)) {
+      return oauthError('invalid_target', 'Requested resource indicator does not match this MCP server.', 400, {}, false);
+    }
+    scope = normalized;
+    clientName = client.client_name;
   }
 
   const clientContext = {
-    client_id: client.client_id,
-    client_name: client.client_name,
+    client_id: clientId,
+    client_name: clientName,
     redirect_uri: redirectUri,
     code_challenge: codeChallenge,
     code_challenge_method: codeChallengeMethod,
@@ -391,7 +499,7 @@ export async function handleOAuthAuthorizeGet(url: URL, store: RtiStore, baseUrl
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Authorize ${escHtml(client.client_name)} — RTI Cloud MCP</title>
+  <title>Authorize ${escHtml(clientName)} — RTI Cloud MCP</title>
   <style>
     :root { --bg:#080b12; --card:#101726; --border:rgba(148,163,184,.2); --text:#eef2ff; --muted:#94a3b8; --accent:#6366f1; --warn:#fbbf24; --ok:#34d399; --err:#f87171; }
     * { box-sizing: border-box; }
@@ -422,12 +530,12 @@ export async function handleOAuthAuthorizeGet(url: URL, store: RtiStore, baseUrl
 <body>
   <div class="card">
     <div class="pill">RTI CLOUD MCP · OAUTH 2.1 + PKCE</div>
-    <h1>Authorize ${escHtml(client.client_name)}</h1>
+    <h1>Authorize ${escHtml(clientName)}</h1>
     <p class="sub">Sign in with your RTI Firebase account to grant this AI chat agent scoped access to your RTI Cloud MCP tools and local GPU runners.</p>
     <div class="notice">Dynamically registered OAuth client — verify the full redirect URL below before approving.</div>
 
     <div class="meta">
-      <div><strong>Client:</strong> ${escHtml(client.client_name)} (<code>${escHtml(client.client_id)}</code>)</div>
+      <div><strong>Client:</strong> ${escHtml(clientName)} (<code>${escHtml(clientId)}</code>)</div>
       <div><strong>Full Redirect URI:</strong> <code>${escHtml(redirectUri)}</code></div>
       <div><strong>Scopes:</strong> ${escHtml(scope)}</div>
     </div>
@@ -617,7 +725,8 @@ export async function handleOAuthApprove(
   store: RtiStore,
   auth: WorkerAuthContext,
   baseUrl: string,
-  extraHeaders: Record<string, string> = {}
+  extraHeaders: Record<string, string> = {},
+  oauthProvider?: OAuthHelpers
 ): Promise<Response> {
   if (auth.authMethod !== 'firebase') {
     return oauthJson(
@@ -676,25 +785,17 @@ export async function handleOAuthApprove(
     typeof body.code_challenge_method === 'string' ? body.code_challenge_method.trim() : 'S256';
   const scope = normalizeAndValidateScope(body.scope);
   const resource = typeof body.resource === 'string' && body.resource.trim() ? body.resource.trim() : null;
-  const state = typeof body.state === 'string' && body.state.trim() ? body.state.trim().slice(0, 256) : null;
+  const rawState = typeof body.state === 'string' ? body.state.trim() : '';
+  if (rawState.length > MAX_OAUTH_STATE_LEN) {
+    return oauthJson(
+      { error: 'invalid_request', error_description: `state must not exceed ${MAX_OAUTH_STATE_LEN} characters.` },
+      400,
+      { 'Cache-Control': 'no-store', ...extraHeaders },
+      false
+    );
+  }
+  const state = rawState || null;
 
-  const client = await store.getOAuthClient(clientId);
-  if (!client) {
-    return oauthJson(
-      { error: 'invalid_client', error_description: 'Unknown client_id.' },
-      400,
-      { 'Cache-Control': 'no-store', ...extraHeaders },
-      false
-    );
-  }
-  if (!redirectUri || !client.redirect_uris.includes(redirectUri) || !validateRedirectUri(redirectUri)) {
-    return oauthJson(
-      { error: 'invalid_request', error_description: 'redirect_uri does not match registered client redirect URIs.' },
-      400,
-      { 'Cache-Control': 'no-store', ...extraHeaders },
-      false
-    );
-  }
   if (!isValidPkceS256Challenge(codeChallenge) || codeChallengeMethod !== 'S256') {
     return oauthJson(
       { error: 'invalid_request', error_description: 'Valid 43-char base64url PKCE S256 code_challenge is required.' },
@@ -714,6 +815,96 @@ export async function handleOAuthApprove(
   if (!isValidResource(resource, baseUrl)) {
     return oauthJson(
       { error: 'invalid_target', error_description: 'Requested resource indicator does not match this MCP server.' },
+      400,
+      { 'Cache-Control': 'no-store', ...extraHeaders },
+      false
+    );
+  }
+
+  if (oauthProvider) {
+    const client = await oauthProvider.lookupClient(clientId);
+    if (!client) {
+      return oauthJson(
+        { error: 'invalid_client', error_description: 'Unknown client_id.' },
+        400,
+        { 'Cache-Control': 'no-store', ...extraHeaders },
+        false
+      );
+    }
+    if (!redirectUri || !matchesRegisteredRedirectUri(client.redirectUris, redirectUri)) {
+      return oauthJson(
+        { error: 'invalid_request', error_description: 'redirect_uri does not match registered client redirect URIs.' },
+        400,
+        { 'Cache-Control': 'no-store', ...extraHeaders },
+        false
+      );
+    }
+    const scopesArr = scope.split(/\s+/).filter(Boolean);
+    const canonicalBase = baseUrl.replace(/\/+$/, '');
+    // Never trust client-supplied issuer or arbitrary resource; pin both server-side (RFC 9207 / RFC 8707).
+    const authReq: AuthRequest = {
+      responseType: 'code',
+      clientId,
+      redirectUri,
+      scope: scopesArr,
+      state: state || '',
+      codeChallenge,
+      codeChallengeMethod: 'S256',
+      resource: `${canonicalBase}/mcp`,
+      issuer: canonicalBase
+    };
+    let redirectTo: string;
+    try {
+      const completed = await oauthProvider.completeAuthorization({
+        request: authReq,
+        userId: auth.uid,
+        metadata: { label: auth.email || auth.uid },
+        scope: scopesArr,
+        props: {
+          uid: auth.uid,
+          tenantId: auth.tenantId,
+          email: auth.email || null
+        }
+      });
+      redirectTo = completed.redirectTo;
+    } catch (err) {
+      const errCode =
+        err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'invalid_request';
+      const errDesc =
+        err && typeof err === 'object' && 'description' in err && typeof (err as { description?: unknown }).description === 'string'
+          ? (err as { description: string }).description
+          : err instanceof Error
+            ? err.message
+            : 'Unable to complete OAuth authorization.';
+      return oauthJson(
+        { error: errCode, error_description: errDesc },
+        400,
+        { 'Cache-Control': 'no-store', ...extraHeaders },
+        false
+      );
+    }
+    return oauthJson(
+      { redirect_url: redirectTo },
+      200,
+      { 'Cache-Control': 'no-store', ...extraHeaders },
+      false
+    );
+  }
+
+  const client = await store.getOAuthClient(clientId);
+  if (!client) {
+    return oauthJson(
+      { error: 'invalid_client', error_description: 'Unknown client_id.' },
+      400,
+      { 'Cache-Control': 'no-store', ...extraHeaders },
+      false
+    );
+  }
+  if (!redirectUri || !matchesRegisteredRedirectUri(client.redirect_uris, redirectUri)) {
+    return oauthJson(
+      { error: 'invalid_request', error_description: 'redirect_uri does not match registered client redirect URIs.' },
       400,
       { 'Cache-Control': 'no-store', ...extraHeaders },
       false
@@ -901,4 +1092,56 @@ export async function handleOAuthRevoke(req: Request, store: RtiStore): Promise<
     await store.revokeOAuthToken(await sha256Hex(token));
   }
   return oauthJson({}, 200, { 'Cache-Control': 'no-store' });
+}
+
+export async function handleOAuthRevokeAll(
+  store: RtiStore,
+  auth: WorkerAuthContext,
+  oauthProvider: OAuthHelpers | undefined,
+  extraHeaders: Record<string, string> = {}
+): Promise<Response> {
+  if (auth.authMethod !== 'firebase') {
+    return oauthJson(
+      {
+        error: 'access_denied',
+        error_description: 'Interactive Firebase authentication is required to revoke all OAuth grants.'
+      },
+      403,
+      { 'Cache-Control': 'no-store', ...extraHeaders },
+      false
+    );
+  }
+  const d1Revoked = await store.revokeAllOAuthTokensForUser(auth.uid);
+  if (!oauthProvider) {
+    return oauthJson(
+      { ok: true, revoked: d1Revoked, failed: 0, has_more: false },
+      200,
+      { 'Cache-Control': 'no-store', ...extraHeaders },
+      false
+    );
+  }
+  const maxGrantsPerRequest = 100;
+  let kvRevoked = 0;
+  let failed = 0;
+  let processed = 0;
+  let cursor: string | undefined;
+  do {
+    const pageLimit = Math.min(25, maxGrantsPerRequest - processed);
+    const page = await oauthProvider.listUserGrants(auth.uid, { limit: pageLimit, cursor });
+    const results = await Promise.allSettled(
+      page.items.map((grant) => oauthProvider.revokeGrant(grant.id, auth.uid))
+    );
+    for (const r of results) {
+      if (r.status === 'fulfilled') kvRevoked += 1;
+      else failed += 1;
+    }
+    processed += page.items.length;
+    cursor = page.cursor;
+  } while (cursor && processed < maxGrantsPerRequest);
+  return oauthJson(
+    { ok: failed === 0, revoked: kvRevoked + d1Revoked, failed, has_more: Boolean(cursor) },
+    200,
+    { 'Cache-Control': 'no-store', ...extraHeaders },
+    false
+  );
 }

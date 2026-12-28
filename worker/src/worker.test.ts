@@ -7,7 +7,7 @@ import {
   handleRequest,
   setJwksForceRefreshCooldownForTest
 } from './index.ts';
-import { sha256Hex } from './oauth.ts';
+import { sha256Base64Url, sha256Hex } from './oauth.ts';
 import { D1RtiStore, MemoryRtiStore } from './store.ts';
 import { CURRENT_TERMS_VERSION } from './terms.ts';
 import type { Env } from './types.ts';
@@ -1024,8 +1024,9 @@ test('MCP OAuth 2.1 end-to-end: discovery, dynamic register, authorize, PKCE tok
     );
     assert.equal(mcpRes.status, 200);
     const mcpBody = (await mcpRes.json()) as { result: { tools: Array<{ name: string }> } };
-    assert.equal(mcpBody.result.tools.length, 17);
+    assert.equal(mcpBody.result.tools.length, 18);
     assert.ok(mcpBody.result.tools.some((t) => t.name === 'rti_generate_take'));
+    assert.ok(mcpBody.result.tools.some((t) => t.name === 'rti_face_fix'));
     assert.ok(mcpBody.result.tools.some((t) => t.name === 'rti_prepare_webrtc_upload'));
     assert.ok(mcpBody.result.tools.some((t) => t.name === 'rti_inspect_take'));
     assert.ok(mcpBody.result.tools.some((t) => t.name === 'rti_stitch_takes'));
@@ -1345,6 +1346,670 @@ test('security regressions: concurrent refresh race, OAuth Terms bypass, securit
     );
     assert.equal(badBearerMcp.status, 401);
     assert.ok((badBearerMcp.headers.get('WWW-Authenticate') || '').includes('error="invalid_token"'));
+  } finally {
+    fb.restore();
+  }
+});
+
+class MemoryKVNamespace {
+  private readonly entries = new Map<string, { value: string; expiresAt: number | null; metadata?: unknown }>();
+
+  private prune(key: string): { value: string; expiresAt: number | null; metadata?: unknown } | null {
+    const rec = this.entries.get(key);
+    if (!rec) return null;
+    if (rec.expiresAt !== null && rec.expiresAt <= Math.floor(Date.now() / 1000)) {
+      this.entries.delete(key);
+      return null;
+    }
+    return rec;
+  }
+
+  async get(key: string, typeOrOpts?: string | { type?: string }): Promise<unknown> {
+    const rec = this.prune(key);
+    if (!rec) return null;
+    const type = typeof typeOrOpts === 'string' ? typeOrOpts : typeOrOpts?.type || 'text';
+    if (type === 'json') return JSON.parse(rec.value);
+    if (type === 'arrayBuffer') return new TextEncoder().encode(rec.value).buffer;
+    if (type === 'stream') return new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(rec.value)); c.close(); } });
+    return rec.value;
+  }
+
+  async put(
+    key: string,
+    value: string | ArrayBuffer | ArrayBufferView,
+    opts?: { expiration?: number; expirationTtl?: number; metadata?: unknown }
+  ): Promise<void> {
+    const str =
+      typeof value === 'string'
+        ? value
+        : value instanceof ArrayBuffer
+          ? new TextDecoder().decode(value)
+          : new TextDecoder().decode(value);
+    const now = Math.floor(Date.now() / 1000);
+    const expiresAt = opts?.expiration
+      ? opts.expiration
+      : opts?.expirationTtl
+        ? now + opts.expirationTtl
+        : null;
+    this.entries.set(key, { value: str, expiresAt, metadata: opts?.metadata });
+  }
+
+  async delete(key: string): Promise<void> {
+    this.entries.delete(key);
+  }
+
+  async list(opts?: { prefix?: string; limit?: number; cursor?: string }) {
+    const prefix = opts?.prefix || '';
+    const limit = opts?.limit ?? 1000;
+    const cursor = opts?.cursor;
+    const matched: Array<{ name: string; expiration?: number; metadata?: unknown }> = [];
+    for (const key of Array.from(this.entries.keys()).sort()) {
+      if (!key.startsWith(prefix)) continue;
+      if (cursor !== undefined && key <= cursor) continue;
+      const rec = this.prune(key);
+      if (!rec) continue;
+      matched.push({ name: key, expiration: rec.expiresAt ?? undefined, metadata: rec.metadata });
+      if (matched.length > limit) break;
+    }
+    const complete = matched.length <= limit;
+    const slice = matched.slice(0, limit);
+    return {
+      keys: slice,
+      list_complete: complete,
+      cursor: complete ? undefined : slice[slice.length - 1]?.name
+    };
+  }
+
+  async getWithMetadata(key: string, typeOrOpts?: string | { type?: string }) {
+    const rec = this.prune(key);
+    if (!rec) return { value: null, metadata: null };
+    return { value: await this.get(key, typeOrOpts), metadata: rec.metadata ?? null };
+  }
+}
+
+test('Cloudflare OAuthProvider + OAUTH_KV end-to-end: discovery, DCR, PKCE, scopes, refresh, revoke-all', async () => {
+  const store = new MemoryRtiStore();
+  const kv = new MemoryKVNamespace();
+  const fb = await setupFirebaseMock('rti-proj-kv', 'kv-user-1', 'kv@example.com');
+  const env: Env = {
+    ...fb.env,
+    RTI_PUBLIC_BASE_URL: 'https://mcp.rti.example',
+    OAUTH_KV: kv as unknown as KVNamespace
+  };
+
+  try {
+    // 0. Healthz reports cloudflare-kv
+    const hz = await handleRequest(new Request('https://mcp.rti.example/healthz'), env, store);
+    assert.equal(hz.status, 200);
+    const hzJson = (await hz.json()) as { oauth_provider: string };
+    assert.equal(hzJson.oauth_provider, 'cloudflare-kv');
+
+    // 1. Discovery endpoints
+    const pr = await handleRequest(
+      new Request('https://mcp.rti.example/.well-known/oauth-protected-resource'),
+      env,
+      store
+    );
+    assert.equal(pr.status, 200);
+    const prJson = (await pr.json()) as { resource: string; authorization_servers: string[] };
+    assert.equal(prJson.resource, 'https://mcp.rti.example/mcp');
+    assert.ok(prJson.authorization_servers.includes('https://mcp.rti.example'));
+
+    const asMeta = await handleRequest(
+      new Request('https://mcp.rti.example/.well-known/oauth-authorization-server'),
+      env,
+      store
+    );
+    assert.equal(asMeta.status, 200);
+    const asJson = (await asMeta.json()) as {
+      authorization_endpoint: string;
+      token_endpoint: string;
+      registration_endpoint: string;
+      scopes_supported: string[];
+    };
+    assert.equal(asJson.authorization_endpoint, 'https://mcp.rti.example/oauth/authorize');
+    assert.equal(asJson.token_endpoint, 'https://mcp.rti.example/oauth/token');
+    assert.equal(asJson.registration_endpoint, 'https://mcp.rti.example/oauth/register');
+    assert.ok(asJson.scopes_supported.includes('mcp:tools'));
+    assert.ok(asJson.scopes_supported.includes('mcp:resources'));
+
+    // 2. Dynamic Client Registration (public PKCE client)
+    const regRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+        body: JSON.stringify({
+          client_name: 'KV Test MCP Client',
+          redirect_uris: ['http://127.0.0.1:4200/cb'],
+          token_endpoint_auth_method: 'none'
+        })
+      }),
+      env,
+      store
+    );
+    assert.equal(regRes.status, 201);
+    const regJson = (await regRes.json()) as { client_id: string };
+    assert.ok(regJson.client_id);
+
+    // 3. Firebase user accepts Terms
+    const idToken = fb.jwt;
+    const accRes = await handleRequest(
+      new Request('https://mcp.rti.example/api/terms/accept', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accepted: true, terms_version: CURRENT_TERMS_VERSION })
+      }),
+      env,
+      store
+    );
+    assert.equal(accRes.status, 200);
+
+    // Helper to complete PKCE authorization for arbitrary scope
+    const authorizeWithScope = async (scope: string) => {
+      const verifier = 'kv-pkce-verifier-string-0123456789abcdefghijklmnopqrstuvwxyz';
+      const challenge = await sha256Base64Url(verifier);
+      const authzUrl =
+        `https://mcp.rti.example/oauth/authorize?response_type=code&client_id=${encodeURIComponent(regJson.client_id)}` +
+        `&redirect_uri=${encodeURIComponent('http://127.0.0.1:4200/cb')}` +
+        `&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256` +
+        `&scope=${encodeURIComponent(scope)}&state=kv-st-1`;
+      const getRes = await handleRequest(new Request(authzUrl), env, store);
+      assert.equal(getRes.status, 200);
+      const html = await getRes.text();
+      assert.ok(html.includes('KV Test MCP Client'));
+
+      const appRes = await handleRequest(
+        new Request('https://mcp.rti.example/oauth/approve', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            client_id: regJson.client_id,
+            redirect_uri: 'http://127.0.0.1:4200/cb',
+            code_challenge: challenge,
+            code_challenge_method: 'S256',
+            scope,
+            state: 'kv-st-1'
+          })
+        }),
+        env,
+        store
+      );
+      assert.equal(appRes.status, 200);
+      const { redirect_url } = (await appRes.json()) as { redirect_url: string };
+      const code = new URL(redirect_url).searchParams.get('code')!;
+      assert.ok(code);
+
+      const tokRes = await handleRequest(
+        new Request('https://mcp.rti.example/oauth/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'cf-connecting-ip': '203.0.113.10' },
+          body: new URLSearchParams({
+            grant_type: 'authorization_code',
+            code,
+            code_verifier: verifier,
+            client_id: regJson.client_id,
+            redirect_uri: 'http://127.0.0.1:4200/cb'
+          }).toString()
+        }),
+        env,
+        store
+      );
+      assert.equal(tokRes.status, 200);
+      return (await tokRes.json()) as { access_token: string; refresh_token: string; scope: string };
+    };
+
+    // 4. Full-scope flow -> tools/list returns 18 tools including rti_face_fix
+    const fullTokens = await authorizeWithScope('mcp:tools mcp:resources');
+    const toolsRes = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fullTokens.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+      }),
+      env,
+      store
+    );
+    assert.equal(toolsRes.status, 200);
+    const toolsBody = (await toolsRes.json()) as { result: { tools: Array<{ name: string }> } };
+    assert.equal(toolsBody.result.tools.length, 18);
+    assert.ok(toolsBody.result.tools.some((t) => t.name === 'rti_face_fix'));
+
+    // 5. Refresh token rotation works
+    const refreshRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'cf-connecting-ip': '203.0.113.10' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: fullTokens.refresh_token,
+          client_id: regJson.client_id
+        }).toString()
+      }),
+      env,
+      store
+    );
+    assert.equal(refreshRes.status, 200);
+    const rotated = (await refreshRes.json()) as { access_token: string; refresh_token: string };
+    assert.ok(rotated.access_token);
+    assert.notEqual(rotated.access_token, fullTokens.access_token);
+
+    // 6. Resources-only token -> tools/call rejected with 403 insufficient_scope, resources/list allowed
+    const resOnly = await authorizeWithScope('mcp:resources');
+    const deniedTools = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${resOnly.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'rti_list_runners', arguments: {} } })
+      }),
+      env,
+      store
+    );
+    assert.equal(deniedTools.status, 403);
+    const wwwScope = deniedTools.headers.get('WWW-Authenticate') || '';
+    assert.ok(wwwScope.includes('insufficient_scope'));
+    assert.ok(wwwScope.includes('mcp:tools'));
+
+    const okResources = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${resOnly.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} })
+      }),
+      env,
+      store
+    );
+    assert.equal(okResources.status, 200);
+    const resBody = (await okResources.json()) as { result?: { resources: unknown[] } };
+    assert.ok(Array.isArray(resBody.result?.resources));
+
+    // 7. POST /oauth/revoke-all revokes active user grants
+    const revAllRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/revoke-all', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}` }
+      }),
+      env,
+      store
+    );
+    assert.equal(revAllRes.status, 200);
+    const revAllJson = (await revAllRes.json()) as { ok: boolean; revoked: number };
+    assert.equal(revAllJson.ok, true);
+    assert.ok(revAllJson.revoked >= 1);
+
+    // Revoked token is now rejected on /mcp
+    const afterRev = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${resOnly.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'resources/list', params: {} })
+      }),
+      env,
+      store
+    );
+    assert.equal(afterRev.status, 401);
+
+    // 8. DCR IP rate limit (20/hour) blocks 21st registration with 429
+    let got429 = false;
+    for (let i = 0; i < 21; i++) {
+      const r = await handleRequest(
+        new Request('https://mcp.rti.example/oauth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.99' },
+          body: JSON.stringify({
+            client_name: `Spam ${i}`,
+            redirect_uris: ['http://127.0.0.1:4200/cb'],
+            token_endpoint_auth_method: 'none'
+          })
+        }),
+        env,
+        store
+      );
+      if (r.status === 429) {
+        got429 = true;
+        break;
+      }
+    }
+    assert.equal(got429, true);
+  } finally {
+    fb.restore();
+  }
+});
+
+test('security review regressions: H1-H5, M1-M4, L2-L5 across KV and D1 fallback modes', async () => {
+  const store = new MemoryRtiStore();
+  const kv = new MemoryKVNamespace();
+  const fb = await setupFirebaseMock('rti-proj-sec-rev', 'uid.with.dots', 'dots@example.com');
+  const kvEnv: Env = {
+    ...fb.env,
+    RTI_PUBLIC_BASE_URL: 'https://mcp.rti.example',
+    OAUTH_KV: kv as unknown as KVNamespace
+  };
+  const d1Env: Env = {
+    ...fb.env,
+    RTI_PUBLIC_BASE_URL: 'https://mcp.rti.example'
+  };
+
+  try {
+    // H1: X-Forwarded-Host / X-Forwarded-Proto are ignored when RTI_PUBLIC_BASE_URL is unset
+    const noBaseEnv: Env = {
+      RTI_ALLOW_TEST_AUTH: 'false',
+      RTI_FIREBASE_PROJECT_ID: 'rti-proj-sec-rev',
+      OAUTH_KV: kv as unknown as KVNamespace
+    };
+    const h1Res = await handleRequest(
+      new Request('https://mcp.rti.example/.well-known/oauth-protected-resource', {
+        headers: { 'X-Forwarded-Host': 'evil.example', 'X-Forwarded-Proto': 'http' }
+      }),
+      noBaseEnv,
+      store
+    );
+    assert.equal(h1Res.status, 200);
+    const h1Json = (await h1Res.json()) as { resource: string; authorization_servers: string[] };
+    assert.equal(h1Json.resource, 'https://mcp.rti.example/mcp');
+    assert.deepEqual(h1Json.authorization_servers, ['https://mcp.rti.example']);
+
+    // L3: protected-resource metadata gates methods and /mcp advertises scopes_supported
+    const prPost = await handleRequest(
+      new Request('https://mcp.rti.example/.well-known/oauth-protected-resource', { method: 'POST' }),
+      kvEnv,
+      store
+    );
+    assert.equal(prPost.status, 405);
+    const prHead = await handleRequest(
+      new Request('https://mcp.rti.example/.well-known/oauth-protected-resource', { method: 'HEAD' }),
+      kvEnv,
+      store
+    );
+    assert.equal(prHead.status, 200);
+    assert.equal(await prHead.text(), '');
+    const prMcp = await handleRequest(
+      new Request('https://mcp.rti.example/.well-known/oauth-protected-resource/mcp'),
+      kvEnv,
+      store
+    );
+    assert.equal(prMcp.status, 200);
+    const prMcpJson = (await prMcp.json()) as { scopes_supported?: string[] };
+    assert.deepEqual(prMcpJson.scopes_supported, ['mcp:tools', 'mcp:resources']);
+
+    // H2: /.well-known/openid-configuration matches OAuthProvider (revocation_endpoint = /oauth/token)
+    const oidcRes = await handleRequest(
+      new Request('https://mcp.rti.example/.well-known/openid-configuration'),
+      kvEnv,
+      store
+    );
+    assert.equal(oidcRes.status, 200);
+    const oidcJson = (await oidcRes.json()) as { revocation_endpoint: string };
+    assert.equal(oidcJson.revocation_endpoint, 'https://mcp.rti.example/oauth/token');
+
+    // M4: /oauth/register > 16 KiB returns 413 in KV mode & Retry-After exposed in CORS
+    const bigKvReg = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.50' },
+        body: JSON.stringify({ client_name: 'a'.repeat(20_000), redirect_uris: ['http://127.0.0.1:4200/cb'] })
+      }),
+      kvEnv,
+      store
+    );
+    assert.equal(bigKvReg.status, 413);
+    assert.ok((bigKvReg.headers.get('Access-Control-Expose-Headers') || '').includes('Retry-After'));
+
+    // H4: trailing slash /oauth/register/ routes to OAuthProvider (NOT D1 legacy client)
+    const regSlashRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/register/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.51' },
+        body: JSON.stringify({
+          client_name: 'Slash Client',
+          redirect_uris: ['http://127.0.0.1:4200/cb'],
+          token_endpoint_auth_method: 'none'
+        })
+      }),
+      kvEnv,
+      store
+    );
+    assert.equal(regSlashRes.status, 201);
+    const kvClient = (await regSlashRes.json()) as { client_id: string };
+    assert.equal(kvClient.client_id.startsWith('rti_client_'), false);
+
+    // Accept Terms for uid.with.dots
+    const accRes = await handleRequest(
+      new Request('https://mcp.rti.example/api/terms/accept', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${fb.jwt}`,
+          'Content-Type': 'application/json',
+          Origin: 'http://localhost:3000'
+        },
+        body: JSON.stringify({ accepted: true, terms_version: CURRENT_TERMS_VERSION })
+      }),
+      kvEnv,
+      store
+    );
+    assert.equal(accRes.status, 200);
+    // L2: localhost HTTP origin is NOT echoed in production mode
+    assert.equal(accRes.headers.get('Access-Control-Allow-Origin'), null);
+
+    // H5: state > 512 chars rejected with 400
+    const verifier = 'sec-rev-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz';
+    const challenge = await sha256Base64Url(verifier);
+    const longStateRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/approve', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_id: kvClient.client_id,
+          redirect_uri: 'http://127.0.0.1:4200/cb',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          state: 's'.repeat(513)
+        })
+      }),
+      kvEnv,
+      store
+    );
+    assert.equal(longStateRes.status, 400);
+
+    // H5: tampered oauth_request.issuer/resource ignored, RFC 8252 dynamic loopback port allowed
+    const appRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/approve', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_id: kvClient.client_id,
+          redirect_uri: 'http://127.0.0.1:49999/cb',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          scope: 'mcp:tools mcp:resources',
+          state: 'rfc8252-st',
+          oauth_request: {
+            issuer: 'https://evil-issuer.example',
+            resource: 'https://evil-resource.example/mcp'
+          }
+        })
+      }),
+      kvEnv,
+      store
+    );
+    assert.equal(appRes.status, 200);
+    const cbUrl = new URL(((await appRes.json()) as { redirect_url: string }).redirect_url);
+    assert.equal(cbUrl.port, '49999');
+    assert.equal(cbUrl.searchParams.get('iss'), 'https://mcp.rti.example');
+    const code = cbUrl.searchParams.get('code')!;
+
+    // H4: trailing slash /oauth/token/ works through OAuthProvider
+    const tokRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/token/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'cf-connecting-ip': '203.0.113.52' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          code_verifier: verifier,
+          client_id: kvClient.client_id,
+          redirect_uri: 'http://127.0.0.1:49999/cb'
+        }).toString()
+      }),
+      kvEnv,
+      store
+    );
+    assert.equal(tokRes.status, 200);
+    const kvTok = (await tokRes.json()) as { access_token: string };
+    // M1: KV token for uid.with.dots contains dots and must NOT be misrouted as a Firebase JWT
+    assert.equal(kvTok.access_token.split('.').length >= 3 || kvTok.access_token.includes(':'), true);
+
+    // M1: GET /mcp returns 405; POST /mcp/extra returns 404
+    const getMcp = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${kvTok.access_token}` }
+      }),
+      kvEnv,
+      store
+    );
+    assert.equal(getMcp.status, 405);
+    assert.equal(getMcp.headers.get('Allow'), 'POST, OPTIONS');
+
+    const extraMcp = await handleRequest(
+      new Request('https://mcp.rti.example/mcp/extra', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${kvTok.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+      }),
+      kvEnv,
+      store
+    );
+    assert.equal(extraMcp.status, 404);
+
+    // M2: method "constructor" does not hit Object.prototype -> returns JSON-RPC -32601
+    const ctorMcp = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${kvTok.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'constructor', params: {} })
+      }),
+      kvEnv,
+      store
+    );
+    assert.equal(ctorMcp.status, 200);
+    const ctorBody = (await ctorMcp.json()) as { error?: { code: number } };
+    assert.equal(ctorBody.error?.code, -32601);
+
+    // H2: POST /oauth/revoke (JSON body) revokes KV token -> /mcp returns 401
+    const revRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.53' },
+        body: JSON.stringify({ token: kvTok.access_token, client_id: kvClient.client_id })
+      }),
+      kvEnv,
+      store
+    );
+    assert.equal(revRes.status, 200);
+    const afterKvRev = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${kvTok.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/list' })
+      }),
+      kvEnv,
+      store
+    );
+    assert.equal(afterKvRev.status, 401);
+
+    // H3 & M3: D1 fallback mode enforces scope (403 insufficient_scope) & supports revoke-all
+    const d1Reg = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_name: 'D1 Client', redirect_uris: ['http://127.0.0.1:4300/cb'] })
+      }),
+      d1Env,
+      store
+    );
+    const d1Client = (await d1Reg.json()) as { client_id: string };
+    const d1App = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/approve', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_id: d1Client.client_id,
+          redirect_uri: 'http://127.0.0.1:4300/cb',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          scope: 'mcp:resources'
+        })
+      }),
+      d1Env,
+      store
+    );
+    const d1Code = new URL(((await d1App.json()) as { redirect_url: string }).redirect_url).searchParams.get('code')!;
+    const d1TokRes = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: d1Code,
+          code_verifier: verifier,
+          client_id: d1Client.client_id,
+          redirect_uri: 'http://127.0.0.1:4300/cb'
+        }).toString()
+      }),
+      d1Env,
+      store
+    );
+    const d1Tok = (await d1TokRes.json()) as { access_token: string };
+
+    // H3: D1 resources-only token denied tools/list with 403 insufficient_scope
+    const d1Denied = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${d1Tok.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list' })
+      }),
+      d1Env,
+      store
+    );
+    assert.equal(d1Denied.status, 403);
+    assert.ok((d1Denied.headers.get('WWW-Authenticate') || '').includes('insufficient_scope'));
+
+    // H4: legacy D1 rti_at_ token rejected when OAUTH_KV is bound
+    const d1InKvMode = await handleRequest(
+      new Request('https://mcp.rti.example/takes', {
+        headers: { Authorization: `Bearer ${d1Tok.access_token}` }
+      }),
+      kvEnv,
+      store
+    );
+    assert.equal(d1InKvMode.status, 401);
+
+    // M3: D1 fallback POST /oauth/revoke-all returns 200 and revokes D1 tokens
+    const d1RevAll = await handleRequest(
+      new Request('https://mcp.rti.example/oauth/revoke-all', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${fb.jwt}` }
+      }),
+      d1Env,
+      store
+    );
+    assert.equal(d1RevAll.status, 200);
+    const d1RevAllJson = (await d1RevAll.json()) as { ok: boolean; revoked: number; failed: number; has_more: boolean };
+    assert.equal(d1RevAllJson.ok, true);
+    assert.ok(d1RevAllJson.revoked >= 1);
+    assert.equal(d1RevAllJson.failed, 0);
+    assert.equal(d1RevAllJson.has_more, false);
+
+    const afterD1RevAll = await handleRequest(
+      new Request('https://mcp.rti.example/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${d1Tok.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'resources/list' })
+      }),
+      d1Env,
+      store
+    );
+    assert.equal(afterD1RevAll.status, 401);
   } finally {
     fb.restore();
   }

@@ -1,3 +1,4 @@
+import type { OAuthHelpers } from '@cloudflare/workers-oauth-provider';
 import type { CoreRegisterRunnerInput, CoreRtiStore } from '@rti/core';
 import type { AuthContext } from '@rti/protocol';
 
@@ -6,12 +7,15 @@ export type { AuthContext };
 export interface WorkerAuthContext extends AuthContext {
   email?: string;
   authMethod?: 'test' | 'api_key' | 'firebase' | 'oauth';
+  scopes?: string[];
 }
 
 export interface Env {
   ASSETS?: { fetch(request: Request): Promise<Response> };
   RTI_DB?: D1Database;
   RTI_ASSETS?: R2Bucket;
+  OAUTH_KV?: KVNamespace;
+  OAUTH_PROVIDER?: OAuthHelpers;
   RUNNER_HUB?: DurableObjectNamespace;
   RTI_PUBLIC_BASE_URL?: string;
   RTI_ALLOW_TEST_AUTH?: string;
@@ -241,6 +245,7 @@ export interface RtiStore extends CoreRtiStore {
   getActiveOAuthToken(tokenHash: string, expectedType?: 'access' | 'refresh'): Promise<OAuthTokenRecord | null>;
   consumeRefreshToken(tokenHash: string, clientId: string): Promise<OAuthTokenRecord | null>;
   revokeOAuthToken(tokenHash: string): Promise<boolean>;
+  revokeAllOAuthTokensForUser(uid: string): Promise<number>;
   createRunnerAuthCode(code: RunnerAuthCodeRecord): Promise<void>;
   consumeRunnerAuthCode(codeHash: string): Promise<RunnerAuthCodeRecord | null>;
 }

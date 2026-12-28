@@ -4,10 +4,21 @@ import {
   executeCoreMcpTool
 } from '@rti/core';
 import { MCP_PROTOCOL_VERSION, MCP_TOOLS, SAFETENSORS_MODEL_CATALOG } from '@rti/protocol';
-import type { AuthContext, RtiStore } from './types.ts';
+import type { AuthContext, RtiStore, WorkerAuthContext } from './types.ts';
 
 export { MCP_PROTOCOL_VERSION, MCP_TOOLS };
 export const WORKER_MCP_TOOLS = CORE_MCP_TOOLS;
+
+const REQUIRED_SCOPE_BY_METHOD = new Map<string, string>([
+  ['tools/list', 'mcp:tools'],
+  ['tools/call', 'mcp:tools'],
+  ['resources/list', 'mcp:resources'],
+  ['resources/read', 'mcp:resources']
+]);
+
+export function getRequiredScopeForMcpMethod(method: string): string | null {
+  return REQUIRED_SCOPE_BY_METHOD.get(method) ?? null;
+}
 
 export async function executeMcpTool(
   store: RtiStore,
@@ -21,7 +32,7 @@ export async function executeMcpTool(
 
 const dispatchMcpJsonRpc = createMcpJsonRpcHandler<{
   store: RtiStore;
-  auth: AuthContext;
+  auth: WorkerAuthContext;
   baseUrl: string;
 }>({
   serverName: 'rti-mcp-worker',
@@ -49,9 +60,24 @@ const dispatchMcpJsonRpc = createMcpJsonRpcHandler<{
 
 export async function handleMcpJsonRpc(
   store: RtiStore,
-  auth: AuthContext,
+  auth: WorkerAuthContext,
   baseUrl: string,
   body: Record<string, unknown>
 ): Promise<Record<string, unknown>> {
+  if (auth.authMethod === 'oauth') {
+    const method = String(body.method || '');
+    const requiredScope = getRequiredScopeForMcpMethod(method);
+    const grantedScopes = Array.isArray(auth.scopes) ? auth.scopes : [];
+    if (requiredScope && !grantedScopes.includes(requiredScope)) {
+      return {
+        jsonrpc: '2.0',
+        id: body.id ?? null,
+        error: {
+          code: -32003,
+          message: `Insufficient OAuth scope: requires ${requiredScope}`
+        }
+      };
+    }
+  }
   return dispatchMcpJsonRpc({ store, auth, baseUrl }, body);
 }
