@@ -101,7 +101,7 @@ Query live capabilities via `rti_get_model_catalog` or resource `rti://catalog`.
 
 | Mode | Endpoint / Command | Notes |
 | :--- | :--- | :--- |
-| **Local `rti-runner mcp` (Recommended)** | `rti-runner mcp` (stdio) | Zero Node.js, zero `mcp-remote`, zero cloud MCP storage. Uses `https://mcp.rti.ai` **only** for Firebase auth, online runner discovery, and a 1-time ephemeral WebRTC SDP/ICE handshake. All RPCs, reference uploads (auto-uploaded from local paths!), and rendered asset downloads (`rti_get_asset`) travel directly peer-to-peer over WebRTC DataChannels (`rti-rpc` + `rti-assets`). |
+| **Local `rti-runner mcp` (Recommended)** | `rti-runner mcp` (stdio) | Zero Node.js, zero `mcp-remote`, zero WebSockets, zero cloud relay. Uses `https://mcp.rti.ai` **only** for Firebase auth and runner directory REST (`capabilities.lan_url`), or bypasses cloud completely with `RTI_RUNNER_URLS=http://<ip>:8787` + optional `RTI_LAN_SECRET`. All RPCs, auto-uploaded local references, and rendered asset downloads (`rti_get_asset`) travel directly over LAN/VPN HTTP (`:8787`). |
 | **Self-Hosted HTTP JSON-RPC** | `POST /mcp` (Discovery: `GET /mcp`) | Default port `8081` (or `3000` in Docker Compose). Use the host's LAN IP (e.g., `http://192.168.x.x:8081/mcp`) when mobile or remote clients need to stream generated MP4s. |
 | **SSE** | `GET /mcp/sse` + `POST /mcp/messages` | For harnesses using HTTP+SSE transport. |
 | **Self-Hosted STDIO** | `node server/dist/mcp-stdio.js` (`pnpm --dir server mcp:stdio`) | Uses local `RTI_SQLITE_PATH` and resolves asset URLs against `RTI_SERVER_URL` (default `http://localhost:8081`). |

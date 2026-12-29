@@ -17,19 +17,17 @@ import {
   randomToken,
   readLimitedBody
 } from './auth_utils.ts';
-import { RunnerHubDO } from './hub.ts';
 import { D1RtiStore, MemoryRtiStore } from './store.ts';
 import { CURRENT_TERMS_VERSION, TERMS_TEXT, TERMS_TITLE } from './terms.ts';
 import type { Env, RtiStore, WorkerAuthContext } from './types.ts';
 
-export { RunnerHubDO, setJwksForceRefreshCooldownForTest };
+export { setJwksForceRefreshCooldownForTest };
 
 export function clearWorkerJwksCacheForTest(): void {
   clearFirebaseJwksCacheForTest();
 }
 
 const DEFAULT_DAILY_RATE_LIMIT = 1000;
-const IDLE_POLL_RETRY_AFTER_MS = 60_000;
 const DEFAULT_PUBLIC_BASE_URL = 'https://mcp.rti.ai';
 const FALLBACK_STORE = new MemoryRtiStore();
 const ALLOWED_STATIC_HOSTS = new Set(['https://rti.ai', 'https://www.rti.ai', 'https://mcp.rti.ai']);
@@ -204,20 +202,6 @@ function validateRunnerInventory(raw: unknown): void {
   }
 }
 
-async function listConnectedRunnerIds(env: Env, tenantId: string): Promise<string[]> {
-  if (!env.RUNNER_HUB) return [];
-  try {
-    const id = env.RUNNER_HUB.idFromName(tenantId);
-    const stub = env.RUNNER_HUB.get(id);
-    const res = await stub.fetch('https://hub.internal/connected', { method: 'GET' });
-    if (!res.ok) return [];
-    const json = (await res.json().catch(() => ({}))) as { connected_runner_ids?: string[] };
-    return Array.isArray(json.connected_runner_ids) ? json.connected_runner_ids : [];
-  } catch {
-    return [];
-  }
-}
-
 async function resolveAuth(
   req: Request,
   env: Env,
@@ -376,17 +360,17 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     const baseUrl = c.get('baseUrl');
     return jsonResponse({
       status: 'ok',
-      service: 'rti-auth-signaling-worker',
-      mode: 'auth-signaling-only',
+      service: 'rti-auth-directory-worker',
+      mode: 'auth-directory-only',
       storage: env.RTI_DB ? 'd1' : 'memory',
-      signaling: env.RUNNER_HUB ? 'webrtc-do-hibernation' : 'unconfigured',
+      websockets: false,
+      signaling: 'none',
       auth: env.RTI_FIREBASE_PROJECT_ID ? 'firebase' : 'bearer',
       daily_rate_limit: resolveDailyLimit(env),
       terms_version: CURRENT_TERMS_VERSION,
       endpoints: {
         auth_config: `${baseUrl}/api/auth-config`,
         runners: `${baseUrl}/runners`,
-        signal_ws: `${baseUrl}/signal/ws`,
         health: `${baseUrl}/healthz`
       }
     });
@@ -715,13 +699,8 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
   app.get('/runners', async (c) => {
     const auth = await requireTermsAuth(c);
     if (auth instanceof Response) return auth;
-    const [runners, connectedIds] = await Promise.all([
-      c.get('store').listRunners(auth.tenantId),
-      listConnectedRunnerIds(c.env, auth.tenantId)
-    ]);
-    const connectedSet = new Set(connectedIds);
-    const annotated = runners.map((r) => ({ ...r, ws_connected: connectedSet.has(r.id) }));
-    return jsonResponse({ runners: annotated, count: annotated.length });
+    const runners = await c.get('store').listRunners(auth.tenantId);
+    return jsonResponse({ runners, count: runners.length });
   });
 
   app.post('/runners/register', async (c) => {
@@ -766,8 +745,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     if (!runnerId) return jsonResponse({ error: 'Invalid runner ID encoding' }, 400);
     const runner = await c.get('store').getRunner(runnerId, auth.tenantId);
     if (!runner) return jsonResponse({ error: 'Runner not found' }, 404);
-    const connectedIds = await listConnectedRunnerIds(c.env, auth.tenantId);
-    return jsonResponse({ runner: { ...runner, ws_connected: connectedIds.includes(runner.id) } });
+    return jsonResponse({ runner });
   });
 
   app.patch('/runners/:id', async (c) => {
@@ -832,53 +810,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     return jsonResponse({ runner });
   });
 
-  // Backward-compatible empty inbox response (zero D1 reads/writes)
-  app.get('/runners/:id/inbox', async (c) => {
-    const auth = await requireTermsAuth(c);
-    if (auth instanceof Response) return auth;
-    return jsonResponse(
-      { jobs: [], messages: [], job: null, retry_after_ms: IDLE_POLL_RETRY_AFTER_MS },
-      200,
-      { 'Retry-After': String(Math.ceil(IDLE_POLL_RETRY_AFTER_MS / 1000)) }
-    );
-  });
-
-  // Ephemeral WebRTC signaling WebSockets (server-assigned peer identity)
-  app.get('/runners/:id/ws', async (c) => {
-    const auth = await requireTermsAuth(c);
-    if (auth instanceof Response) return auth;
-    if (!c.env.RUNNER_HUB) {
-      return jsonResponse({ error: 'WebRTC signaling hub not configured' }, 503);
-    }
-    const runnerId = safeDecodeSegment(c.req.param('id'));
-    if (!runnerId) return jsonResponse({ error: 'Invalid runner ID encoding' }, 400);
-    const id = c.env.RUNNER_HUB.idFromName(auth.tenantId);
-    const stub = c.env.RUNNER_HUB.get(id);
-    const wsUrl = new URL(c.req.raw.url);
-    wsUrl.pathname = '/ws';
-    wsUrl.search = '';
-    wsUrl.searchParams.set('peer_id', runnerId);
-    wsUrl.searchParams.set('role', 'runner');
-    return stub.fetch(new Request(wsUrl.toString(), c.req.raw));
-  });
-
-  app.get('/signal/ws', async (c) => {
-    const auth = await requireTermsAuth(c);
-    if (auth instanceof Response) return auth;
-    if (!c.env.RUNNER_HUB) {
-      return jsonResponse({ error: 'WebRTC signaling hub not configured' }, 503);
-    }
-    const id = c.env.RUNNER_HUB.idFromName(auth.tenantId);
-    const stub = c.env.RUNNER_HUB.get(id);
-    const wsUrl = new URL(c.req.raw.url);
-    wsUrl.pathname = '/ws';
-    wsUrl.search = '';
-    wsUrl.searchParams.set('peer_id', auth.uid);
-    wsUrl.searchParams.set('role', 'client');
-    return stub.fetch(new Request(wsUrl.toString(), c.req.raw));
-  });
-
-  // Clean 404 for removed MCP/OAuth/job/take routes
+  // Clean 404 for all removed MCP/OAuth/WebSocket/signaling/job/take routes
   app.all('*', (c) => jsonResponse({ error: `Not found: ${c.req.method} ${c.get('path')}` }, 404));
 
   return app;

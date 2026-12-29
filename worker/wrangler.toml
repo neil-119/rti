@@ -13,15 +13,6 @@ RTI_ALLOW_TEST_AUTH = "false"
 # database_name = "rti-db"
 # database_id = "<YOUR_D1_DATABASE_ID>"
 
-# Bind the ephemeral WebRTC signaling Durable Object (WebSocket Hibernation):
-# [[durable_objects.bindings]]
-# name = "RUNNER_HUB"
-# class_name = "RunnerHubDO"
-#
-# [[migrations]]
-# tag = "v1-runner-hub"
-# new_sqlite_classes = ["RunnerHubDO"]
-
 # Custom domain route (uncomment and set your RTI domain on Cloudflare):
 # routes = [
 #   { pattern = "mcp.your-rti-domain.com", custom_domain = true }

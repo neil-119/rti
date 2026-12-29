@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
 import { sha256Hex } from './auth_utils.ts';
-import { RunnerHubDO } from './hub.ts';
 import {
   clearWorkerJwksCacheForTest,
   handleRequest,
@@ -66,15 +65,27 @@ async function setupFirebaseMock(projectId: string, uid: string, email: string) 
   };
 }
 
-test('healthz reports auth-signaling-only mode and removed MCP/OAuth routes return 404', async () => {
+test('healthz reports auth-directory-only with zero websockets and removed routes return 404', async () => {
   const store = new MemoryRtiStore();
   const res = await handleRequest(new Request('https://mcp.rti.example/healthz'), testEnv, store);
   assert.equal(res.status, 200);
   const json = (await res.json()) as Record<string, unknown>;
   assert.equal(json.status, 'ok');
-  assert.equal(json.mode, 'auth-signaling-only');
+  assert.equal(json.mode, 'auth-directory-only');
+  assert.equal(json.websockets, false);
+  assert.equal(json.signaling, 'none');
 
-  for (const removed of ['/mcp', '/oauth/register', '/oauth/token', '/oauth/authorize', '/.well-known/oauth-protected-resource', '/takes']) {
+  for (const removed of [
+    '/mcp',
+    '/oauth/register',
+    '/oauth/token',
+    '/oauth/authorize',
+    '/.well-known/oauth-protected-resource',
+    '/takes',
+    '/signal/ws',
+    '/runners/r1/ws',
+    '/runners/r1/inbox'
+  ]) {
     const r = await handleRequest(
       new Request(`https://mcp.rti.example${removed}`, {
         method: removed === '/mcp' || removed.startsWith('/oauth/') ? 'POST' : 'GET'
@@ -99,7 +110,6 @@ test('auth: fails closed on arbitrary Bearer tokens and enforces Terms acceptanc
     );
     assert.equal(forged.status, 401);
 
-    // Before accepting Terms, /runners is blocked with 403 terms_not_accepted
     const beforeTerms = await handleRequest(
       new Request('https://mcp.rti.example/runners', {
         headers: { Authorization: `Bearer ${fb.jwt}` }
@@ -110,7 +120,6 @@ test('auth: fails closed on arbitrary Bearer tokens and enforces Terms acceptanc
     assert.equal(beforeTerms.status, 403);
     assert.equal(((await beforeTerms.json()) as { code: string }).code, 'terms_not_accepted');
 
-    // Accept Terms
     const acc = await handleRequest(
       new Request('https://mcp.rti.example/api/terms/accept', {
         method: 'POST',
@@ -125,7 +134,6 @@ test('auth: fails closed on arbitrary Bearer tokens and enforces Terms acceptanc
       store
     );
     assert.equal(acc.status, 200);
-    // localhost HTTP origin is NOT echoed in production mode
     assert.equal(acc.headers.get('Access-Control-Allow-Origin'), null);
 
     const afterTerms = await handleRequest(
@@ -142,7 +150,7 @@ test('auth: fails closed on arbitrary Bearer tokens and enforces Terms acceptanc
   }
 });
 
-test('runner discovery CRUD enforces safetensors-only inventory and tenant isolation', async () => {
+test('runner directory CRUD enforces safetensors-only inventory and tenant isolation', async () => {
   const store = new MemoryRtiStore();
 
   const badReg = await handleRequest(
@@ -163,6 +171,7 @@ test('runner discovery CRUD enforces safetensors-only inventory and tenant isola
       body: JSON.stringify({
         id: 'r1',
         name: 'Spark Head',
+        capabilities: { lan_url: 'http://192.168.90.174:8787' },
         inventory: [{ model_id: 'ace-music-v1-flash.safetensors' }]
       })
     }),
@@ -170,6 +179,17 @@ test('runner discovery CRUD enforces safetensors-only inventory and tenant isola
     store
   );
   assert.equal(okReg.status, 201);
+
+  const listJson = (await (
+    await handleRequest(
+      new Request('https://mcp.rti.example/runners', {
+        headers: { Authorization: 'Bearer a', 'x-rti-tenant-id': 't1' }
+      }),
+      testEnv,
+      store
+    )
+  ).json()) as { runners: Array<{ id: string; capabilities: { lan_url?: string } }> };
+  assert.equal(listJson.runners[0].capabilities.lan_url, 'http://192.168.90.174:8787');
 
   const crossReg = await handleRequest(
     new Request('https://mcp.rti.example/runners/register', {
@@ -181,18 +201,6 @@ test('runner discovery CRUD enforces safetensors-only inventory and tenant isola
     store
   );
   assert.equal(crossReg.status, 403);
-
-  const idleInbox = await handleRequest(
-    new Request('https://mcp.rti.example/runners/r1/inbox', {
-      headers: { Authorization: 'Bearer a', 'x-rti-tenant-id': 't1' }
-    }),
-    testEnv,
-    store
-  );
-  assert.equal(idleInbox.status, 200);
-  const inboxJson = (await idleInbox.json()) as { jobs: unknown[]; retry_after_ms: number };
-  assert.equal(inboxJson.jobs.length, 0);
-  assert.equal(inboxJson.retry_after_ms, 60000);
 
   const delRes = await handleRequest(
     new Request('https://mcp.rti.example/runners/r1', {
@@ -268,83 +276,4 @@ test('Runner PKCE login mints encrypted code and exchanges once', async () => {
   } finally {
     fb.restore();
   }
-});
-
-test('RunnerHubDO relays SDP/ICE signaling with server-stamped from_peer and lists runner presence only', async () => {
-  const clientSent: string[] = [];
-  const runnerSent: string[] = [];
-  const clientWs = {
-    send(msg: string) {
-      clientSent.push(msg);
-    },
-    close() {}
-  } as unknown as WebSocket;
-  const runnerWs = {
-    send(msg: string) {
-      runnerSent.push(msg);
-    },
-    close() {}
-  } as unknown as WebSocket;
-
-  const entries = [
-    { ws: clientWs, tags: ['uid-owner', 'client'] },
-    { ws: runnerWs, tags: ['spark-head', 'runner'] }
-  ];
-
-  const hub = new RunnerHubDO({
-    acceptWebSocket() {},
-    getWebSockets(tag?: string) {
-      return entries.filter((e) => !tag || e.tags.includes(tag)).map((e) => e.ws);
-    },
-    getTags(ws: WebSocket) {
-      return entries.find((e) => e.ws === ws)?.tags || [];
-    }
-  } as unknown as DurableObjectState);
-
-  // /connected returns only runner-role peers (never clients)
-  const connJson = (await (await hub.fetch(new Request('https://hub.internal/connected'))).json()) as {
-    connected_runner_ids: string[];
-  };
-  assert.deepEqual(connJson.connected_runner_ids, ['spark-head']);
-
-  // ping -> pong
-  hub.webSocketMessage(runnerWs, 'ping');
-  assert.deepEqual(runnerSent, ['pong']);
-
-  // Spoofed from_peer is overwritten strictly by server-assigned tag ('uid-owner')
-  hub.webSocketMessage(
-    clientWs,
-    JSON.stringify({
-      type: 'offer',
-      from_peer: 'evil-spoof',
-      target_peer: 'spark-head',
-      payload: { type: 'offer', sdp: 'v=0' }
-    })
-  );
-  assert.equal(runnerSent.length, 2);
-  const forwardedOffer = JSON.parse(runnerSent[1]) as { from_peer: string; target_peer: string; type: string };
-  assert.equal(forwardedOffer.from_peer, 'uid-owner');
-  assert.equal(forwardedOffer.target_peer, 'spark-head');
-  assert.equal(forwardedOffer.type, 'offer');
-
-  // Runner replies with answer -> routed strictly to client
-  hub.webSocketMessage(
-    runnerWs,
-    JSON.stringify({
-      type: 'answer',
-      target_peer: 'uid-owner',
-      payload: { type: 'answer', sdp: 'v=0' }
-    })
-  );
-  assert.equal(clientSent.length, 1);
-  const forwardedAnswer = JSON.parse(clientSent[0]) as { from_peer: string; type: string };
-  assert.equal(forwardedAnswer.from_peer, 'spark-head');
-  assert.equal(forwardedAnswer.type, 'answer');
-
-  // Disallowed non-signaling message types are dropped
-  hub.webSocketMessage(
-    clientWs,
-    JSON.stringify({ type: 'rpc_request', target_peer: 'spark-head', payload: {} })
-  );
-  assert.equal(runnerSent.length, 2);
 });

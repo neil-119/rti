@@ -1419,7 +1419,7 @@ mod tests {
     }
 }
 
-async fn handle_rpc_request(
+pub(crate) async fn handle_rpc_request(
     method: &str,
     params: &serde_json::Value,
     store: Arc<crate::control::LocalRunnerStore>,

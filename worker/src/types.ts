@@ -11,7 +11,6 @@ export interface WorkerAuthContext extends AuthContext {
 export interface Env {
   ASSETS?: { fetch(request: Request): Promise<Response> };
   RTI_DB?: D1Database;
-  RUNNER_HUB?: DurableObjectNamespace;
   RTI_PUBLIC_BASE_URL?: string;
   RTI_ALLOW_TEST_AUTH?: string;
   RTI_DAILY_RATE_LIMIT?: string;

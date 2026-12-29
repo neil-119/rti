@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::auth::{FirebaseTokenProvider, TokenProvider};
-use crate::control::{poll_until_cancelled_with_wakeup, CancellationToken};
+use crate::control::CancellationToken;
 #[cfg(feature = "desktop")]
 use crate::gateway::{self};
 use crate::gateway::HttpControlPlane;
@@ -17,7 +17,7 @@ use crate::state::{
 use crate::state::{logout_state, AppState, LogAppHandle};
 #[cfg(feature = "desktop")]
 use crate::session_lifecycle;
-use crate::{enclave, hardware, model_store, webrtc};
+use crate::{enclave, hardware, model_store};
 #[cfg(feature = "desktop")]
 use crate::config;
 
@@ -187,6 +187,8 @@ pub async fn bootstrap_session(
                 })
                 .collect();
 
+            let (_, lan_port) = crate::lan_server::resolve_bind_addr();
+            let lan_url = crate::lan_server::detect_advertise_url(lan_port);
             let register_url = format!("{}/runners/register", config.backend_url.as_str().trim_end_matches('/'));
             let register_resp = client
                 .post(&register_url)
@@ -194,6 +196,7 @@ pub async fn bootstrap_session(
                 .header("x-rti-tenant-id", &tenant_id)
                 .json(&serde_json::json!({
                     "name": runner_name,
+                    "capabilities": { "lan_url": lan_url },
                     "inventory": inventory_items
                 }))
                 .send()
@@ -228,6 +231,8 @@ pub async fn bootstrap_session(
             .collect();
 
         let auto_unload = state.auto_unload_models.load(std::sync::atomic::Ordering::Relaxed);
+        let (_, lan_port) = crate::lan_server::resolve_bind_addr();
+        let lan_url = crate::lan_server::detect_advertise_url(lan_port);
         let patch_url = format!("{}/runners/{}", config.backend_url.as_str().trim_end_matches('/'), runner_id);
         let _ = client
             .patch(&patch_url)
@@ -235,6 +240,7 @@ pub async fn bootstrap_session(
             .header("x-rti-tenant-id", &tenant_id)
             .json(&serde_json::json!({
                 "name": runner_name,
+                "capabilities": { "lan_url": lan_url },
                 "inventory": inventory_items,
                 "auto_unload_models": auto_unload
             }))
@@ -924,12 +930,8 @@ pub fn run_cli() {
             .unwrap_or_else(|| "local-user".to_string());
         let config = state.config.as_ref().unwrap();
 
-        println!("[Runner] Connected to control plane: {}", config.backend_url);
-        println!("[Runner] Name: {}, Tenant ID: {}, Runner ID: {}", runner_name, tenant_id, runner_id);
-        println!("[Runner] Ready and polling inbox for generation jobs...");
-
-        let job_wakeup = Arc::new(tokio::sync::Notify::new());
-        let ws_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (bind_addr, lan_port) = crate::lan_server::resolve_bind_addr();
+        let advertise_url = crate::lan_server::detect_advertise_url(lan_port);
         let enclave_dir = crate::enclave::get_enclave_dir()
             .unwrap_or_else(|_| std::env::temp_dir().join("rti_assets"));
         let local_store = Arc::new(crate::control::LocalRunnerStore::new(
@@ -947,43 +949,60 @@ pub fn run_cli() {
             Some(plane.clone()),
         ));
         let gpu_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let firebase_api_key = std::env::var("RTI_FIREBASE_API_KEY")
+            .ok()
+            .or_else(|| Some(config.firebase_api_key.clone()));
+        let lan_secret = std::env::var("RTI_LAN_SECRET").ok();
 
-        let sig_backend = config.backend_url.clone();
-        let sig_provider = provider.clone() as Arc<dyn TokenProvider>;
-        let sig_tenant = tenant_id;
-        let sig_runner = runner_id;
-        let sig_owner = owner_uid;
-        let sig_cancel = control_token.clone();
-        let sig_wakeup = job_wakeup.clone();
-        let sig_ws_connected = ws_connected.clone();
-        tokio::spawn(async move {
-            let _ = webrtc::start_signaling_loop_with_rpc(
-                None,
-                sig_backend,
-                sig_provider,
-                sig_tenant,
-                sig_runner,
-                sig_owner,
-                sig_cancel,
-                Some(sig_wakeup),
-                Some(sig_ws_connected),
-                local_store,
-                local_plane,
-                gpu_semaphore,
-            )
-            .await;
+        let lan_cfg = Arc::new(crate::lan_server::LanServerConfig {
+            bind_addr: bind_addr.clone(),
+            advertise_url: advertise_url.clone(),
+            runner_id: runner_id.clone(),
+            runner_name: runner_name.clone(),
+            owner_uid,
+            firebase_api_key,
+            lan_secret,
+            assets_dir: enclave_dir,
+            local_store,
+            local_plane,
+            gpu_semaphore,
         });
 
-        if let Err(e) = poll_until_cancelled_with_wakeup(
-            plane,
-            control_token,
-            Some(job_wakeup),
-            Some(ws_connected),
-        )
-        .await
-        {
-            eprintln!("[Runner Error] Polling loop stopped: {:?}", e);
-            std::process::exit(1);
+        match crate::lan_server::start_lan_server(lan_cfg, control_token.clone()).await {
+            Ok(bound) => println!("[Runner] Direct LAN HTTP server listening on http://{bound} (advertising {advertise_url})"),
+            Err(e) => {
+                eprintln!("[Runner Error] {e}");
+                std::process::exit(1);
+            }
+        }
+
+        println!("[Runner] Directory: {} (zero WebSockets, zero cloud relay)", config.backend_url);
+        println!("[Runner] Name: {}, Tenant ID: {}, Runner ID: {}", runner_name, tenant_id, runner_id);
+
+        // Simple 60s directory heartbeat (keeps lan_url & last_seen_at fresh; zero job/prompt data).
+        let hb_client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let hb_url = format!("{}/runners/{}/heartbeat", config.backend_url.as_str().trim_end_matches('/'), runner_id);
+        loop {
+            if let Ok(tok) = provider.fresh_token().await {
+                let _ = hb_client
+                    .post(&hb_url)
+                    .header("Authorization", format!("Bearer {}", tok))
+                    .header("x-rti-tenant-id", &tenant_id)
+                    .json(&serde_json::json!({
+                        "status": "online",
+                        "capabilities": { "lan_url": advertise_url }
+                    }))
+                    .send()
+                    .await;
+            }
+            tokio::select! {
+                _ = control_token.wait_for_cancellation() => break,
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
         }
     });
 }
@@ -1497,6 +1516,8 @@ pub(crate) async fn start_control_loop_with_handle(
             state.auto_unload_models.clone(),
         ));
 
+        let (bind_addr, lan_port) = crate::lan_server::resolve_bind_addr();
+        let advertise_url = crate::lan_server::detect_advertise_url(lan_port);
         let enclave_dir = crate::enclave::get_enclave_dir()
             .unwrap_or_else(|_| std::env::temp_dir().join("rti_assets"));
         let local_store = Arc::new(crate::control::LocalRunnerStore::new(
@@ -1507,55 +1528,27 @@ pub(crate) async fn start_control_loop_with_handle(
             Some(plane.clone()),
         ));
         let gpu_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let firebase_api_key = std::env::var("RTI_FIREBASE_API_KEY")
+            .ok()
+            .or_else(|| Some(config.firebase_api_key.clone()));
+        let lan_secret = std::env::var("RTI_LAN_SECRET").ok();
 
-        let job_wakeup = Arc::new(tokio::sync::Notify::new());
-        let ws_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        let cancel_http = cancel.clone();
-        let state_http = state.clone();
-        let app_http = app.clone();
-        let poll_wakeup = job_wakeup.clone();
-        let poll_ws_connected = ws_connected.clone();
-        tokio::spawn(async move {
-            if let Err(gateway::ControlError::Unauthenticated) = poll_until_cancelled_with_wakeup(
-                plane,
-                cancel_http,
-                Some(poll_wakeup),
-                Some(poll_ws_connected),
-            )
-            .await
-            {
-                append_log(
-                    Some(&app_http),
-                    "Runner authentication revoked or deleted from cloud. Logging out...",
-                );
-                let state_cleanup = state_http.clone();
-                let res = state_http
-                    .lifecycle
-                    .conditional_invalidate(run_epoch, |_ep| async move {
-                        cleanup_session_data_under_guard(&state_cleanup).await
-                    })
-                    .await;
-                if res.is_ok() {
-                    let _ = app_http.emit("session_invalidated", ());
-                }
-            }
-        });
-
-        let cancel_sig = cancel.clone();
+        let cancel_lan = cancel.clone();
         let tenant_id_clone = tenant_id.clone();
         let runner_id_clone = runner_id.clone();
-        let app_sig = app.clone();
-        let state_sig = state.clone();
-        let config_sig = config.clone();
-        let provider_sig = provider.clone();
+        let app_lan = app.clone();
+        let state_lan = state.clone();
+        let config_lan = config.clone();
+        let provider_lan = provider.clone();
+        let runner_name_lan = state.runner_name.lock().await.clone().unwrap_or_else(|| runner_id.clone());
+        let advertise_hb = advertise_url.clone();
         tokio::spawn(async move {
-            let mut owner_uid = state_sig.owner_uid.lock().await.clone().unwrap_or_default();
+            let mut owner_uid = state_lan.owner_uid.lock().await.clone().unwrap_or_default();
             if owner_uid.is_empty() {
-                if let Ok(token) = provider_sig.fresh_token().await {
+                if let Ok(token) = provider_lan.fresh_token().await {
                     let session_url =
-                        format!("{}/auth/session", config_sig.backend_url.as_str().trim_end_matches('/'));
-                    if let Ok(resp) = state_sig
+                        format!("{}/auth/session", config_lan.backend_url.as_str().trim_end_matches('/'));
+                    if let Ok(resp) = state_lan
                         .http_client
                         .get(&session_url)
                         .header("Authorization", format!("Bearer {}", token))
@@ -1563,25 +1556,12 @@ pub(crate) async fn start_control_loop_with_handle(
                         .await
                     {
                         if let Ok(sess) = resp.json::<SessionResponse>().await {
-                            let state_guard = state_sig.clone();
+                            let state_guard = state_lan.clone();
                             let s_uid = sess.uid.clone();
-                            let _ = state_sig
+                            let _ = state_lan
                                 .lifecycle
                                 .execute_guarded_update::<_, _, (), String>(run_epoch, |_ep| async move {
                                     *state_guard.owner_uid.lock().await = Some(s_uid.clone());
-                                    let t_opt = state_guard.tenant_id.lock().await.clone();
-                                    let r_opt = state_guard.runner_id.lock().await.clone();
-                                    let n_opt = state_guard.runner_name.lock().await.clone();
-                                    if let (Some(t), Some(r)) = (t_opt, r_opt) {
-                                        let session_data = serde_json::json!({
-                                            "tenant_id": t,
-                                            "runner_id": r,
-                                            "runner_name": n_opt.unwrap_or_default(),
-                                            "owner_uid": s_uid,
-                                        })
-                                        .to_string();
-                                        let _ = state_guard.session_store.save_session(&session_data);
-                                    }
                                     Ok(())
                                 })
                                 .await;
@@ -1590,31 +1570,50 @@ pub(crate) async fn start_control_loop_with_handle(
                     }
                 }
             }
-            let _ = webrtc::start_signaling_loop_with_rpc(
-                Some(app_sig.clone()),
-                config_sig.backend_url.clone(),
-                provider_sig.clone() as Arc<dyn TokenProvider>,
-                tenant_id_clone,
-                runner_id_clone,
+
+            let lan_cfg = Arc::new(crate::lan_server::LanServerConfig {
+                bind_addr,
+                advertise_url: advertise_url.clone(),
+                runner_id: runner_id_clone.clone(),
+                runner_name: runner_name_lan,
                 owner_uid,
-                cancel_sig.clone(),
-                Some(job_wakeup),
-                Some(ws_connected),
+                firebase_api_key,
+                lan_secret,
+                assets_dir: enclave_dir,
                 local_store,
                 local_plane,
                 gpu_semaphore,
-            )
-            .await;
-            if cancel_sig.cancelled() {
-                let state_cleanup = state_sig.clone();
-                let res = state_sig
-                    .lifecycle
-                    .conditional_invalidate(run_epoch, |_ep| async move {
-                        cleanup_session_data_under_guard(&state_cleanup).await
-                    })
-                    .await;
-                if res.is_ok() {
-                    let _ = app_sig.emit("session_invalidated", ());
+            });
+            match crate::lan_server::start_lan_server(lan_cfg, cancel_lan.clone()).await {
+                Ok(bound) => append_log(
+                    Some(&app_lan),
+                    &format!("Direct LAN HTTP server listening on http://{bound} (advertising {advertise_url})"),
+                ),
+                Err(e) => append_log(Some(&app_lan), &format!("LAN HTTP server error: {e}")),
+            }
+
+            let hb_url = format!(
+                "{}/runners/{}/heartbeat",
+                config_lan.backend_url.as_str().trim_end_matches('/'),
+                runner_id_clone
+            );
+            loop {
+                if let Ok(tok) = provider_lan.fresh_token().await {
+                    let _ = state_lan
+                        .http_client
+                        .post(&hb_url)
+                        .header("Authorization", format!("Bearer {}", tok))
+                        .header("x-rti-tenant-id", &tenant_id_clone)
+                        .json(&serde_json::json!({
+                            "status": "online",
+                            "capabilities": { "lan_url": advertise_hb }
+                        }))
+                        .send()
+                        .await;
+                }
+                tokio::select! {
+                    _ = cancel_lan.wait_for_cancellation() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
                 }
             }
         });

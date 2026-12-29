@@ -6,6 +6,7 @@ pub mod gateway;
 pub mod hardware;
 pub mod inference;
 pub mod integrations;
+pub mod lan_server;
 pub mod mcp_stdio;
 pub mod model;
 pub mod model_store;

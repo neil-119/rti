@@ -28,14 +28,16 @@ RTI has two components:
 ```mermaid
 flowchart LR
     Chat["Your AI Chat Agent\n(Codex / Claude / Antigravity)"]
-    MCP["RTI MCP Server\n(Signaling & Control Plane)"]
-    GPU1["Your GPU Runner #1\n(Pure Rust + CUDA)"]
+    Stdio["rti-runner mcp\n(Local Stdio, Zero Cloud Relay)"]
+    Auth["mcp.rti.ai\n(Auth, Terms & Directory REST Only)"]
+    GPU1["Your GPU Runner #1\n(LAN HTTP :8787 + Pure Rust)"]
     GPU2["Your GPU Runner #2\n(Multi-PC Parallelism)"]
 
-    Chat <-->|"Job Coordination & Metadata"| MCP
-    MCP <-->|"Job Queue"| GPU1
-    MCP <-->|"Parallel Jobs"| GPU2
-    Chat <-.->|"Direct Local Media Access"| GPU1
+    Chat <-->|"stdio JSON-RPC"| Stdio
+    Stdio <-->|"Direct LAN / VPN HTTP\n(RPC + Refs + 4K MP4s)"| GPU1
+    Stdio <-->|"Direct LAN / VPN HTTP"| GPU2
+    Stdio -.->|"Auth & Discovery Only"| Auth
+    GPU1 -.->|"Auth & Heartbeat Only"| Auth
 ```
 
 ### Installation
@@ -63,7 +65,7 @@ Every major desktop/IDE MCP client (**Google Antigravity**, **OpenAI Codex**, **
 }
 ```
 
-Once connected, `rti-runner mcp` uses `https://mcp.rti.ai` **strictly** for Firebase login, online runner discovery, and a 1-time ephemeral WebRTC SDP/ICE handshake. All tool calls, prompts, jobs, takes, profiles, reference uploads, and rendered MP4/PNG/WAV downloads stream **directly peer-to-peer over WebRTC DataChannels** between your agent machine and your GPU runners.
+Once connected, `rti-runner mcp` talks **directly to your GPU runners over your LAN or VPN (port `8787`)**. `https://mcp.rti.ai` is used **strictly** for Firebase login, Terms acceptance, and runner directory discovery — **zero WebSockets, zero Durable Objects, zero cloud relay, and zero prompts/jobs/takes/media ever touching Cloudflare**. For completely offline/zero-cloud operation, set `RTI_RUNNER_URLS=http://<ip>:8787` (and optional `RTI_LAN_SECRET`).
 
 #### Option 2 — Advanced: Self-Host the Control Plane
 Best if you have an **air-gapped environment** or want full control over how RTI works. With this option, you host both the **runner** (`runner/`) and the **MCP server** (either on **Cloudflare Workers** in [`worker/`](worker/) or locally via **Docker / Node.js** in [`server/`](server/)).

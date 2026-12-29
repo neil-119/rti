@@ -68,5 +68,7 @@ RUN mkdir -p /models /data/enclave /data/state && chmod 700 /data/state
 
 VOLUME ["/models", "/data/enclave", "/data/state"]
 
+EXPOSE 8787
+
 ENTRYPOINT ["/usr/local/bin/rti-runner"]
 CMD ["--headless"]
