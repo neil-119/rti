@@ -11,11 +11,11 @@ use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::RTCPeerConnection;
 
-pub const MAX_TRANSFER_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_TRANSFER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_CHUNK_SIZE: u32 = 64 * 1024;
 pub const MAX_TEXT_SIZE: usize = 32 * 1024;
 pub const UPLOAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-pub const MAX_CHANNELS_PER_PEER: usize = 2;
+pub const MAX_CHANNELS_PER_PEER: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum TransferError {
@@ -392,7 +392,7 @@ impl DataChannelHandler {
                     Some(s) if s > 0 && s <= MAX_TRANSFER_BYTES => s,
                     Some(_) => {
                         return HandlerResponse::Text(
-                            serde_json::json!({ "action": "error", "message": "Size exceeds maximum allowed limit (100MB) or is zero" }).to_string(),
+                            serde_json::json!({ "action": "error", "message": "Size exceeds maximum allowed limit (2GB) or is zero" }).to_string(),
                         );
                     }
                     None => {

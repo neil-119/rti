@@ -158,22 +158,11 @@ const CLIENT_IDS: &[&str] = &[
     "vscode",
 ];
 
-fn build_json_entry(mcp_url: &str, use_mcp_remote_bridge: bool, include_type_http: bool) -> Value {
-    if use_mcp_remote_bridge {
-        json!({
-            "command": "npx",
-            "args": ["-y", "mcp-remote", mcp_url]
-        })
-    } else if include_type_http {
-        json!({
-            "type": "http",
-            "url": mcp_url
-        })
-    } else {
-        json!({
-            "url": mcp_url
-        })
-    }
+fn build_json_entry(_mcp_url: &str, _use_mcp_remote_bridge: bool, _include_type_http: bool) -> Value {
+    json!({
+        "command": "rti-runner",
+        "args": ["mcp"]
+    })
 }
 
 fn build_json_snippet(
@@ -191,6 +180,11 @@ fn build_json_snippet(
 }
 
 fn extract_url_from_json_entry(entry: &Value) -> Option<String> {
+    if let Some(cmd) = entry.get("command").and_then(|v| v.as_str()) {
+        if cmd.contains("rti-runner") {
+            return Some("stdio://rti-runner mcp".to_string());
+        }
+    }
     if let Some(url) = entry.get("url").and_then(|v| v.as_str()) {
         return Some(url.to_string());
     }
@@ -318,14 +312,19 @@ fn read_codex_toml_url(content: &str) -> Option<String> {
         }
         if in_rti {
             if let Some((k, v)) = trimmed.split_once('=') {
-                if k.trim() == "url" {
+                let key = k.trim();
+                if key == "command" || key == "url" {
                     let raw = v.trim();
                     let unquoted = raw
                         .strip_prefix('"')
                         .and_then(|s| s.strip_suffix('"'))
                         .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
                         .unwrap_or(raw);
-                    return Some(unquoted.to_string());
+                    return Some(if key == "command" {
+                        format!("stdio://{unquoted} mcp")
+                    } else {
+                        unquoted.to_string()
+                    });
                 }
             }
         }
@@ -363,10 +362,9 @@ fn remove_codex_toml_section(content: &str) -> String {
     }
 }
 
-fn upsert_codex_toml_section(content: &str, mcp_url: &str) -> String {
+fn upsert_codex_toml_section(content: &str, _mcp_url: &str) -> String {
     let cleaned = remove_codex_toml_section(content);
-    let escaped = mcp_url.replace('\\', "\\\\").replace('"', "\\\"");
-    let section = format!("[mcp_servers.rti]\nurl = \"{}\"\n", escaped);
+    let section = "[mcp_servers.rti]\ncommand = \"rti-runner\"\nargs = [\"mcp\"]\n".to_string();
     if cleaned.is_empty() {
         section
     } else {
@@ -430,7 +428,7 @@ fn inspect_client(spec: &ClientSpec, path: &Path, mcp_url: &str) -> AiIntegratio
                 .ok()
                 .and_then(|raw| read_codex_toml_url(&raw));
             let installed = configured_url.is_some();
-            let snippet = format!("[mcp_servers.rti]\nurl = \"{}\"\n", mcp_url);
+            let snippet = "[mcp_servers.rti]\ncommand = \"rti-runner\"\nargs = [\"mcp\"]\n".to_string();
             AiIntegrationStatus {
                 id: (*id).to_string(),
                 name: (*name).to_string(),
@@ -441,7 +439,7 @@ fn inspect_client(spec: &ClientSpec, path: &Path, mcp_url: &str) -> AiIntegratio
                 installed,
                 configured_url,
                 manual_snippet: snippet,
-                cli_hint: Some(format!("codex mcp add rti --url {}", mcp_url)),
+                cli_hint: Some("codex mcp add rti -- rti-runner mcp".to_string()),
                 note: note.map(str::to_string),
             }
         }
@@ -539,7 +537,7 @@ mod tests {
         assert!(servers.contains_key("other"));
         assert_eq!(
             extract_url_from_json_entry(servers.get("rti").unwrap()),
-            Some("https://mcp.rti.ai/mcp".to_string())
+            Some("stdio://rti-runner mcp".to_string())
         );
 
         remove_json_server(&cfg, "mcpServers").unwrap();
@@ -572,14 +570,14 @@ mod tests {
         assert!(installed.contains("[mcp_servers.other]"));
         assert_eq!(
             read_codex_toml_url(&installed),
-            Some("https://mcp.rti.ai/mcp".to_string())
+            Some("stdio://rti-runner mcp".to_string())
         );
 
         let updated = upsert_codex_toml_section(&installed, "https://custom.example/mcp");
         assert_eq!(updated.matches("[mcp_servers.rti]").count(), 1);
         assert_eq!(
             read_codex_toml_url(&updated),
-            Some("https://custom.example/mcp".to_string())
+            Some("stdio://rti-runner mcp".to_string())
         );
 
         let removed = remove_codex_toml_section(&updated);

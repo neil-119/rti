@@ -748,21 +748,120 @@ pub async fn start_signaling_loop_with_rpc(
                                     let app_clone = app.clone();
                                     let cancel_stream = cancel.clone();
                                     let assets_dir_clone = assets_dir.clone();
+                                    let store_dc = local_store.clone();
+                                    let plane_dc = local_plane.clone();
+                                    let sem_dc = gpu_semaphore.clone();
                                     let active_channels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                                     transport.connection.on_data_channel(Box::new(move |d: Arc<RTCDataChannel>| {
                                         let app = app_clone.clone();
+                                        let label = d.label().to_string();
                                         let current_count = active_channels.load(Ordering::SeqCst);
                                         if current_count >= MAX_CHANNELS_PER_PEER {
                                             crate::append_log(
                                                 app.as_ref(),
                                                 &format!(
-                                                    "[WebRTC] Rejecting extra DataChannel: limit of {} channels reached",
-                                                    MAX_CHANNELS_PER_PEER
+                                                    "[WebRTC] Rejecting extra DataChannel ({}): limit of {} channels reached",
+                                                    label, MAX_CHANNELS_PER_PEER
                                                 ),
                                             );
                                             let d_close = d.clone();
                                             return Box::pin(async move {
                                                 let _ = d_close.close().await;
+                                            });
+                                        }
+
+                                        // Direct P2P RPC DataChannel ("rti-rpc"): zero traffic touches Cloudflare.
+                                        if label == "rti-rpc" {
+                                            active_channels.fetch_add(1, Ordering::SeqCst);
+                                            let active_channels_ref = active_channels.clone();
+                                            let channel_released = Arc::new(AtomicBool::new(false));
+                                            let counter_close = active_channels_ref.clone();
+                                            let released_close = channel_released.clone();
+                                            d.on_close(Box::new(move || {
+                                                let counter = counter_close.clone();
+                                                let released = released_close.clone();
+                                                Box::pin(async move {
+                                                    if !released.swap(true, Ordering::SeqCst) {
+                                                        counter.fetch_sub(1, Ordering::SeqCst);
+                                                    }
+                                                })
+                                            }));
+                                            let counter_err = active_channels_ref.clone();
+                                            let released_err = channel_released.clone();
+                                            d.on_error(Box::new(move |_err| {
+                                                let counter = counter_err.clone();
+                                                let released = released_err.clone();
+                                                Box::pin(async move {
+                                                    if !released.swap(true, Ordering::SeqCst) {
+                                                        counter.fetch_sub(1, Ordering::SeqCst);
+                                                    }
+                                                })
+                                            }));
+                                            let store_rpc_dc = store_dc.clone();
+                                            let plane_rpc_dc = plane_dc.clone();
+                                            let sem_rpc_dc = sem_dc.clone();
+                                            let cancel_rpc_dc = cancel_stream.clone();
+                                            let weak_d = Arc::downgrade(&d);
+                                            crate::append_log(app.as_ref(), "[WebRTC] Remote peer opened rti-rpc DataChannel");
+                                            return Box::pin(async move {
+                                                d.on_message(Box::new(move |msg: DataChannelMessage| {
+                                                    let app = app.clone();
+                                                    let weak_d = weak_d.clone();
+                                                    let store_rpc = store_rpc_dc.clone();
+                                                    let plane_rpc = plane_rpc_dc.clone();
+                                                    let sem_rpc = sem_rpc_dc.clone();
+                                                    let cancel_rpc = cancel_rpc_dc.clone();
+                                                    Box::pin(async move {
+                                                        if !msg.is_string {
+                                                            return;
+                                                        }
+                                                        let Ok(text) = String::from_utf8(msg.data.to_vec()) else {
+                                                            return;
+                                                        };
+                                                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                                                            return;
+                                                        };
+                                                        if value.get("type").and_then(|t| t.as_str()) != Some("rpc_request") {
+                                                            return;
+                                                        }
+                                                        let req_id = value.get("req_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                        let method = value.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                        let params = value.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+                                                        if req_id.is_empty() || method.is_empty() {
+                                                            return;
+                                                        }
+                                                        tokio::spawn(async move {
+                                                            let resp = handle_rpc_request(
+                                                                &method,
+                                                                &params,
+                                                                store_rpc,
+                                                                plane_rpc,
+                                                                sem_rpc,
+                                                                app,
+                                                                cancel_rpc,
+                                                            )
+                                                            .await;
+                                                            let Some(d2) = weak_d.upgrade() else {
+                                                                return;
+                                                            };
+                                                            let out = match resp {
+                                                                Ok(result) => serde_json::json!({
+                                                                    "type": "rpc_response",
+                                                                    "req_id": req_id,
+                                                                    "ok": true,
+                                                                    "result": result,
+                                                                }),
+                                                                Err(err) => serde_json::json!({
+                                                                    "type": "rpc_response",
+                                                                    "req_id": req_id,
+                                                                    "ok": false,
+                                                                    "error": err,
+                                                                }),
+                                                            };
+                                                            let _ = d2.send_text(out.to_string()).await;
+                                                        });
+                                                    })
+                                                }));
                                             });
                                         }
 
@@ -995,7 +1094,7 @@ pub async fn start_signaling_loop_with_rpc(
                                             crate::append_log(app.as_ref(), &format!("[WebRTC] Failed to create answer: {}", e));
                                         }
                                     }
-                                } else if signal.msg_type == "ice" {
+                                } else if signal.msg_type == "ice" || signal.msg_type == "ice-candidate" || signal.msg_type == "candidate" {
                                     crate::append_log(app.as_ref(), &format!("[WebRTC] Received ICE candidate from {}", from_peer));
                                     if let Ok(candidate) = serde_json::from_value::<RTCIceCandidateInit>(signal.payload) {
                                         let lock = peers.lock().await;

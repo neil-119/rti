@@ -1,4 +1,3 @@
-import type { OAuthHelpers } from '@cloudflare/workers-oauth-provider';
 import type { CoreRegisterRunnerInput } from '@rti/core';
 import type { AuthContext } from '@rti/protocol';
 
@@ -6,20 +5,15 @@ export type { AuthContext };
 
 export interface WorkerAuthContext extends AuthContext {
   email?: string;
-  authMethod?: 'test' | 'api_key' | 'firebase' | 'oauth';
-  scopes?: string[];
+  authMethod?: 'test' | 'api_key' | 'firebase';
 }
 
 export interface Env {
   ASSETS?: { fetch(request: Request): Promise<Response> };
   RTI_DB?: D1Database;
-  RTI_ASSETS?: R2Bucket;
-  OAUTH_KV?: KVNamespace;
-  OAUTH_PROVIDER?: OAuthHelpers;
   RUNNER_HUB?: DurableObjectNamespace;
   RTI_PUBLIC_BASE_URL?: string;
   RTI_ALLOW_TEST_AUTH?: string;
-  RTI_ALLOW_CLOUD_MEDIA_UPLOAD?: string;
   RTI_DAILY_RATE_LIMIT?: string;
   RTI_API_KEY?: string;
   RTI_FIREBASE_PROJECT_ID?: string;
@@ -56,45 +50,6 @@ export interface TermsAcceptanceRecord {
   accepted_at_iso: string;
   user_agent: string | null;
   ip_hash: string | null;
-}
-
-export interface OAuthClientRecord {
-  client_id: string;
-  client_name: string;
-  redirect_uris: string[];
-  grant_types: string[];
-  response_types: string[];
-  token_endpoint_auth_method: string;
-  created_at: number;
-}
-
-export interface OAuthCodeRecord {
-  code_hash: string;
-  client_id: string;
-  uid: string;
-  tenant_id: string;
-  redirect_uri: string;
-  code_challenge: string;
-  code_challenge_method: string;
-  scope: string;
-  resource: string | null;
-  state: string | null;
-  expires_at: number;
-  used_at: number | null;
-  created_at: number;
-}
-
-export interface OAuthTokenRecord {
-  token_hash: string;
-  token_type: 'access' | 'refresh';
-  client_id: string;
-  uid: string;
-  tenant_id: string;
-  scope: string;
-  resource: string | null;
-  expires_at: number;
-  revoked_at: number | null;
-  created_at: number;
 }
 
 export interface RunnerAuthCodeRecord {
@@ -137,15 +92,6 @@ export interface RtiStore {
   incrementDailyQuota(key: string, limit: number): Promise<QuotaResult>;
   recordTermsAcceptance(rec: TermsAcceptanceRecord): Promise<TermsAcceptanceRecord>;
   getTermsAcceptance(uid: string, termsVersion: string): Promise<TermsAcceptanceRecord | null>;
-  createOAuthClient(client: OAuthClientRecord): Promise<OAuthClientRecord>;
-  getOAuthClient(clientId: string): Promise<OAuthClientRecord | null>;
-  createOAuthCode(code: OAuthCodeRecord): Promise<void>;
-  consumeOAuthCode(codeHash: string): Promise<OAuthCodeRecord | null>;
-  createOAuthToken(token: OAuthTokenRecord): Promise<void>;
-  getActiveOAuthToken(tokenHash: string, expectedType?: 'access' | 'refresh'): Promise<OAuthTokenRecord | null>;
-  consumeRefreshToken(tokenHash: string, clientId: string): Promise<OAuthTokenRecord | null>;
-  revokeOAuthToken(tokenHash: string): Promise<boolean>;
-  revokeAllOAuthTokensForUser(uid: string): Promise<number>;
   createRunnerAuthCode(code: RunnerAuthCodeRecord): Promise<void>;
   consumeRunnerAuthCode(codeHash: string): Promise<RunnerAuthCodeRecord | null>;
 }

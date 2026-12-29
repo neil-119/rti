@@ -13,15 +13,14 @@ RTI_ALLOW_TEST_AUTH = "false"
 # database_name = "rti-db"
 # database_id = "<YOUR_D1_DATABASE_ID>"
 
-# Bind a Cloudflare R2 bucket for generated MP4/WAV/PNG assets (`wrangler r2 bucket create rti-assets`):
-# [[r2_buckets]]
-# binding = "RTI_ASSETS"
-# bucket_name = "rti-assets"
-
-# Bind a Cloudflare KV namespace for @cloudflare/workers-oauth-provider (`wrangler kv namespace create rti-oauth-kv`):
-# [[kv_namespaces]]
-# binding = "OAUTH_KV"
-# id = "<YOUR_KV_NAMESPACE_ID>"
+# Bind the ephemeral WebRTC signaling Durable Object (WebSocket Hibernation):
+# [[durable_objects.bindings]]
+# name = "RUNNER_HUB"
+# class_name = "RunnerHubDO"
+#
+# [[migrations]]
+# tag = "v1-runner-hub"
+# new_sqlite_classes = ["RunnerHubDO"]
 
 # Custom domain route (uncomment and set your RTI domain on Cloudflare):
 # routes = [

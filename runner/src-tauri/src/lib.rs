@@ -6,6 +6,7 @@ pub mod gateway;
 pub mod hardware;
 pub mod inference;
 pub mod integrations;
+pub mod mcp_stdio;
 pub mod model;
 pub mod model_store;
 pub mod runner_setup;
@@ -17,6 +18,7 @@ pub mod webrtc;
 #[cfg(feature = "desktop")]
 pub mod commands;
 
+pub use mcp_stdio::run_mcp_stdio_cli;
 pub use runner_setup::{
     bootstrap_session, download_model_core, ensure_bootstrap_models_from_env,
     install_model_family_core, logout_internal, run_cli, run_download_model_cli,

@@ -18,6 +18,10 @@ fn main() {
         rti_runner::run_logout_cli();
         return;
     }
+    if args.get(1).is_some_and(|a| a == "mcp" || a == "--mcp") {
+        rti_runner::run_mcp_stdio_cli();
+        return;
+    }
     if let Some(pos) = args.iter().position(|a| a == "upload" || a == "--upload") {
         let mut file_path = String::new();
         let mut asset_id = String::new();

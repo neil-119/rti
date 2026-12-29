@@ -48,31 +48,22 @@ Fastest way to get started. Free and **community-funded** — responsible use ap
 2. Create an account on RTI.
 3. Sign in on both your **runner** and your **AI chat agent** (connecting the MCP server and installing [`skills/rti-mcp/SKILL.md`](skills/rti-mcp/SKILL.md) + [`skills/rti-director/SKILL.md`](skills/rti-director/SKILL.md)).
 
-##### Connecting Your AI Chat Agent (`https://mcp.rti.ai/mcp`)
+##### Connecting Your AI Chat Agent (`rti-runner mcp`)
 
-- **Clients with native Streamable HTTP + MCP OAuth 2.1** *(OpenAI Codex, Claude Code, Cursor, VS Code / Copilot)*: point directly at the remote endpoint:
-  ```json
-  {
-    "mcpServers": {
-      "rti": {
-        "url": "https://mcp.rti.ai/mcp"
-      }
+Every major desktop/IDE MCP client (**Google Antigravity**, **OpenAI Codex**, **Claude Code**, **Claude Desktop**, **Cursor**, **VS Code / Copilot**) runs RTI locally over stdio via the same Rust binary you install for your GPU — **no Node.js, no `mcp-remote`, no cloud MCP, and zero prompts/jobs/media touching Cloudflare**:
+
+```json
+{
+  "mcpServers": {
+    "rti": {
+      "command": "rti-runner",
+      "args": ["mcp"]
     }
   }
-  ```
-- **Clients without interactive MCP OAuth 2.1 yet** *(Google Antigravity, Claude Desktop config, or stdio-only clients)*: use the [`mcp-remote`](https://www.npmjs.com/package/mcp-remote) stdio bridge (requires Node.js; use `"npx.cmd"` on Windows or `"npx"` on macOS/Linux):
-  ```json
-  {
-    "mcpServers": {
-      "rti": {
-        "command": "npx",
-        "args": ["-y", "mcp-remote", "https://mcp.rti.ai/mcp"]
-      }
-    }
-  }
-  ```
-  > [!TIP]
-  > On first connection, `mcp-remote` opens your browser for a one-time OAuth 2.1 sign-in and caches your refresh token locally in `~/.mcp-auth`. If no auth popup appears after a restart or server migration, close any lingering `mcp-remote` processes holding the callback port (`11749`) and remove the stale files under `~/.mcp-auth` before refreshing the MCP server.
+}
+```
+
+Once connected, `rti-runner mcp` uses `https://mcp.rti.ai` **strictly** for Firebase login, online runner discovery, and a 1-time ephemeral WebRTC SDP/ICE handshake. All tool calls, prompts, jobs, takes, profiles, reference uploads, and rendered MP4/PNG/WAV downloads stream **directly peer-to-peer over WebRTC DataChannels** between your agent machine and your GPU runners.
 
 #### Option 2 — Advanced: Self-Host the Control Plane
 Best if you have an **air-gapped environment** or want full control over how RTI works. With this option, you host both the **runner** (`runner/`) and the **MCP server** (either on **Cloudflare Workers** in [`worker/`](worker/) or locally via **Docker / Node.js** in [`server/`](server/)).
