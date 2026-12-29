@@ -48,6 +48,32 @@ Fastest way to get started. Free and **community-funded** — responsible use ap
 2. Create an account on RTI.
 3. Sign in on both your **runner** and your **AI chat agent** (connecting the MCP server and installing [`skills/rti-mcp/SKILL.md`](skills/rti-mcp/SKILL.md) + [`skills/rti-director/SKILL.md`](skills/rti-director/SKILL.md)).
 
+##### Connecting Your AI Chat Agent (`https://mcp.rti.ai/mcp`)
+
+- **Clients with native Streamable HTTP + MCP OAuth 2.1** *(OpenAI Codex, Claude Code, Cursor, VS Code / Copilot)*: point directly at the remote endpoint:
+  ```json
+  {
+    "mcpServers": {
+      "rti": {
+        "url": "https://mcp.rti.ai/mcp"
+      }
+    }
+  }
+  ```
+- **Clients without interactive MCP OAuth 2.1 yet** *(Google Antigravity, Claude Desktop config, or stdio-only clients)*: use the [`mcp-remote`](https://www.npmjs.com/package/mcp-remote) stdio bridge (requires Node.js; use `"npx.cmd"` on Windows or `"npx"` on macOS/Linux):
+  ```json
+  {
+    "mcpServers": {
+      "rti": {
+        "command": "npx",
+        "args": ["-y", "mcp-remote", "https://mcp.rti.ai/mcp"]
+      }
+    }
+  }
+  ```
+  > [!TIP]
+  > On first connection, `mcp-remote` opens your browser for a one-time OAuth 2.1 sign-in and caches your refresh token locally in `~/.mcp-auth`. If no auth popup appears after a restart or server migration, close any lingering `mcp-remote` processes holding the callback port (`11749`) and remove the stale files under `~/.mcp-auth` before refreshing the MCP server.
+
 #### Option 2 — Advanced: Self-Host the Control Plane
 Best if you have an **air-gapped environment** or want full control over how RTI works. With this option, you host both the **runner** (`runner/`) and the **MCP server** (either on **Cloudflare Workers** in [`worker/`](worker/) or locally via **Docker / Node.js** in [`server/`](server/)).
 
