@@ -2,9 +2,7 @@ import { insufficientScope, OAuthProvider, type OAuthResourceContext } from '@cl
 import {
   clearFirebaseJwksCacheForTest,
   contentTypeForAsset,
-  JOB_QUEUE_TOOLS,
   parseByteRange,
-  registerCoreControlPlaneRoutes,
   safeDecodeSegment,
   setJwksForceRefreshCooldownForTest,
   sha256Base64Url,
@@ -12,10 +10,16 @@ import {
   timingSafeEqualStr,
   verifyFirebaseIdToken
 } from '@rti/core';
-import { validateAssetFilename } from '@rti/protocol';
+import { validateAssetFilename, validateSafetensorsPolicy } from '@rti/protocol';
 import { type Context, Hono } from 'hono';
 import { RunnerHubDO } from './hub.ts';
-import { getRequiredScopeForMcpMethod, handleMcpJsonRpc } from './mcp.ts';
+import {
+  createHubRpcBridge,
+  getRequiredScopeForMcpMethod,
+  getTakeFromRunners,
+  handleMcpJsonRpc,
+  listTakesFromRunners
+} from './mcp.ts';
 import {
   AUTH_HTML_SECURITY_HEADERS,
   decryptWithCode,
@@ -43,7 +47,7 @@ export function clearWorkerJwksCacheForTest(): void {
 }
 
 const DEFAULT_DAILY_RATE_LIMIT = 1000;
-const IDLE_POLL_RETRY_AFTER_MS = 15_000;
+const IDLE_POLL_RETRY_AFTER_MS = 60_000;
 const FALLBACK_STORE = new MemoryRtiStore();
 const ALLOWED_STATIC_HOSTS = new Set(['https://rti.ai', 'https://www.rti.ai', 'https://mcp.rti.ai']);
 const DEFAULT_PUBLIC_BASE_URL = 'https://mcp.rti.ai';
@@ -227,23 +231,13 @@ function utcDayKey(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-async function notifyRunnerHub(
-  env: Env,
-  tenantId: string,
-  runnerId: string | null,
-  takeId?: string
-): Promise<void> {
-  if (!env.RUNNER_HUB) return;
-  try {
-    const id = env.RUNNER_HUB.idFromName(tenantId);
-    const stub = env.RUNNER_HUB.get(id);
-    await stub.fetch('https://hub.internal/notify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ runner_id: runnerId, event: 'job_available', take_id: takeId || null })
-    });
-  } catch {
-    // Non-fatal: runner can still fall back to inbox polling
+function validateRunnerInventory(raw: unknown): void {
+  if (raw === undefined) return;
+  if (!Array.isArray(raw)) {
+    throw new Error('inventory must be an array');
+  }
+  for (const item of raw) {
+    validateSafetensorsPolicy(item);
   }
 }
 
@@ -489,6 +483,7 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
       storage: env.RTI_DB ? 'd1' : 'memory',
       assets: env.RTI_ALLOW_CLOUD_MEDIA_UPLOAD === 'true' && env.RTI_ASSETS ? 'r2' : 'lan-only',
       signaling: env.RUNNER_HUB ? 'ws-hibernation' : 'http-poll',
+      job_storage: 'runner-local-rpc',
       daily_rate_limit: resolveDailyLimit(env),
       auth: env.RTI_FIREBASE_PROJECT_ID ? 'firebase' : 'bearer',
       oauth_provider: env.OAUTH_KV ? 'cloudflare-kv' : 'd1-fallback',
@@ -1017,37 +1012,139 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
       }
     }
 
-    const rpcRes = await handleMcpJsonRpc(store, auth, baseUrl, body);
-    const isRpcFailure =
-      'error' in rpcRes || Boolean((rpcRes.result as { isError?: boolean } | undefined)?.isError);
-
-    if (body.method === 'tools/call' && !isRpcFailure) {
-      const params = (body.params as Record<string, unknown> | undefined) || {};
-      const toolName = String(params.name || '');
-      if (JOB_QUEUE_TOOLS.has(toolName)) {
-        const args = (params.arguments as Record<string, unknown> | undefined) || {};
-        const targetRunner = typeof args.runner_id === 'string' && args.runner_id.trim() ? args.runner_id.trim() : null;
-        await notifyRunnerHub(c.env, auth.tenantId, targetRunner);
-      }
-    }
+    const rpcRes = await handleMcpJsonRpc(store, createHubRpcBridge(c.env), auth, baseUrl, body);
 
     return jsonResponse(rpcRes, 200, rateHeaders);
   });
 
-  // Shared core REST routes (/runners*, /takes, /takes/:id, /profiles, /profiles/:id)
-  registerCoreControlPlaneRoutes(app, {
-    authenticate: requireTermsAuth,
-    getStore: (c) => c.get('store'),
-    requireRunnerExistsOnAck: false,
-    defaultRunnerName: 'gpu-runner'
+  // Runner-only REST routes (zero D1 job/take/profile storage)
+  app.get('/runners', async (c) => {
+    const auth = await requireTermsAuth(c);
+    if (auth instanceof Response) return auth;
+    const rpc = createHubRpcBridge(c.env);
+    const [runners, connectedIds] = await Promise.all([
+      c.get('store').listRunners(auth.tenantId),
+      rpc.listConnectedRunnerIds(auth.tenantId)
+    ]);
+    const connectedSet = new Set(connectedIds);
+    const annotated = runners.map((r) => ({ ...r, ws_connected: connectedSet.has(r.id) }));
+    return jsonResponse({ runners: annotated, count: annotated.length });
   });
 
-  // Worker-specific Runner Hub WebSocket & Inbox
+  app.post('/runners/register', async (c) => {
+    const auth = await requireTermsAuth(c);
+    if (auth instanceof Response) return auth;
+    const bodyRes = await readJsonBody(c.req.raw, 64 * 1024);
+    if (!bodyRes.ok) return bodyRes.response;
+    const body = bodyRes.data;
+    try {
+      validateRunnerInventory(body.inventory);
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+    const runnerId = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : undefined;
+    const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : runnerId || 'gpu-runner';
+    const capabilities =
+      body.capabilities && typeof body.capabilities === 'object' && !Array.isArray(body.capabilities)
+        ? (body.capabilities as Record<string, unknown>)
+        : {};
+    const inventory = Array.isArray(body.inventory) ? (body.inventory as Array<Record<string, unknown>>) : [];
+    try {
+      const runner = await c.get('store').registerRunner({
+        id: runnerId,
+        tenant_id: auth.tenantId,
+        uid: auth.uid,
+        name,
+        capabilities,
+        inventory,
+        auto_unload_models: Boolean(body.auto_unload_models)
+      });
+      return jsonResponse({ runner }, 201);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return jsonResponse({ error: msg }, msg.includes('another tenant') ? 403 : 400);
+    }
+  });
+
+  app.get('/runners/:id', async (c) => {
+    const auth = await requireTermsAuth(c);
+    if (auth instanceof Response) return auth;
+    const runnerId = safeDecodeSegment(c.req.param('id'));
+    if (!runnerId) return jsonResponse({ error: 'Invalid runner ID encoding' }, 400);
+    const runner = await c.get('store').getRunner(runnerId, auth.tenantId);
+    if (!runner) return jsonResponse({ error: 'Runner not found' }, 404);
+    const connectedIds = await createHubRpcBridge(c.env).listConnectedRunnerIds(auth.tenantId);
+    return jsonResponse({ runner: { ...runner, ws_connected: connectedIds.includes(runner.id) } });
+  });
+
+  app.patch('/runners/:id', async (c) => {
+    const auth = await requireTermsAuth(c);
+    if (auth instanceof Response) return auth;
+    const runnerId = safeDecodeSegment(c.req.param('id'));
+    if (!runnerId) return jsonResponse({ error: 'Invalid runner ID encoding' }, 400);
+    const bodyRes = await readJsonBody(c.req.raw, 64 * 1024);
+    if (!bodyRes.ok) return bodyRes.response;
+    const body = bodyRes.data;
+    try {
+      validateRunnerInventory(body.inventory);
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+    const updated = await c.get('store').updateRunner(runnerId, auth.tenantId, {
+      name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined,
+      status: typeof body.status === 'string' && body.status.trim() ? body.status.trim() : undefined,
+      capabilities:
+        body.capabilities && typeof body.capabilities === 'object' && !Array.isArray(body.capabilities)
+          ? (body.capabilities as Record<string, unknown>)
+          : undefined,
+      inventory: Array.isArray(body.inventory) ? (body.inventory as Array<Record<string, unknown>>) : undefined,
+      auto_unload_models: typeof body.auto_unload_models === 'boolean' ? body.auto_unload_models : undefined
+    });
+    if (!updated) return jsonResponse({ error: 'Runner not found' }, 404);
+    return jsonResponse({ runner: updated });
+  });
+
+  app.delete('/runners/:id', async (c) => {
+    const auth = await requireTermsAuth(c);
+    if (auth instanceof Response) return auth;
+    const runnerId = safeDecodeSegment(c.req.param('id'));
+    if (!runnerId) return jsonResponse({ error: 'Invalid runner ID encoding' }, 400);
+    const ok = await c.get('store').deleteRunner(runnerId, auth.tenantId);
+    return jsonResponse({ ok }, ok ? 200 : 404);
+  });
+
+  app.post('/runners/:id/heartbeat', async (c) => {
+    const auth = await requireTermsAuth(c);
+    if (auth instanceof Response) return auth;
+    const runnerId = safeDecodeSegment(c.req.param('id'));
+    if (!runnerId) return jsonResponse({ error: 'Invalid runner ID encoding' }, 400);
+    const bodyRes = await readJsonBody(c.req.raw, 64 * 1024);
+    if (!bodyRes.ok) return bodyRes.response;
+    const body = bodyRes.data;
+    try {
+      validateRunnerInventory(body.inventory);
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+    const runner = await c.get('store').heartbeatRunner(
+      runnerId,
+      auth.tenantId,
+      Array.isArray(body.inventory) ? (body.inventory as Array<Record<string, unknown>>) : undefined,
+      body.capabilities && typeof body.capabilities === 'object' && !Array.isArray(body.capabilities)
+        ? (body.capabilities as Record<string, unknown>)
+        : undefined,
+      typeof body.status === 'string' && body.status.trim() ? body.status.trim() : 'online'
+    );
+    if (!runner) return jsonResponse({ error: 'Runner not found' }, 404);
+    return jsonResponse({ runner });
+  });
+
+  // Worker-specific Runner Hub WebSocket & Stateless Take Relays
   app.get('/runners/:id/ws', async (c) => {
     const auth = await requireTermsAuth(c);
     if (auth instanceof Response) return auth;
     if (!c.env.RUNNER_HUB) {
-      return jsonResponse({ error: 'WebSocket hub not configured; fall back to /inbox polling' }, 503);
+      return jsonResponse({ error: 'WebSocket hub not configured' }, 503);
     }
     const runnerId = safeDecodeSegment(c.req.param('id'));
     if (!runnerId) return jsonResponse({ error: 'Invalid runner ID encoding' }, 400);
@@ -1059,74 +1156,53 @@ function createWorkerApp(): Hono<WorkerHonoEnv> {
     return stub.fetch(new Request(wsUrl.toString(), c.req.raw));
   });
 
+  // Backward-compatible empty inbox response (zero D1 reads/writes).
   app.get('/runners/:id/inbox', async (c) => {
     const auth = await requireTermsAuth(c);
     if (auth instanceof Response) return auth;
-    const runnerId = safeDecodeSegment(c.req.param('id'));
-    if (!runnerId) return jsonResponse({ error: 'Invalid runner ID encoding' }, 400);
-    const store = c.get('store');
-    const shouldClaim = c.req.query('claim') === 'true';
-    if (shouldClaim) {
-      const job = await store.pollJobForRunner(auth.tenantId, runnerId);
-      if (!job) {
-        return jsonResponse(
-          { jobs: [], messages: [], job: null, retry_after_ms: IDLE_POLL_RETRY_AFTER_MS },
-          200,
-          { 'Retry-After': String(Math.ceil(IDLE_POLL_RETRY_AFTER_MS / 1000)) }
-        );
-      }
-      return jsonResponse({ jobs: [job], messages: [], job, retry_after_ms: 0 });
-    }
-
-    const inbox = await store.fetchRunnerInbox(auth.tenantId, runnerId);
-    const firstJob = inbox.jobs[0] ?? null;
-    if (inbox.jobs.length === 0 && inbox.messages.length === 0) {
-      return jsonResponse(
-        { jobs: [], messages: [], job: null, retry_after_ms: IDLE_POLL_RETRY_AFTER_MS },
-        200,
-        { 'Retry-After': String(Math.ceil(IDLE_POLL_RETRY_AFTER_MS / 1000)) }
-      );
-    }
-    return jsonResponse({ ...inbox, job: firstJob, retry_after_ms: 0 });
+    return jsonResponse(
+      { jobs: [], messages: [], job: null, retry_after_ms: IDLE_POLL_RETRY_AFTER_MS },
+      200,
+      { 'Retry-After': String(Math.ceil(IDLE_POLL_RETRY_AFTER_MS / 1000)) }
+    );
   });
 
-  // Worker job progress/completion routes
-  app.post('/jobs/:id/progress', async (c) => {
+  app.get('/takes', async (c) => {
     const auth = await requireTermsAuth(c);
     if (auth instanceof Response) return auth;
-    const jobId = safeDecodeSegment(c.req.param('id'));
-    if (!jobId) return jsonResponse({ error: 'Invalid job ID encoding' }, 400);
-    const bodyRes = await readJsonBody(c.req.raw, 32 * 1024);
-    if (!bodyRes.ok) return bodyRes.response;
-    const body = bodyRes.data;
-    const ok = await c.get('store').updateJobProgress(
-      jobId,
-      auth.tenantId,
-      Number(body.progress || 0),
-      typeof body.stage === 'string' ? body.stage : undefined
-    );
-    return jsonResponse({ ok }, ok ? 200 : 404);
+    const limit = Number(c.req.query('limit') || 50);
+    const takes = await listTakesFromRunners(createHubRpcBridge(c.env), auth.tenantId, limit);
+    return jsonResponse({ takes, count: takes.length });
   });
 
-  app.post('/jobs/:id/complete', async (c) => {
+  app.get('/takes/:id', async (c) => {
     const auth = await requireTermsAuth(c);
     if (auth instanceof Response) return auth;
-    const jobId = safeDecodeSegment(c.req.param('id'));
-    if (!jobId) return jsonResponse({ error: 'Invalid job ID encoding' }, 400);
-    const bodyRes = await readJsonBody(c.req.raw, 32 * 1024);
-    if (!bodyRes.ok) return bodyRes.response;
-    const body = bodyRes.data;
-    const status = body.status === 'failed' ? 'failed' : 'completed';
-    const ok = await c.get('store').completeJob(
-      jobId,
-      auth.tenantId,
-      status,
-      typeof body.asset === 'string' ? body.asset : undefined,
-      typeof body.error_message === 'string' ? body.error_message : undefined,
-      typeof body.elapsed_seconds === 'number' ? body.elapsed_seconds : undefined
-    );
-    return jsonResponse({ ok }, ok ? 200 : 404);
+    const takeId = safeDecodeSegment(c.req.param('id'));
+    if (!takeId) return jsonResponse({ error: 'Invalid take ID encoding' }, 400);
+    const found = await getTakeFromRunners(createHubRpcBridge(c.env), auth.tenantId, takeId);
+    if (!found) return jsonResponse({ error: 'Take not found on any connected runner' }, 404);
+    const image = typeof found.take.image === 'string' && found.take.image ? found.take.image : null;
+    return jsonResponse({
+      take: found.take,
+      runner_id: found.runner_id,
+      asset_url: image ? `${c.get('baseUrl')}/assets/${encodeURIComponent(image)}` : null
+    });
   });
+
+  // Deprecated cloud job/take write endpoints (D1 storage removed)
+  const goneHandler = async (c: Context<WorkerHonoEnv>) => {
+    const auth = await requireTermsAuth(c);
+    if (auth instanceof Response) return auth;
+    return jsonResponse(
+      { error: 'Cloud job/take storage has been removed; runners are the sole source of truth via WebSocket RPC.' },
+      410
+    );
+  };
+  app.post('/runners/:id/ack', goneHandler);
+  app.post('/runners/:id/messages', goneHandler);
+  app.post('/jobs/:id/progress', goneHandler);
+  app.post('/jobs/:id/complete', goneHandler);
 
   // Authenticated R2 asset uploads (gated by RTI_ALLOW_CLOUD_MEDIA_UPLOAD)
   const handleAssetPut = async (c: Context<WorkerHonoEnv>) => {
@@ -1300,19 +1376,7 @@ async function handleOAuthMcpApi(
     return new Response(scopeRes.body, { status: scopeRes.status, headers: scopeHeaders });
   }
 
-  const rpcRes = await handleMcpJsonRpc(store, auth, baseUrl, body);
-  const isRpcFailure =
-    'error' in rpcRes || Boolean((rpcRes.result as { isError?: boolean } | undefined)?.isError);
-
-  if (body.method === 'tools/call' && !isRpcFailure) {
-    const params = (body.params as Record<string, unknown> | undefined) || {};
-    const toolName = String(params.name || '');
-    if (JOB_QUEUE_TOOLS.has(toolName)) {
-      const args = (params.arguments as Record<string, unknown> | undefined) || {};
-      const targetRunner = typeof args.runner_id === 'string' && args.runner_id.trim() ? args.runner_id.trim() : null;
-      await notifyRunnerHub(env, auth.tenantId, targetRunner);
-    }
-  }
+  const rpcRes = await handleMcpJsonRpc(store, createHubRpcBridge(env), auth, baseUrl, body);
 
   return jsonResponse(rpcRes, 200, rateHeaders);
 }

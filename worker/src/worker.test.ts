@@ -17,6 +17,126 @@ const testEnv: Env = {
   RTI_PUBLIC_BASE_URL: 'https://mcp.rti.example'
 };
 
+interface FakeRunnerState {
+  takes: Map<string, Record<string, unknown>>;
+  jobs: Map<string, Record<string, unknown>>;
+  profiles: Map<string, Record<string, unknown>>;
+}
+
+function createMockRunnerHub() {
+  const hubs = new Map<string, { hub: RunnerHubDO; sockets: Array<{ ws: WebSocket; tag: string; state: FakeRunnerState }> }>();
+
+  const getOrCreate = (tenantId: string) => {
+    let entry = hubs.get(tenantId);
+    if (!entry) {
+      const sockets: Array<{ ws: WebSocket; tag: string; state: FakeRunnerState }> = [];
+      const hub = new RunnerHubDO({
+        acceptWebSocket() {},
+        getWebSockets(tag?: string) {
+          return sockets.filter((s) => !tag || s.tag === tag).map((s) => s.ws);
+        },
+        getTags(ws: WebSocket) {
+          const hit = sockets.find((s) => s.ws === ws);
+          return hit ? [hit.tag] : [];
+        }
+      } as unknown as DurableObjectState);
+      entry = { hub, sockets };
+      hubs.set(tenantId, entry);
+    }
+    return entry;
+  };
+
+  const connectRunner = (tenantId: string, runnerId: string): FakeRunnerState => {
+    const entry = getOrCreate(tenantId);
+    const state: FakeRunnerState = { takes: new Map(), jobs: new Map(), profiles: new Map() };
+    const ws = {
+      send(raw: string) {
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (msg.type !== 'rpc_request' || typeof msg.req_id !== 'string') return;
+        const reqId = msg.req_id;
+        const method = String(msg.method || '');
+        const params = (msg.params as Record<string, unknown>) || {};
+        const reply = (ok: boolean, result?: unknown, error?: string) => {
+          queueMicrotask(() => {
+            entry.hub.webSocketMessage(
+              ws,
+              JSON.stringify({ type: 'rpc_response', req_id: reqId, ok, result, error })
+            );
+          });
+        };
+        if (method === 'enqueue_job') {
+          const take = params.take as Record<string, unknown>;
+          const job = params.job as Record<string, unknown>;
+          state.takes.set(String(take.id), { ...take });
+          state.jobs.set(String(job.id), { ...job });
+          reply(true, { take, job });
+        } else if (method === 'get_take') {
+          const id = String(params.id || '');
+          const take = state.takes.get(id) || null;
+          reply(true, { take });
+        } else if (method === 'list_takes') {
+          const limit = Number(params.limit || 50);
+          const takes = [...state.takes.values()]
+            .sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0))
+            .slice(0, limit);
+          reply(true, { takes });
+        } else if (method === 'cancel_job') {
+          const id = String(params.id || '');
+          let cancelled = false;
+          const t = state.takes.get(id);
+          if (t) {
+            t.status = 'cancelled';
+            cancelled = true;
+          }
+          for (const j of state.jobs.values()) {
+            if (j.id === id || j.take_id === id) {
+              j.status = 'cancelled';
+              cancelled = true;
+            }
+          }
+          reply(true, { cancelled });
+        } else if (method === 'upsert_profile') {
+          const profile = params.profile as Record<string, unknown>;
+          state.profiles.set(String(profile.id), { ...profile });
+          reply(true, { profile });
+        } else if (method === 'get_profile') {
+          const id = String(params.id || '');
+          reply(true, { profile: state.profiles.get(id) || null });
+        } else if (method === 'list_profiles') {
+          reply(true, { profiles: [...state.profiles.values()] });
+        } else {
+          reply(false, undefined, `Unknown RPC method: ${method}`);
+        }
+      },
+      close() {}
+    } as unknown as WebSocket;
+    entry.sockets.push({ ws, tag: runnerId, state });
+    return state;
+  };
+
+  const namespace = {
+    idFromName(name: string) {
+      return name as unknown as DurableObjectId;
+    },
+    get(id: DurableObjectId) {
+      const entry = getOrCreate(String(id));
+      return {
+        fetch(input: RequestInfo | URL, init?: RequestInit) {
+          const req = input instanceof Request ? input : new Request(String(input), init);
+          return entry.hub.fetch(req);
+        }
+      } as unknown as DurableObjectStub;
+    }
+  } as unknown as DurableObjectNamespace;
+
+  return { namespace, connectRunner, getOrCreate };
+}
+
 async function callMcp(store: MemoryRtiStore, method: string, params: Record<string, unknown> = {}) {
   const req = new Request('https://mcp.rti.example/mcp', {
     method: 'POST',
@@ -56,8 +176,21 @@ test('MCP initialize, tools/list, and catalog enforce safetensors-only', async (
   assert.ok(String(blocked.result.content[0].text).includes('strictly prohibited'));
 });
 
-test('end-to-end runner registration, MCP queue, poll, and completion', async () => {
+test('end-to-end runner registration and zero-D1 WebSocket RPC relay (enqueue, status, list, cancel, profiles)', async () => {
   const store = new MemoryRtiStore();
+  const hubMock = createMockRunnerHub();
+  const rpcEnv: Env = { ...testEnv, RUNNER_HUB: hubMock.namespace };
+
+  const callRpcMcp = async (method: string, params: Record<string, unknown> = {}) => {
+    const req = new Request('https://mcp.rti.example/mcp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-token' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+    });
+    const res = await handleRequest(req, rpcEnv, store);
+    assert.equal(res.status, 200);
+    return (await res.json()) as Record<string, any>;
+  };
 
   const regRes = await handleRequest(
     new Request('https://mcp.rti.example/runners/register', {
@@ -65,46 +198,98 @@ test('end-to-end runner registration, MCP queue, poll, and completion', async ()
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-token' },
       body: JSON.stringify({ id: 'spark-head', name: 'spark-head', inventory: [{ model_id: 'sensenova-u1.6-8b-mot' }] })
     }),
-    testEnv,
+    rpcEnv,
     store
   );
   assert.equal(regRes.status, 201);
 
-  const gen = await callMcp(store, 'tools/call', {
+  // Offline runner -> rti_generate_image fails cleanly, rti_list_takes returns empty []
+  const offlineGen = await callRpcMcp('tools/call', {
+    name: 'rti_generate_image',
+    arguments: { prompt: 'astronaut', fast_lora: '8step', runner_id: 'spark-head' }
+  });
+  assert.equal(offlineGen.result.isError, true);
+  assert.ok(String(offlineGen.result.content[0].text).toLowerCase().includes('offline'));
+
+  const offlineList = await callRpcMcp('tools/call', { name: 'rti_list_takes', arguments: {} });
+  assert.equal(JSON.parse(offlineList.result.content[0].text).count, 0);
+
+  // Connect fake runner over RunnerHubDO WebSocket
+  const runnerState = hubMock.connectRunner('default-tenant', 'spark-head');
+
+  const runnersList = await callRpcMcp('tools/call', { name: 'rti_list_runners', arguments: {} });
+  const runnersData = JSON.parse(runnersList.result.content[0].text);
+  assert.equal(runnersData.runners[0].ws_connected, true);
+
+  const gen = await callRpcMcp('tools/call', {
     name: 'rti_generate_image',
     arguments: { prompt: 'astronaut facing a black hole', fast_lora: '8step', runner_id: 'spark-head' }
   });
   const genData = JSON.parse(gen.result.content[0].text);
+  assert.equal(genData.mode, 'runner_rpc');
+  assert.equal(genData.runner_id, 'spark-head');
   assert.equal(genData.take.status, 'queued');
 
-  const pollRes = await handleRequest(
-    new Request('https://mcp.rti.example/runners/spark-head/inbox', {
-      headers: { Authorization: 'Bearer test-token' }
-    }),
-    testEnv,
-    store
-  );
-  const pollJson = (await pollRes.json()) as { job: { id: string; take_id: string } };
-  assert.equal(pollJson.job.take_id, genData.take.id);
+  // Runner updates its own local state directly (zero D1 writes!)
+  const localTake = runnerState.takes.get(genData.take.id)!;
+  localTake.status = 'completed';
+  localTake.image = 'sensenova_test.png';
 
-  const compRes = await handleRequest(
-    new Request(`https://mcp.rti.example/jobs/${pollJson.job.id}/complete`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-token' },
-      body: JSON.stringify({ status: 'completed', asset: 'sensenova_test.png', elapsed_seconds: 9.2 })
-    }),
-    testEnv,
-    store
-  );
-  assert.equal(compRes.status, 200);
-
-  const status = await callMcp(store, 'tools/call', {
+  const status = await callRpcMcp('tools/call', {
     name: 'rti_get_job_status',
     arguments: { id: genData.take.id }
   });
   const stData = JSON.parse(status.result.content[0].text);
   assert.equal(stData.take.status, 'completed');
+  assert.equal(stData.runner_id, 'spark-head');
   assert.equal(stData.asset_url, 'https://mcp.rti.example/assets/sensenova_test.png');
+
+  // GET /takes and GET /takes/:id relay live from the runner
+  const restTakes = (await (
+    await handleRequest(
+      new Request('https://mcp.rti.example/takes', { headers: { Authorization: 'Bearer test-token' } }),
+      rpcEnv,
+      store
+    )
+  ).json()) as { count: number };
+  assert.equal(restTakes.count, 1);
+
+  const restTake = await handleRequest(
+    new Request(`https://mcp.rti.example/takes/${genData.take.id}`, {
+      headers: { Authorization: 'Bearer test-token' }
+    }),
+    rpcEnv,
+    store
+  );
+  assert.equal(restTake.status, 200);
+
+  // Profiles live solely on the runner via RPC
+  const profUp = await callRpcMcp('tools/call', {
+    name: 'rti_upsert_profile',
+    arguments: { id: 'hero-1', name: 'Hero Bible', runner_id: 'spark-head' }
+  });
+  assert.equal(JSON.parse(profUp.result.content[0].text).profile.id, 'hero-1');
+
+  const profList = await callRpcMcp('tools/call', { name: 'rti_list_profiles', arguments: {} });
+  assert.equal(JSON.parse(profList.result.content[0].text).count, 1);
+
+  const cancelled = await callRpcMcp('tools/call', {
+    name: 'rti_cancel_job',
+    arguments: { id: genData.take.id }
+  });
+  assert.equal(JSON.parse(cancelled.result.content[0].text).cancelled, true);
+
+  // Legacy cloud job write endpoints return 410 Gone
+  const goneRes = await handleRequest(
+    new Request(`https://mcp.rti.example/jobs/${genData.job.id}/progress`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-token' },
+      body: JSON.stringify({ progress: 50 })
+    }),
+    rpcEnv,
+    store
+  );
+  assert.equal(goneRes.status, 410);
 });
 
 test('GET /api/auth-config returns Firebase config when env vars are set', async () => {
@@ -146,7 +331,7 @@ test('cost-hardening: enforces per-user daily rate limit, disables public R2 upl
   );
   assert.equal(putRes.status, 403);
 
-  // 2. Idle runner inbox returns retry_after_ms: 15000 + Retry-After: 15
+  // 2. Idle runner inbox returns empty backward-compat response (retry_after_ms: 60000 + Retry-After: 60)
   const idleRes = await handleRequest(
     new Request('https://mcp.rti.example/runners/r-idle/inbox', {
       headers: { Authorization: 'Bearer test-token' }
@@ -155,10 +340,10 @@ test('cost-hardening: enforces per-user daily rate limit, disables public R2 upl
     store
   );
   assert.equal(idleRes.status, 200);
-  assert.equal(idleRes.headers.get('Retry-After'), '15');
+  assert.equal(idleRes.headers.get('Retry-After'), '60');
   const idleJson = (await idleRes.json()) as { job: unknown; retry_after_ms: number };
   assert.equal(idleJson.job, null);
-  assert.equal(idleJson.retry_after_ms, 15000);
+  assert.equal(idleJson.retry_after_ms, 60000);
 
   // 3. Per-user daily rate limit enforced on POST /mcp (limit = 2)
   const makeMcp = () =>
@@ -468,7 +653,7 @@ test('R2 assets require auth, prefix by tenant, and support HEAD & RFC 7233 Rang
   assert.equal(badRange.headers.get('Content-Range'), 'bytes */16');
 });
 
-test('runner REST parity, safetensors allowlist, D1 CAS retry, and RunnerHubDO websocket lifecycle', async () => {
+test('runner REST parity, safetensors allowlist, 410 deprecated write routes, and RunnerHubDO websocket lifecycle', async () => {
   const store = new MemoryRtiStore();
 
   // Reject unsafe inventory on /runners/register & PATCH
@@ -512,23 +697,8 @@ test('runner REST parity, safetensors allowlist, D1 CAS retry, and RunnerHubDO w
   );
   assert.equal(crossReg.status, 403);
 
-  // Enqueue job via MCP, read non-destructive /inbox, ack via /ack, report via /messages (idempotent)
-  await handleRequest(
-    new Request('https://mcp.rti.example/mcp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer a', 'x-rti-tenant-id': 't1' },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: { name: 'rti_generate_music', arguments: { prompt: 'Dramatic cello theme', runner_id: 'r1' } }
-      })
-    }),
-    testEnv,
-    store
-  );
-
-  const inbox1 = (await (
+  // Backward-compatible /inbox returns empty, deprecated write routes return 410 Gone
+  const inboxRes = (await (
     await handleRequest(
       new Request('https://mcp.rti.example/runners/r1/inbox', {
         headers: { Authorization: 'Bearer a', 'x-rti-tenant-id': 't1' }
@@ -536,96 +706,36 @@ test('runner REST parity, safetensors allowlist, D1 CAS retry, and RunnerHubDO w
       testEnv,
       store
     )
-  ).json()) as { jobs: Array<{ id: string; take_id: string }> };
-  assert.equal(inbox1.jobs.length, 1);
+  ).json()) as { jobs: unknown[]; messages: unknown[] };
+  assert.equal(inboxRes.jobs.length, 0);
+  assert.equal(inboxRes.messages.length, 0);
 
-  const ackRes = (await (
-    await handleRequest(
-      new Request('https://mcp.rti.example/runners/r1/ack', {
+  for (const deprecatedPath of ['/runners/r1/ack', '/runners/r1/messages', '/jobs/j1/progress', '/jobs/j1/complete']) {
+    const res = await handleRequest(
+      new Request(`https://mcp.rti.example${deprecatedPath}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer a', 'x-rti-tenant-id': 't1' },
-        body: JSON.stringify({ job_ids: [inbox1.jobs[0].id], message_ids: [] })
-      }),
-      testEnv,
-      store
-    )
-  ).json()) as { jobs_acked: number };
-  assert.equal(ackRes.jobs_acked, 1);
-
-  const msgReq = () =>
-    handleRequest(
-      new Request('https://mcp.rti.example/runners/r1/messages', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer a', 'x-rti-tenant-id': 't1' },
-        body: JSON.stringify({
-          client_message_id: 'dedup-1',
-          kind: 'job_complete',
-          payload: { job_id: inbox1.jobs[0].id, asset_id: 'score.wav' }
-        })
+        body: JSON.stringify({})
       }),
       testEnv,
       store
     );
-  const m1 = (await (await msgReq()).json()) as { created: boolean };
-  const m2 = (await (await msgReq()).json()) as { created: boolean };
-  assert.equal(m1.created, true);
-  assert.equal(m2.created, false);
+    assert.equal(res.status, 410, `expected 410 for ${deprecatedPath}`);
+  }
 
-  // D1RtiStore mock verifying CAS retry on pollJobForRunner
-  let updateAttempt = 0;
-  let takeUpdated = false;
-  const mockD1 = {
-    prepare(sql: string) {
-      return {
-        _args: [] as unknown[],
-        bind(...args: unknown[]) {
-          this._args = args;
-          return this;
-        },
-        async first<T>() {
-          if (sql.includes('FROM jobs')) {
-            return {
-              id: updateAttempt === 0 ? 'job-stale' : 'job-fresh',
-              tenant_id: 't1',
-              runner_id: null,
-              take_id: 'take-fresh',
-              job_type: 'generate_take',
-              status: 'queued',
-              priority: 0,
-              payload_json: '{}',
-              created_at: 1,
-              updated_at: 1
-            } as T;
-          }
-          return null;
-        },
-        async run() {
-          if (sql.startsWith("UPDATE jobs SET status = 'running'")) {
-            updateAttempt += 1;
-            return { meta: { changes: updateAttempt === 1 ? 0 : 1 } };
-          }
-          if (sql.startsWith("UPDATE takes SET status = 'generating'")) {
-            takeUpdated = true;
-          }
-          return { meta: { changes: 1 } };
-        },
-        async all() {
-          return { results: [] };
-        }
-      };
-    },
-    async batch() {
-      return [];
-    }
-  } as unknown as D1Database;
+  // DELETE /runners/:id removes runner cleanly for owning tenant
+  const delRes = await handleRequest(
+    new Request('https://mcp.rti.example/runners/r1', {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer a', 'x-rti-tenant-id': 't1' }
+    }),
+    testEnv,
+    store
+  );
+  assert.equal(delRes.status, 200);
+  assert.equal(await store.getRunner('r1', 't1'), null);
 
-  const d1Store = new D1RtiStore(mockD1);
-  const claimed = await d1Store.pollJobForRunner('t1', 'r1');
-  assert.equal(updateAttempt, 2);
-  assert.equal(claimed?.id, 'job-fresh');
-  assert.equal(takeUpdated, true);
-
-  // RunnerHubDO webSocketMessage/webSocketError smoke check
+  // RunnerHubDO webSocketMessage/connected/rpc/webSocketError smoke check
   let sentMsg = '';
   let closedCode = 0;
   const fakeWs = {
@@ -640,20 +750,32 @@ test('runner REST parity, safetensors allowlist, D1 CAS retry, and RunnerHubDO w
     acceptWebSocket() {},
     getWebSockets() {
       return [fakeWs];
+    },
+    getTags() {
+      return ['r1'];
     }
   } as unknown as DurableObjectState);
   hub.webSocketMessage(fakeWs, 'ping');
   assert.equal(sentMsg, 'pong');
-  const notifyRes = await hub.fetch(
-    new Request('https://hub.internal/notify', {
+
+  const connRes = (await (await hub.fetch(new Request('https://hub.internal/connected'))).json()) as {
+    connected_runner_ids: string[];
+  };
+  assert.deepEqual(connRes.connected_runner_ids, ['r1']);
+
+  // Pending RPC rejects immediately on webSocketError
+  const rpcPromise = hub.fetch(
+    new Request('https://hub.internal/rpc', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ event: 'job_available', take_id: 't-1' })
+      body: JSON.stringify({ runner_id: 'r1', method: 'list_takes', params: {}, timeout_ms: 2000 })
     })
   );
-  assert.equal(notifyRes.status, 200);
+  await new Promise((r) => setTimeout(r, 15));
   hub.webSocketError(fakeWs, new Error('reset'));
   assert.equal(closedCode, 1011);
+  const rpcRes = await rpcPromise;
+  assert.equal(rpcRes.status, 502);
 });
 
 async function setupFirebaseMock(projectId: string, uid: string, email: string) {

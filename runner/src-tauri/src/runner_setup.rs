@@ -930,17 +930,34 @@ pub fn run_cli() {
 
         let job_wakeup = Arc::new(tokio::sync::Notify::new());
         let ws_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let enclave_dir = crate::enclave::get_enclave_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("rti_assets"));
+        let local_store = Arc::new(crate::control::LocalRunnerStore::new(
+            enclave_dir.join("runner_state.json"),
+        ));
+        let plane = Arc::new(HttpControlPlane::new(
+            config,
+            provider.clone() as Arc<dyn TokenProvider>,
+            tenant_id.clone(),
+            runner_id.clone(),
+            state.auto_unload_models.clone(),
+        ));
+        let local_plane = Arc::new(crate::control::LocalControlPlane::new(
+            local_store.clone(),
+            Some(plane.clone()),
+        ));
+        let gpu_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
 
         let sig_backend = config.backend_url.clone();
         let sig_provider = provider.clone() as Arc<dyn TokenProvider>;
-        let sig_tenant = tenant_id.clone();
-        let sig_runner = runner_id.clone();
-        let sig_owner = owner_uid.clone();
+        let sig_tenant = tenant_id;
+        let sig_runner = runner_id;
+        let sig_owner = owner_uid;
         let sig_cancel = control_token.clone();
         let sig_wakeup = job_wakeup.clone();
         let sig_ws_connected = ws_connected.clone();
         tokio::spawn(async move {
-            let _ = webrtc::start_signaling_loop_with_wakeup(
+            let _ = webrtc::start_signaling_loop_with_rpc(
                 None,
                 sig_backend,
                 sig_provider,
@@ -950,17 +967,12 @@ pub fn run_cli() {
                 sig_cancel,
                 Some(sig_wakeup),
                 Some(sig_ws_connected),
+                local_store,
+                local_plane,
+                gpu_semaphore,
             )
             .await;
         });
-
-        let plane = Arc::new(HttpControlPlane::new(
-            config,
-            provider.clone() as Arc<dyn TokenProvider>,
-            tenant_id,
-            runner_id,
-            state.auto_unload_models.clone(),
-        ));
 
         if let Err(e) = poll_until_cancelled_with_wakeup(
             plane,
@@ -1485,6 +1497,17 @@ pub(crate) async fn start_control_loop_with_handle(
             state.auto_unload_models.clone(),
         ));
 
+        let enclave_dir = crate::enclave::get_enclave_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("rti_assets"));
+        let local_store = Arc::new(crate::control::LocalRunnerStore::new(
+            enclave_dir.join("runner_state.json"),
+        ));
+        let local_plane = Arc::new(crate::control::LocalControlPlane::new(
+            local_store.clone(),
+            Some(plane.clone()),
+        ));
+        let gpu_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+
         let job_wakeup = Arc::new(tokio::sync::Notify::new());
         let ws_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -1567,7 +1590,7 @@ pub(crate) async fn start_control_loop_with_handle(
                     }
                 }
             }
-            let _ = webrtc::start_signaling_loop_with_wakeup(
+            let _ = webrtc::start_signaling_loop_with_rpc(
                 Some(app_sig.clone()),
                 config_sig.backend_url.clone(),
                 provider_sig.clone() as Arc<dyn TokenProvider>,
@@ -1577,6 +1600,9 @@ pub(crate) async fn start_control_loop_with_handle(
                 cancel_sig.clone(),
                 Some(job_wakeup),
                 Some(ws_connected),
+                local_store,
+                local_plane,
+                gpu_semaphore,
             )
             .await;
             if cancel_sig.cancelled() {

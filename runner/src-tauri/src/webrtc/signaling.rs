@@ -132,6 +132,44 @@ pub async fn start_signaling_loop_with_wakeup(
     job_wakeup: Option<Arc<Notify>>,
     ws_connected: Option<Arc<AtomicBool>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let local_store = Arc::new(crate::control::LocalRunnerStore::in_memory());
+    let local_plane = Arc::new(crate::control::LocalControlPlane::new(
+        local_store.clone(),
+        None,
+    ));
+    let gpu_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    start_signaling_loop_with_rpc(
+        app,
+        backend_url,
+        token_provider,
+        tenant_id,
+        runner_id,
+        owner_uid,
+        cancel,
+        job_wakeup,
+        ws_connected,
+        local_store,
+        local_plane,
+        gpu_semaphore,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_signaling_loop_with_rpc(
+    app: Option<crate::LogAppHandle>,
+    backend_url: url::Url,
+    token_provider: Arc<dyn crate::auth::TokenProvider>,
+    tenant_id: String,
+    runner_id: String,
+    owner_uid: String,
+    cancel: crate::control::CancellationToken,
+    job_wakeup: Option<Arc<Notify>>,
+    ws_connected: Option<Arc<AtomicBool>>,
+    local_store: Arc<crate::control::LocalRunnerStore>,
+    local_plane: Arc<crate::control::LocalControlPlane>,
+    gpu_semaphore: Arc<tokio::sync::Semaphore>,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::HashMap;
     use bytes::Bytes;
     use futures_util::{SinkExt, StreamExt};
@@ -558,6 +596,59 @@ pub async fn start_signaling_loop_with_wakeup(
 
                             if let Ok(value) = serde_json::from_str::<serde_json::Value>(text_str) {
                                 match value.get("type").and_then(|t| t.as_str()) {
+                                    Some("rpc_request") => {
+                                        let req_id = value
+                                            .get("req_id")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let method = value
+                                            .get("method")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let params = value
+                                            .get("params")
+                                            .cloned()
+                                            .unwrap_or_else(|| serde_json::json!({}));
+                                        if req_id.is_empty() || method.is_empty() {
+                                            continue;
+                                        }
+                                        let tx_rpc = tx.clone();
+                                        let store_rpc = local_store.clone();
+                                        let plane_rpc = local_plane.clone();
+                                        let sem_rpc = gpu_semaphore.clone();
+                                        let app_rpc = app.clone();
+                                        let cancel_rpc = cancel.clone();
+                                        tokio::spawn(async move {
+                                            let resp = handle_rpc_request(
+                                                &method,
+                                                &params,
+                                                store_rpc,
+                                                plane_rpc,
+                                                sem_rpc,
+                                                app_rpc,
+                                                cancel_rpc,
+                                            )
+                                            .await;
+                                            let msg = match resp {
+                                                Ok(result) => serde_json::json!({
+                                                    "type": "rpc_response",
+                                                    "req_id": req_id,
+                                                    "ok": true,
+                                                    "result": result,
+                                                }),
+                                                Err(err) => serde_json::json!({
+                                                    "type": "rpc_response",
+                                                    "req_id": req_id,
+                                                    "ok": false,
+                                                    "error": err,
+                                                }),
+                                            };
+                                            let _ = tx_rpc.send(Message::Text(msg.to_string().into())).await;
+                                        });
+                                        continue;
+                                    }
                                     Some("job_available") => {
                                         let take_id = value
                                             .get("take_id")
@@ -1092,5 +1183,255 @@ mod tests {
         assert!(!ws_connected.load(Ordering::Acquire));
 
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn test_hub_ws_handles_rpc_requests_locally() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+            let rpc_call = |id: &str, method: &str, params: serde_json::Value| {
+                serde_json::json!({
+                    "type": "rpc_request",
+                    "req_id": id,
+                    "method": method,
+                    "params": params,
+                })
+                .to_string()
+            };
+
+            async fn read_rpc(
+                ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            ) -> serde_json::Value {
+                use futures_util::StreamExt;
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(txt.as_str()) {
+                        if v.get("type").and_then(|t| t.as_str()) == Some("rpc_response") {
+                            return v;
+                        }
+                    }
+                }
+                panic!("stream ended before rpc_response");
+            }
+
+            ws.send(Message::Text(
+                rpc_call(
+                    "r1",
+                    "enqueue_job",
+                    serde_json::json!({
+                        "take": {"id": "take-rpc-1", "prompt": "local only", "model_id": "m.safetensors"},
+                        "job": {"id": "job-rpc-1", "take_id": "take-rpc-1", "job_type": "noop_test", "payload": {}}
+                    }),
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let r1 = read_rpc(&mut ws).await;
+            assert_eq!(r1["req_id"], "r1");
+            assert_eq!(r1["ok"], true);
+            assert_eq!(r1["result"]["take"]["id"], "take-rpc-1");
+
+            ws.send(Message::Text(
+                rpc_call("r2", "get_take", serde_json::json!({"id": "take-rpc-1"})).into(),
+            ))
+            .await
+            .unwrap();
+            let r2 = read_rpc(&mut ws).await;
+            assert_eq!(r2["ok"], true);
+            assert_eq!(r2["result"]["take"]["prompt"], "local only");
+
+            ws.send(Message::Text(
+                rpc_call("r3", "list_takes", serde_json::json!({"limit": 10})).into(),
+            ))
+            .await
+            .unwrap();
+            let r3 = read_rpc(&mut ws).await;
+            assert_eq!(r3["result"]["takes"].as_array().unwrap().len(), 1);
+
+            ws.send(Message::Text(
+                rpc_call(
+                    "r4",
+                    "upsert_profile",
+                    serde_json::json!({"profile": {"id": "p-1", "name": "Hero"}}),
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let r4 = read_rpc(&mut ws).await;
+            assert_eq!(r4["result"]["profile"]["id"], "p-1");
+
+            ws.send(Message::Text(
+                rpc_call("r5", "list_profiles", serde_json::json!({})).into(),
+            ))
+            .await
+            .unwrap();
+            let r5 = read_rpc(&mut ws).await;
+            assert_eq!(r5["result"]["profiles"].as_array().unwrap().len(), 1);
+
+            ws.send(Message::Text(
+                rpc_call("r6", "cancel_job", serde_json::json!({"id": "take-rpc-1"})).into(),
+            ))
+            .await
+            .unwrap();
+            let r6 = read_rpc(&mut ws).await;
+            assert_eq!(r6["result"]["cancelled"], true);
+        });
+
+        let backend_url = url::Url::parse(&format!("http://{}", addr)).unwrap();
+        let token_provider: Arc<dyn crate::auth::TokenProvider> =
+            Arc::new(StaticTokenProvider("tok-rpc".to_string()));
+        let cancel = crate::control::CancellationToken::default();
+        let store = Arc::new(crate::control::LocalRunnerStore::in_memory());
+        let plane = Arc::new(crate::control::LocalControlPlane::new(store.clone(), None));
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+
+        let cancel_loop = cancel.clone();
+        let loop_handle = tokio::spawn(async move {
+            let _ = start_signaling_loop_with_rpc(
+                None,
+                backend_url,
+                token_provider,
+                "tenant-rpc".to_string(),
+                "r-rpc".to_string(),
+                "owner-rpc".to_string(),
+                cancel_loop,
+                None,
+                None,
+                store,
+                plane,
+                sem,
+            )
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("rpc server test should complete")
+            .unwrap();
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), loop_handle).await;
+    }
+}
+
+async fn handle_rpc_request(
+    method: &str,
+    params: &serde_json::Value,
+    store: Arc<crate::control::LocalRunnerStore>,
+    plane: Arc<crate::control::LocalControlPlane>,
+    gpu_semaphore: Arc<tokio::sync::Semaphore>,
+    app: Option<crate::LogAppHandle>,
+    global_cancel: crate::control::CancellationToken,
+) -> Result<serde_json::Value, String> {
+    match method {
+        "enqueue_job" => {
+            let take = params
+                .get("take")
+                .cloned()
+                .ok_or_else(|| "Missing 'take' in enqueue_job".to_string())?;
+            let job_val = params
+                .get("job")
+                .cloned()
+                .ok_or_else(|| "Missing 'job' in enqueue_job".to_string())?;
+            if serde_json::to_vec(&job_val)
+                .map_err(|_| "Job payload cannot serialize".to_string())?
+                .len()
+                > 256 * 1024
+            {
+                return Err("Job payload exceeds 256 KiB".to_string());
+            }
+            let (stored_take, stored_job, job_cancel) = store.enqueue_job(take, job_val).await;
+            let parsed_job: crate::model::Job = serde_json::from_value(stored_job.clone())
+                .map_err(|e| format!("Invalid job shape: {e}"))?;
+            let sem = gpu_semaphore.clone();
+            let plane_exec = plane.clone();
+            let app_exec = app.clone();
+            tokio::spawn(async move {
+                let _permit = tokio::select! {
+                    p = sem.acquire() => match p {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    },
+                    _ = job_cancel.wait_for_cancellation() => return,
+                    _ = global_cancel.wait_for_cancellation() => return,
+                };
+                if job_cancel.cancelled() || global_cancel.cancelled() {
+                    return;
+                }
+                if let Err(err) = crate::control::executor::process_job(plane_exec.as_ref(), &parsed_job).await {
+                    crate::append_log(
+                        app_exec.as_ref(),
+                        &format!("[RPC] Job {} failed: {:?}", parsed_job.id, err),
+                    );
+                }
+            });
+            Ok(serde_json::json!({
+                "take": stored_take,
+                "job": stored_job,
+            }))
+        }
+        "get_take" => {
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if id.is_empty() {
+                return Err("Missing 'id' in get_take".to_string());
+            }
+            let take = store.get_take(id).await;
+            Ok(serde_json::json!({ "take": take }))
+        }
+        "list_takes" => {
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50) as usize;
+            let takes = store.list_takes(limit).await;
+            Ok(serde_json::json!({ "takes": takes }))
+        }
+        "cancel_job" => {
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if id.is_empty() {
+                return Err("Missing 'id' in cancel_job".to_string());
+            }
+            let cancelled = store.cancel_job(id).await;
+            Ok(serde_json::json!({ "cancelled": cancelled }))
+        }
+        "upsert_profile" => {
+            let profile = params
+                .get("profile")
+                .cloned()
+                .ok_or_else(|| "Missing 'profile' in upsert_profile".to_string())?;
+            let saved = store.upsert_profile(profile).await;
+            Ok(serde_json::json!({ "profile": saved }))
+        }
+        "get_profile" => {
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if id.is_empty() {
+                return Err("Missing 'id' in get_profile".to_string());
+            }
+            let profile = store.get_profile(id).await;
+            Ok(serde_json::json!({ "profile": profile }))
+        }
+        "list_profiles" => {
+            let profiles = store.list_profiles().await;
+            Ok(serde_json::json!({ "profiles": profiles }))
+        }
+        _ => Err(format!("Unsupported RPC method: {method}")),
     }
 }

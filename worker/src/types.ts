@@ -1,5 +1,5 @@
 import type { OAuthHelpers } from '@cloudflare/workers-oauth-provider';
-import type { CoreRegisterRunnerInput, CoreRtiStore } from '@rti/core';
+import type { CoreRegisterRunnerInput } from '@rti/core';
 import type { AuthContext } from '@rti/protocol';
 
 export type { AuthContext };
@@ -44,66 +44,6 @@ export interface RunnerRecord {
   inventory: Array<Record<string, unknown>>;
   auto_unload_models: boolean;
   last_seen_at: number;
-  created_at: number;
-  updated_at: number;
-}
-
-export interface TakeRecord {
-  id: string;
-  tenant_id: string;
-  uid: string;
-  label: string;
-  prompt: string;
-  model_id: string;
-  status: 'queued' | 'generating' | 'completed' | 'failed' | 'cancelled';
-  stage: string | null;
-  progress: number;
-  image: string | null;
-  error_message: string | null;
-  elapsed_seconds: number | null;
-  metadata: Record<string, unknown>;
-  created_at: number;
-  updated_at: number;
-}
-
-export interface JobRecord {
-  id: string;
-  tenant_id: string;
-  runner_id: string | null;
-  take_id: string;
-  job_type: string;
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-  priority: number;
-  payload: Record<string, unknown>;
-  created_at: number;
-  updated_at: number;
-}
-
-export interface OutboundMessageRecord {
-  id: string;
-  tenant_id: string;
-  runner_id: string;
-  kind: string;
-  payload: Record<string, unknown>;
-  acked: boolean;
-  created_at: number;
-}
-
-export interface RunnerMessageReceiptRecord {
-  id: string;
-  tenant_id: string;
-  runner_id: string;
-  client_message_id: string;
-  kind: string;
-  payload: Record<string, unknown>;
-  created_at: number;
-}
-
-export interface ProfileRecord {
-  id: string;
-  tenant_id: string;
-  name: string;
-  data: Record<string, unknown>;
   created_at: number;
   updated_at: number;
 }
@@ -170,7 +110,7 @@ export interface RunnerAuthCodeRecord {
   created_at: number;
 }
 
-export interface RtiStore extends CoreRtiStore {
+export interface RtiStore {
   listRunners(tenantId: string): Promise<RunnerRecord[]>;
   getRunner(id: string, tenantId: string): Promise<RunnerRecord | null>;
   registerRunner(input: CoreRegisterRunnerInput): Promise<RunnerRecord>;
@@ -193,47 +133,7 @@ export interface RtiStore extends CoreRtiStore {
     capabilities?: Record<string, unknown>,
     status?: string
   ): Promise<RunnerRecord | null>;
-  createTakeAndJob(take: TakeRecord, job: JobRecord): Promise<void>;
-  getTake(id: string, tenantId: string): Promise<TakeRecord | null>;
-  listTakes(tenantId: string, limitOrOpts?: number | { status?: string; limit?: number }): Promise<TakeRecord[]>;
-  pollJobForRunner(tenantId: string, runnerId: string): Promise<JobRecord | null>;
-  fetchRunnerInbox(
-    tenantId: string,
-    runnerId: string
-  ): Promise<{ jobs: JobRecord[]; messages: OutboundMessageRecord[] }>;
-  ackRunnerInbox(
-    tenantId: string,
-    runnerId: string,
-    jobIds: string[],
-    messageIds: string[]
-  ): Promise<{ jobs_acked: number; messages_acked: number }>;
-  enqueueOutboundMessage(params: {
-    tenant_id: string;
-    runner_id: string;
-    kind: string;
-    payload: Record<string, unknown>;
-  }): Promise<OutboundMessageRecord>;
-  recordRunnerMessage(params: {
-    tenant_id: string;
-    runner_id: string;
-    client_message_id: string;
-    kind: string;
-    payload: Record<string, unknown>;
-  }): Promise<{ id: string; client_message_id: string; created: boolean }>;
-  listRunnerReceipts(tenantId: string, runnerId: string): Promise<RunnerMessageReceiptRecord[]>;
-  updateJobProgress(jobId: string, tenantId: string, progress: number, stage?: string): Promise<boolean>;
-  completeJob(
-    jobId: string,
-    tenantId: string,
-    status: 'completed' | 'failed',
-    asset?: string,
-    errorMessage?: string,
-    elapsedSeconds?: number
-  ): Promise<boolean>;
-  cancelJobOrTake(id: string, tenantId: string): Promise<boolean>;
-  upsertProfile(profile: ProfileRecord): Promise<ProfileRecord>;
-  getProfile(id: string, tenantId: string): Promise<ProfileRecord | null>;
-  listProfiles(tenantId: string): Promise<ProfileRecord[]>;
+  deleteRunner(id: string, tenantId: string): Promise<boolean>;
   incrementDailyQuota(key: string, limit: number): Promise<QuotaResult>;
   recordTermsAcceptance(rec: TermsAcceptanceRecord): Promise<TermsAcceptanceRecord>;
   getTermsAcceptance(uid: string, termsVersion: string): Promise<TermsAcceptanceRecord | null>;
