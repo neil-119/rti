@@ -16,35 +16,36 @@ This architecture defines:
 1. **Per-Runner Job Queues with Warm-First Grouping**: Runners group queued tasks and execute warm jobs first, only swapping models when necessary.
 2. **Zero-Swap Ideal Compute State**: With sufficient combined pool compute, all required models remain hot in VRAM indefinitely.
 3. **RTI Cloud Category Assignments**: The cloud coordinator assigns specific model categories/modalities to specific runners, configurable in the web dashboard.
-4. **Zero-Cloud WebRTC Data Plane**: All media content, prompts, and tensors stream strictly peer-to-peer over WebRTC.
+4. **Zero-Cloud Direct LAN/VPN HTTP Data Plane**: All prompts, jobs, reference assets, and rendered media travel directly between local `rti-runner mcp` and GPU runners over LAN/VPN HTTP (`:8787`) — zero WebSockets and zero cloud relay.
 
 ---
 
-## 2. Zero-Cloud WebRTC Data Plane
+## 2. Zero-Cloud Direct LAN/VPN HTTP Data Plane
 
-To ensure RTI remains 100% free and open-source without incurring cloud bandwidth or relay costs:
-- **Cloud Control Plane**: Relays lightweight JSON metadata only (runner registrations, heartbeats, model catalog indices, category assignments, and STUN signaling). Zero image, video, audio, or tensor bytes ever touch RTI cloud servers.
-- **WebRTC Data Plane**: 
-  - Direct P2P connection between user client and designated runner using free STUN (`stun:stun.cloudflare.com:3478` and `stun:stun.l.google.com:19302`).
-  - Inputs (prompts, initialization frames, reference audio) and outputs (progress tokens, latent stream previews, final safetensors/mp4/wav files) travel exclusively over encrypted WebRTC DataChannels.
+To ensure RTI remains free, fast, and minimal-attack-surface with zero cloud bandwidth or relay costs:
+- **Optional Auth Directory (`https://mcp.rti.ai`)**: Handles only Firebase login, Terms acceptance, and runner directory REST (`capabilities.lan_url`). Zero WebSockets, zero Durable Objects, and zero prompts, jobs, takes, or media bytes ever touch Cloudflare.
+- **Direct LAN/VPN HTTP Data Plane (`:8787`)**:
+  - Local `rti-runner mcp` (stdio) connects directly to each runner's HTTP/1.1 API on port `8787` over LAN or VPN (e.g., Tailscale/WireGuard).
+  - Runners authenticate callers independently via constant-time SHA-256 `RTI_LAN_SECRET` or direct Google Identity Toolkit verification (`localId == owner_uid`).
+  - Set `RTI_RUNNER_URLS=http://<ip>:8787` (and optional `RTI_LAN_SECRET`) to bypass `mcp.rti.ai` completely for offline/zero-cloud operation.
 
 ```
        +--------------------------------------------+
-       |             RTI Cloud Signaling            |
-       |  (Metadata only: < 2 KB per orchestration) |
+       |     Optional Auth Directory (REST only)    |
+       |  (https://mcp.rti.ai — no WS, no relay)    |
        +---------------------+----------------------+
                              |
          +-------------------+-------------------+
-         | SDP Offer / Answer                    | SDP Offer / Answer
+         | GET /runners (lan_url)                | heartbeat (lan_url)
          v                                       v
-+------------------+     Direct WebRTC P2P     +-------------------+
-|  Browser Client  | <=======================> | Desktop Runner 1  |
-|  (User Studio)   |       (DataChannel)       | (Assigned: Video) |
++------------------+   Direct LAN/VPN HTTP     +-------------------+
+|   Local Client   | <======================>  |   GPU Runner 1    |
+| (rti-runner mcp) |       (port :8787)        | (Assigned: Video) |
 +------------------+                           +-------------------+
          ^                                               |
-         |               Direct WebRTC P2P               |
-         +=============================================> | Desktop Runner 2  |
-                         (DataChannel)                   | (Assigned: Image) |
+         |             Direct LAN/VPN HTTP               |
+         +=============================================> | GPU Runner 2      |
+                         (port :8787)                    | (Assigned: Image) |
                                                          +-------------------+
 ```
 
@@ -55,7 +56,7 @@ To ensure RTI remains 100% free and open-source without incurring cloud bandwidt
 Each runner maintains its own internal **Job Queue**. The complete job execution engine will be implemented in subsequent phases, following this scheduling model:
 
 ### 3.1 Job Grouping
-When jobs arrive at a runner over WebRTC, the runner organizes its queue by **Target Model / Modality**:
+When jobs arrive at a runner over direct LAN/VPN HTTP (`:8787`), the runner organizes its queue by **Target Model / Modality**:
 
 $$\text{Queue} = \{ J_{\text{model}_1, 1}, J_{\text{model}_1, 2}, J_{\text{model}_2, 1}, J_{\text{model}_3, 1}, \dots \}$$
 
