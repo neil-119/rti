@@ -168,11 +168,15 @@ If you find RTI useful, please consider supporting me on **Patreon** to help pay
 - [`runner/`](runner/) — Pure-Rust / Tauri / CUDA local GPU inference runner (Windows, macOS, Linux)
 - [`worker/`](worker/) — Cloudflare Worker MCP Server & Control-Plane (D1 + R2)
 - [`server/`](server/) — Self-hosted Node.js/TypeScript Control-Plane, SQLite store, FFmpeg stitcher, and inline widgets
+- [`packages/`](packages/) — Shared TypeScript packages for `worker/` and `server/`: control-plane routes, auth & MCP tool execution (`core`), plus types, tool schemas & model catalog (`protocol`)
 - [`examples/the-last-orbit/`](examples/the-last-orbit/) — Full black hole short film example, storyboard, and prompts
 - [`examples/ossuary-skeleton-legion/`](examples/ossuary-skeleton-legion/) — Original 2D anime action example (`Ref2VA`, `H3-ANIME-LORA`, `rti_face_fix`, `SPAN` 4K)
 - [`examples/d-minor-symphony/`](examples/d-minor-symphony/) — 60s pure-Rust orchestral film score example (`ACE Music V1 Flash`)
 - [`skills/`](skills/) — Portable AI agent skills ([`rti-mcp`](skills/rti-mcp/SKILL.md), [`rti-director`](skills/rti-director/SKILL.md))
 - [`docs/`](docs/) — Architecture notes & Rust/CUDA optimization write-ups
+- [`infra/`](infra/) — Terraform for deploying the MCP server to Cloudflare ([setup guide](infra/cloudflare/README.md))
+- [`scripts/`](scripts/) — Local Docker, DGX & Rancher deployment, runner launch & login, and model test scripts (mostly PowerShell)
+- [`website/`](website/) — Static RTI landing page (HTML + image assets)
 
 ---
 
